@@ -59,7 +59,8 @@ mechanics of adding one.
 | [0015](0015-draw-the-model-preview-on-the-gpu.md) | Draw the model preview on the GPU, the way the game shades it | Proposed |
 | [0016](0016-read-skyrim-le-models-in-the-preview.md) | Read Skyrim LE models in the preview | Proposed |
 | [0017](0017-an-outfit-from-a-save-is-where-the-list-starts.md) | An outfit read from a save is where the preview's list starts, not a lock | Accepted |
-| [0018](0018-describe-an-item-by-what-the-game-says-about-it.md) | Describe an item by what the game says about it, and list weapons without drawing them | Accepted |
+| [0018](0018-describe-an-item-by-what-the-game-says-about-it.md) | Describe an item by what the game says about it, and list weapons without drawing them | Accepted (weapons not drawn: superseded by ADR-0019) |
+| [0019](0019-draw-a-weapon-sheathed-on-its-skeleton-node.md) | Draw a weapon sheathed on its skeleton node | Accepted |
 
 ## Decision Relationship
 
@@ -96,7 +97,8 @@ flowchart TD
 - The scan for the inventory finds nothing in a save, or male characters need drawing → [ADR-0010](0010-preview-a-characters-outfit-from-the-save.md).
 - Argonian or Khajiit characters need drawing with their own bodies → [ADR-0011](0011-draw-either-body-and-let-a-save-choose-it.md).
 - Clear drops too much at once, or a character's body should be held to the save again → [ADR-0017](0017-an-outfit-from-a-save-is-where-the-list-starts.md).
-- Weapons need drawing held or sheathed, or Survival warmth needs a number → [ADR-0018](0018-describe-an-item-by-what-the-game-says-about-it.md).
+- Survival warmth needs a number → [ADR-0018](0018-describe-an-item-by-what-the-game-says-about-it.md).
+- A weapon should be drawn in the hand, or two of a kind need telling apart → [ADR-0019](0019-draw-a-weapon-sheathed-on-its-skeleton-node.md).
 - A hair texture set (`TNAM`) or tint needs drawing, or a second kind of patch is wanted → [ADR-0012](0012-hide-hairs-with-a-patch-plugin.md).
 - Steam's copy or Windows needs a Play menu, or the launch command's arguments need to change → [ADR-0013](0013-start-the-game-through-the-installs-launch-command.md).
 - Plugins need reordering, not just switching, or one backup proves too few → [ADR-0006](0006-switch-plugins-then-apply.md).

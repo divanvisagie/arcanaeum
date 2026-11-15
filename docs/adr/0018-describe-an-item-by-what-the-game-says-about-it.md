@@ -4,7 +4,8 @@ Date: 2026-11-15
 
 ## Status
 
-Accepted. The user asked for it while using the preview's Items list: a mod manager's user wants an
+Accepted. The weapons-are-not-drawn part is superseded by
+[ADR-0019](0019-draw-a-weapon-sheathed-on-its-skeleton-node.md). The user asked for it while using the preview's Items list: a mod manager's user wants an
 item's in-game facts (type, rating, slots, one- or two-handed), not where its files come from.
 
 ## Context
