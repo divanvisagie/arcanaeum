@@ -59,7 +59,7 @@ pub struct Origin {
     pub stats: armour::ArmourStats,
     /// The load order has Survival Mode, so its warmth is worth showing.
     pub survival: bool,
-    /// For a weapon, what its record says; it is not an armour, and is listed but not drawn.
+    /// For a weapon, what its record says; it is not an armour, and is placed on its sheath node.
     pub weapon: Option<armour::WeaponStats>,
 }
 
@@ -239,7 +239,7 @@ impl From<&str> for Item {
 }
 
 impl Item {
-    /// A weapon: listed with its stats, but not drawn (it has no hand to hold it).
+    /// A weapon, which the game keeps on a sheath node and the preview puts there.
     pub fn is_weapon(&self) -> bool {
         self.origin.as_ref().is_some_and(|o| o.weapon.is_some())
     }
@@ -538,7 +538,13 @@ impl Worker {
             used.insert(key.clone());
             let read = || if on_disk { read_file(resolver, Path::new(&item.path)).map(Some) } else { read_asset(resolver, &item.path, &item.alts) };
             match cached(cache, resolver, key, &watch, read) {
-                Ok(Some((m, files))) => {
+                Ok(Some((mut m, files))) => {
+                    // A weapon is put where the game sheathes it on this body.
+                    if let Some(node) = item.origin.as_ref().and_then(|o| o.weapon.as_ref()).and_then(|w| w.kind).and_then(|k| k.sheath_node()) {
+                        if !skeleton.is_some_and(|sk| m.attach(sk, node)) {
+                            problems.push(format!("{}: the skeleton has no {node} to put it on, so it is drawn at the origin", item.path));
+                        }
+                    }
                     model.merge(m);
                     groups.resize(model.mesh_count(), index);
                     add_watched(&mut watched, files);
@@ -650,7 +656,7 @@ impl Worker {
         if pieces.iter().all(|p| p.items(sex).is_empty()) {
             notes.push("nothing the character wears has a model to show".to_string());
         }
-        // Weapons are listed with their stats after the armour, and aren't drawn.
+        // Weapons come after the armour, each sheathed where the game puts it.
         for w in weapons {
             let item = Item {
                 path: w.model.clone().unwrap_or_else(|| w.editor_id.clone()),
@@ -1013,7 +1019,7 @@ impl Preview {
 
     /// The models to draw: each piece's, on the chosen body.
     fn models(&self) -> Vec<Item> {
-        self.items.iter().flat_map(|p| p.items(self.sex).iter().filter(|i| !i.is_weapon()).cloned()).collect()
+        self.items.iter().flat_map(|p| p.items(self.sex).iter().cloned()).collect()
     }
 
     /// Which of the drawn scene's items are hidden: the positions its meshes are tagged with.
@@ -1398,9 +1404,7 @@ impl Preview {
                         ui.add_space(ui.spacing().interact_size.y);
                     }
                     let slots = item.slot_numbers();
-                    if item.is_weapon() {
-                        ui.weak("not drawn").on_hover_text("A weapon has no hand to hold it here, so it is listed with its stats and left out of the picture");
-                    } else if let Some((hidden, with)) = conflict {
+                    if let Some((hidden, with)) = conflict {
                         let (colour, what) = if *hidden { (warn, "Slot conflict, hidden") } else { (error, "Slot conflict") };
                         ui.label(egui::RichText::new(format!("slot {slots}")).color(colour)).on_hover_text(format!("{what}: {with}"));
                     } else if !slots.is_empty() {
@@ -1408,10 +1412,7 @@ impl Preview {
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let mut shown = !self.hidden.contains(&item.path);
-                        if item.is_weapon() {
-                            // Nothing to hide, but the name lines up with the others.
-                            ui.add_space(ui.spacing().interact_size.x);
-                        } else if ui.checkbox(&mut shown, "").on_hover_text(if shown { "Hide" } else { "Show" }).changed() {
+                        if ui.checkbox(&mut shown, "").on_hover_text(if shown { "Hide" } else { "Show" }).changed() {
                             if shown {
                                 self.hidden.remove(&item.path);
                             } else {
@@ -2295,15 +2296,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_weapon_is_listed_but_not_drawn() {
+    fn a_weapon_is_drawn_with_the_rest_and_can_be_hidden() {
         let ctx = egui::Context::default();
         let mut preview = Preview::start(&ctx);
         preview.items = vec![Piece::file(Item::from("meshes/a.nif")), Piece::file(dagger())];
         assert!(dagger().is_weapon() && !Item::from("meshes/a.nif").is_weapon());
-        // In the list, but not among the models the picture is made from.
         assert_eq!(preview.rows().0.len(), 2);
-        assert_eq!(preview.models().len(), 1);
-        assert_eq!(preview.models()[0].path, "meshes/a.nif");
+        assert_eq!(preview.models().len(), 2, "the picture is made from the weapon too");
+        preview.hidden.insert("meshes/weapons/iron/irondagger.nif".into());
+        assert_eq!(preview.hidden_groups(), [1]);
     }
 
     #[test]
