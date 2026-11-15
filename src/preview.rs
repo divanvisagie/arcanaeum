@@ -59,12 +59,26 @@ pub struct Origin {
     pub stats: armour::ArmourStats,
     /// The load order has Survival Mode, so its warmth is worth showing.
     pub survival: bool,
+    /// For a weapon, what its record says; it is not an armour, and is listed but not drawn.
+    pub weapon: Option<armour::WeaponStats>,
 }
 
 /// The Creation Club plugin that adds Survival Mode.
 const SURVIVAL_PLUGIN: &str = "ccQDRSSE001-SurvivalMode.esl";
 
 impl Origin {
+    fn of_weapon(w: &armour::Weapon) -> Self {
+        Origin {
+            editor_id: w.editor_id.clone(),
+            plugin: w.plugin.clone(),
+            defined_in: w.defined_in.clone(),
+            form_id: w.key.id,
+            stats: armour::ArmourStats::default(),
+            survival: false,
+            weapon: Some(w.stats.clone()),
+        }
+    }
+
     fn of(a: &armour::Armour, catalog: &ArmourCatalog) -> Self {
         Origin {
             editor_id: a.editor_id.clone(),
@@ -73,6 +87,7 @@ impl Origin {
             form_id: a.key.id,
             stats: a.stats.clone(),
             survival: catalog.has_plugin(SURVIVAL_PLUGIN),
+            weapon: None,
         }
     }
 }
@@ -86,6 +101,9 @@ fn number(v: f32) -> String {
 /// slots, enchantment and the mod it comes from. Empty for a model that came from a file.
 fn stat_rows(item: &Item) -> Vec<(&'static str, String)> {
     let Some(origin) = &item.origin else { return Vec::new() };
+    if let Some(weapon) = &origin.weapon {
+        return weapon_rows(origin, weapon);
+    }
     let stats = &origin.stats;
     let mut rows = Vec::new();
     // What it is: the keywords the game sorts armour by.
@@ -133,7 +151,18 @@ fn stat_rows(item: &Item) -> Vec<(&'static str, String)> {
             rows.push(("Survival warmth", warmth));
         }
     }
-    if let Some(ench) = &stats.enchantment {
+    enchantment_rows(&mut rows, stats.enchantment.as_ref(), &stats.keywords);
+    rows.push(("Mod", origin.defined_in.clone()));
+    if !origin.plugin.eq_ignore_ascii_case(&origin.defined_in) {
+        rows.push(("Changed by", origin.plugin.clone()));
+    }
+    rows.push(("Editor ID", origin.editor_id.clone()));
+    rows
+}
+
+/// An enchantment as rows: its name, and its effects with their strength and how long they last.
+fn enchantment_rows(rows: &mut Vec<(&'static str, String)>, enchantment: Option<&armour::Enchantment>, keywords: &[String]) {
+    if let Some(ench) = enchantment {
         let line = |e: &armour::EnchantEffect| {
             let lasts = if e.duration > 0 { format!(" for {} s", e.duration) } else { String::new() };
             format!("{} {}{lasts}", e.name, number(e.magnitude))
@@ -146,9 +175,27 @@ fn stat_rows(item: &Item) -> Vec<(&'static str, String)> {
                 rows.extend(effects.iter().map(|e| ("", line(e))));
             }
         }
-    } else if stats.keywords.iter().any(|k| k == "MagicDisallowEnchanting") {
+    } else if keywords.iter().any(|k| k == "MagicDisallowEnchanting") {
         rows.push(("Enchantment", "can't be enchanted".to_string()));
     }
+}
+
+/// A weapon's rows: what it is, damage, speed, reach, weight, value and enchantment.
+fn weapon_rows(origin: &Origin, w: &armour::WeaponStats) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    if let Some(kind) = w.kind {
+        rows.push(("Type", kind.label().to_string()));
+    }
+    if let Some(material) = w.keywords.iter().find_map(|k| k.split_once("WeapMaterial").map(|(_, m)| m)).filter(|m| !m.is_empty()) {
+        rows.push(("Material", material.to_string()));
+    }
+    rows.push(("Damage", w.damage.to_string()));
+    rows.push(("Speed", number(w.speed)));
+    rows.push(("Reach", number(w.reach)));
+    rows.push(("Crit damage", w.crit_damage.to_string()));
+    rows.push(("Weight", number(w.weight)));
+    rows.push(("Value", format!("{} gold", w.value)));
+    enchantment_rows(&mut rows, w.enchantment.as_ref(), &w.keywords);
     rows.push(("Mod", origin.defined_in.clone()));
     if !origin.plugin.eq_ignore_ascii_case(&origin.defined_in) {
         rows.push(("Changed by", origin.plugin.clone()));
@@ -192,6 +239,11 @@ impl From<&str> for Item {
 }
 
 impl Item {
+    /// A weapon: listed with its stats, but not drawn (it has no hand to hold it).
+    pub fn is_weapon(&self) -> bool {
+        self.origin.as_ref().is_some_and(|o| o.weapon.is_some())
+    }
+
     /// The file name, with a mark if it has texture swaps.
     fn label(&self) -> String {
         let name = self.path.rsplit(['/', '\\']).next().unwrap_or(&self.path);
@@ -573,13 +625,14 @@ impl Worker {
         let resolver = self.resolver.as_ref().map(|(_, r, _)| r);
         let keys: Vec<_> = worn.worn.iter().map(|w| w.key.clone()).collect();
         let armours = catalog.armours_for(&keys, resolver);
+        let weapons = catalog.weapons_for(&keys, resolver);
         let mut notes = Vec::new();
         if worn.skipped > 0 {
             notes.push(format!("Made in game and not shown: {} (enchanted or renamed copies)", worn.skipped));
         }
-        let others = keys.len() - armours.len();
+        let others = keys.len() - armours.len() - weapons.len();
         if others > 0 {
-            notes.push(format!("Worn but not armour, so not shown: {others} (a weapon or a torch)"));
+            notes.push(format!("Worn but neither armour nor a weapon, so not shown: {others} (a torch)"));
         }
         let mut pieces: Vec<Piece> = Vec::new();
         for a in armours {
@@ -596,6 +649,17 @@ impl Worker {
         }
         if pieces.iter().all(|p| p.items(sex).is_empty()) {
             notes.push("nothing the character wears has a model to show".to_string());
+        }
+        // Weapons are listed with their stats after the armour, and aren't drawn.
+        for w in weapons {
+            let item = Item {
+                path: w.model.clone().unwrap_or_else(|| w.editor_id.clone()),
+                alts: Vec::new(),
+                slots: 0,
+                name: w.name.clone().filter(|n| !n.is_empty()),
+                origin: Some(Origin::of_weapon(&w)),
+            };
+            pieces.push(Piece::file(item));
         }
         Ok(Dressed { pieces, notes })
     }
@@ -949,7 +1013,7 @@ impl Preview {
 
     /// The models to draw: each piece's, on the chosen body.
     fn models(&self) -> Vec<Item> {
-        self.items.iter().flat_map(|p| p.items(self.sex).iter().cloned()).collect()
+        self.items.iter().flat_map(|p| p.items(self.sex).iter().filter(|i| !i.is_weapon()).cloned()).collect()
     }
 
     /// Which of the drawn scene's items are hidden: the positions its meshes are tagged with.
@@ -1334,7 +1398,9 @@ impl Preview {
                         ui.add_space(ui.spacing().interact_size.y);
                     }
                     let slots = item.slot_numbers();
-                    if let Some((hidden, with)) = conflict {
+                    if item.is_weapon() {
+                        ui.weak("not drawn").on_hover_text("A weapon has no hand to hold it here, so it is listed with its stats and left out of the picture");
+                    } else if let Some((hidden, with)) = conflict {
                         let (colour, what) = if *hidden { (warn, "Slot conflict, hidden") } else { (error, "Slot conflict") };
                         ui.label(egui::RichText::new(format!("slot {slots}")).color(colour)).on_hover_text(format!("{what}: {with}"));
                     } else if !slots.is_empty() {
@@ -1342,7 +1408,10 @@ impl Preview {
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let mut shown = !self.hidden.contains(&item.path);
-                        if ui.checkbox(&mut shown, "").on_hover_text(if shown { "Hide" } else { "Show" }).changed() {
+                        if item.is_weapon() {
+                            // Nothing to hide, but the name lines up with the others.
+                            ui.add_space(ui.spacing().interact_size.x);
+                        } else if ui.checkbox(&mut shown, "").on_hover_text(if shown { "Hide" } else { "Show" }).changed() {
                             if shown {
                                 self.hidden.remove(&item.path);
                             } else {
@@ -1938,7 +2007,7 @@ pub(crate) mod tests {
         let Reply::Armours { plugin, result: Ok(rows) } = next(&replies) else { panic!() };
         assert_eq!(plugin, "Fixture.esp");
         assert_eq!(rows.len(), 2);
-        let origin = Origin { editor_id: "FixtureCuirass".into(), plugin: "Fixture.esp".into(), defined_in: "Fixture.esp".into(), form_id: 0x801, stats: armour::ArmourStats { kind: Some(armour::ArmourKind::Heavy), ..Default::default() }, survival: false };
+        let origin = Origin { editor_id: "FixtureCuirass".into(), plugin: "Fixture.esp".into(), defined_in: "Fixture.esp".into(), form_id: 0x801, stats: armour::ArmourStats { kind: Some(armour::ArmourKind::Heavy), ..Default::default() }, survival: false, weapon: None };
         assert_eq!(
             rows[0],
             ArmourRow {
@@ -2141,7 +2210,7 @@ pub(crate) mod tests {
             keywords: ["ArmorMaterialIron", "ArmorCuirass", "VendorItemArmor"].map(String::from).to_vec(),
             enchantment: Some(Enchantment { name: "Fortify Sneak".into(), effects: vec![EnchantEffect { name: "Fortify Sneak".into(), magnitude: 15.0, duration: 30 }] }),
         };
-        let origin = Origin { editor_id: "ArmorIronCuirass".into(), plugin: "Skyrim.esm".into(), defined_in: "Skyrim.esm".into(), form_id: 0x12E49, stats, survival: false };
+        let origin = Origin { editor_id: "ArmorIronCuirass".into(), plugin: "Skyrim.esm".into(), defined_in: "Skyrim.esm".into(), form_id: 0x12E49, stats, survival: false, weapon: None };
         let item = Item { slots: 1 << 2, origin: Some(origin), ..Item::from("meshes/a.nif") };
         let rows = stat_rows(&item);
         let get = |label: &str| rows.iter().find(|(l, _)| *l == label).map(|(_, v)| v.as_str());
@@ -2169,6 +2238,7 @@ pub(crate) mod tests {
                 form_id: 1,
                 stats: armour::ArmourStats { keywords: keywords.iter().map(|k| k.to_string()).collect(), ..Default::default() },
                 survival,
+                weapon: None,
             }),
             ..Item::from("meshes/a.nif")
         };
@@ -2184,6 +2254,56 @@ pub(crate) mod tests {
         assert_eq!(warmth(&item(1 << 6, &[], true)), None);
         // Without Survival Mode there is no such row at all.
         assert_eq!(warmth(&item(body, &["Survival_ArmorWarm"], false)), None);
+    }
+
+    fn dagger() -> Item {
+        let stats = armour::WeaponStats {
+            kind: Some(armour::WeaponKind::OneHandDagger),
+            damage: 4,
+            speed: 1.3,
+            reach: 0.7,
+            crit_damage: 2,
+            weight: 2.0,
+            value: 10,
+            keywords: vec!["WeapMaterialIron".into(), "WeapTypeDagger".into()],
+            enchantment: None,
+        };
+        let origin = Origin {
+            editor_id: "IronDagger".into(),
+            plugin: "Skyrim.esm".into(),
+            defined_in: "Skyrim.esm".into(),
+            form_id: 0x12EB7,
+            stats: Default::default(),
+            survival: false,
+            weapon: Some(stats),
+        };
+        Item { name: Some("Iron Dagger".into()), origin: Some(origin), ..Item::from("meshes/weapons/iron/irondagger.nif") }
+    }
+
+    #[test]
+    fn a_weapon_is_described_by_its_type_damage_speed_and_reach() {
+        let rows = stat_rows(&dagger());
+        let get = |label: &str| rows.iter().find(|(l, _)| *l == label).map(|(_, v)| v.as_str());
+        assert_eq!(get("Type"), Some("One-handed dagger"));
+        assert_eq!(get("Material"), Some("Iron"));
+        assert_eq!(get("Damage"), Some("4"));
+        assert_eq!(get("Speed"), Some("1.3"));
+        assert_eq!(get("Reach"), Some("0.7"));
+        assert_eq!(get("Value"), Some("10 gold"));
+        // An armour's rows don't belong to it.
+        assert_eq!(get("Armour rating"), None);
+    }
+
+    #[test]
+    fn a_weapon_is_listed_but_not_drawn() {
+        let ctx = egui::Context::default();
+        let mut preview = Preview::start(&ctx);
+        preview.items = vec![Piece::file(Item::from("meshes/a.nif")), Piece::file(dagger())];
+        assert!(dagger().is_weapon() && !Item::from("meshes/a.nif").is_weapon());
+        // In the list, but not among the models the picture is made from.
+        assert_eq!(preview.rows().0.len(), 2);
+        assert_eq!(preview.models().len(), 1);
+        assert_eq!(preview.models()[0].path, "meshes/a.nif");
     }
 
     #[test]
