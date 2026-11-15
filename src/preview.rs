@@ -41,11 +41,40 @@ pub struct Item {
     pub slots: u32,
     /// The armour's name in the game, for a model that comes from one that has a name.
     pub name: Option<String>,
+    /// The armour record it comes from, for the details; `None` for a model typed or picked as a file.
+    pub origin: Option<Origin>,
+}
+
+/// An armour record, as the details name it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Origin {
+    pub editor_id: String,
+    /// The plugin the entry was read from, and the one that first defines the armour (the same
+    /// unless the first only changes it).
+    pub plugin: String,
+    pub defined_in: String,
+    /// The FormID without its plugin index.
+    pub form_id: u32,
+}
+
+impl Origin {
+    fn of(a: &armour::Armour) -> Self {
+        Origin { editor_id: a.editor_id.clone(), plugin: a.plugin.clone(), defined_in: a.defined_in.clone(), form_id: a.key.id }
+    }
+}
+
+/// The biped slot's name, for the ones the game names.
+fn slot_label(slot: u32) -> String {
+    let names = ["Head", "Hair", "Body", "Hands", "Forearms", "Amulet", "Ring", "Feet", "Calves", "Shield", "Tail", "Long hair", "Circlet", "Ears"];
+    match names.get((slot as usize).wrapping_sub(30)) {
+        Some(name) => format!("{slot} {name}"),
+        None => slot.to_string(),
+    }
 }
 
 impl From<&str> for Item {
     fn from(path: &str) -> Self {
-        Item { path: path.to_string(), alts: Vec::new(), slots: 0, name: None }
+        Item { path: path.to_string(), alts: Vec::new(), slots: 0, name: None, origin: None }
     }
 }
 
@@ -163,9 +192,22 @@ impl ArmourRow {
     }
 }
 
+/// What one item of a load brought, for the details.
+#[derive(Debug, Clone, Default)]
+pub struct ItemInfo {
+    /// Where the game gets the model: the file or archive that wins.
+    pub source: Option<String>,
+    /// Other copies of the model that the winner hides.
+    pub shadowed: Vec<String>,
+    pub meshes: usize,
+    pub textures: Vec<TextureStatus>,
+}
+
 /// What loading a request found.
 #[derive(Debug, Clone)]
 pub struct Loaded {
+    /// What each of `items` brought: where its model came from, its meshes and textures.
+    pub item_info: Vec<ItemInfo>,
     /// The paths of the items the scene was made from, in order: the tags on its meshes are
     /// positions in this list.
     pub items: Vec<String>,
@@ -287,9 +329,9 @@ fn modified(path: &Path) -> Option<SystemTime> {
 }
 
 /// A model set as items: each model with the texture swaps its armature applies.
-fn items_of(set: armour::ModelSet, name: Option<&str>) -> Vec<Item> {
+fn items_of(set: armour::ModelSet, name: Option<&str>, origin: &Origin) -> Vec<Item> {
     let slots = set.slots.into_iter().chain(std::iter::repeat(0));
-    set.models.into_iter().zip(set.alt_textures).zip(slots).map(|((path, alts), slots)| Item { path, alts, slots, name: name.map(str::to_string) }).collect()
+    set.models.into_iter().zip(set.alt_textures).zip(slots).map(|((path, alts), slots)| Item { path, alts, slots, name: name.map(str::to_string), origin: Some(origin.clone()) }).collect()
 }
 
 impl Worker {
@@ -337,6 +379,7 @@ impl Worker {
         let mut used = HashSet::new();
         // For each mesh, the index of the item it came from, so the picture can leave an item out.
         let mut groups: Vec<usize> = Vec::new();
+        let mut info: Vec<ItemInfo> = Vec::new();
         for (index, item) in request.items.iter().enumerate() {
             let on_disk = Path::new(&item.path).is_file();
             let watch = if on_disk { Watch::File(PathBuf::from(&item.path)) } else { Watch::Asset(item.path.clone()) };
@@ -345,15 +388,26 @@ impl Worker {
             let read = || if on_disk { read_file(resolver, Path::new(&item.path)).map(Some) } else { read_asset(resolver, &item.path, &item.alts) };
             match cached(cache, resolver, key, &watch, read) {
                 Ok(Some((m, files))) => {
+                    let (source, shadowed) = if on_disk {
+                        (Some(format!("file on disk: {}", item.path)), Vec::new())
+                    } else {
+                        match resolver.resolve(&item.path) {
+                            Some(r) => (Some(resolver.describe(&r.winner)), r.shadowed.iter().map(|s| resolver.describe(s)).collect()),
+                            None => (None, Vec::new()),
+                        }
+                    };
+                    info.push(ItemInfo { source, shadowed, meshes: m.mesh_count(), textures: m.textures.clone() });
                     model.merge(m);
                     groups.resize(model.mesh_count(), index);
                     add_watched(&mut watched, files);
                 }
                 Ok(None) => {
+                    info.push(ItemInfo::default());
                     problems.push(format!("{}: the game has no such file", item.path));
                     add_watched(&mut watched, vec![(watch.clone(), Self::print(resolver, &watch))]);
                 }
                 Err(e) => {
+                    info.push(ItemInfo::default());
                     problems.push(format!("{}: {e}", item.path));
                     add_watched(&mut watched, vec![(watch.clone(), Self::print(resolver, &watch))]);
                 }
@@ -379,6 +433,7 @@ impl Worker {
         }
         let pose = if request.pose { skeleton.map(|sk| model.pose(sk)) } else { None };
         let loaded = Loaded {
+            item_info: info,
             items: request.items.iter().map(|i| i.path.clone()).collect(),
             meshes: model.mesh_count(),
             pose,
@@ -406,14 +461,15 @@ impl Worker {
             .into_iter()
             .map(|a| {
                 let name = a.name.clone().filter(|n| !n.is_empty());
+                let origin = Origin::of(&a);
                 ArmourRow {
                 label: a.label().to_string(),
                 slots: a.slot_names().join(", "),
                 changes: a.is_override().then(|| a.defined_in.clone()),
                 problems: resolver.map(|r| a.visibility_problems(sex, r)).unwrap_or_default(),
                 editor_id: a.editor_id,
-                female: items_of(a.female, name.as_deref()),
-                male: items_of(a.male, name.as_deref()),
+                female: items_of(a.female, name.as_deref(), &origin),
+                male: items_of(a.male, name.as_deref(), &origin),
                 }
             })
             .collect())
@@ -442,7 +498,8 @@ impl Worker {
         for a in armours {
             let label = a.label().to_string();
             let name = a.name.clone().filter(|n| !n.is_empty());
-            let piece = Piece { female: items_of(a.female, name.as_deref()), male: items_of(a.male, name.as_deref()) };
+            let origin = Origin::of(&a);
+            let piece = Piece { female: items_of(a.female, name.as_deref(), &origin), male: items_of(a.male, name.as_deref(), &origin) };
             if piece.items(sex).is_empty() {
                 notes.push(format!("{label} has no model to show"));
             }
@@ -560,6 +617,8 @@ pub struct Preview {
     items: Vec<Piece>,
     /// Models hidden from the picture but kept in the list, by path.
     hidden: HashSet<String>,
+    /// The item whose details are shown, by path.
+    selected: Option<String>,
     body: bool,
     /// Whose body, models and skeleton are drawn.
     sex: BodySex,
@@ -628,6 +687,7 @@ impl Preview {
             replies,
             items: Vec::new(),
             hidden: HashSet::new(),
+            selected: None,
             body: false,
             sex: BodySex::Female,
             pose: true,
@@ -678,6 +738,7 @@ impl Preview {
     pub fn reset(&mut self) {
         self.items.clear();
         self.hidden.clear();
+        self.selected = None;
         self.input.clear();
         self.body = false;
         self.sex = BodySex::Female;
@@ -697,6 +758,7 @@ impl Preview {
     /// Set what to show, for screenshot mode.
     pub fn show(&mut self, items: Vec<String>, body: bool, paths: &GamePaths) {
         self.hidden.clear();
+        self.selected = None;
         self.items = items.iter().map(|i| Piece::file(Item::from(i.as_str()))).collect();
         self.body = body;
         self.load(paths, false);
@@ -720,6 +782,7 @@ impl Preview {
     pub fn show_outfit(&mut self, save: &Path, sex: BodySex, beast: bool, paths: &GamePaths) {
         self.items.clear();
         self.hidden.clear();
+        self.selected = None;
         self.body = true;
         self.sex = sex;
         self.notices = if beast { vec!["Argonians and Khajiit are drawn with the human models and body".to_string()] } else { Vec::new() };
@@ -791,6 +854,7 @@ impl Preview {
     fn clear(&mut self, paths: &GamePaths) {
         self.items.clear();
         self.hidden.clear();
+        self.selected = None;
         self.notices.clear();
         self.dressing = None;
         self.load(paths, false);
@@ -998,6 +1062,7 @@ impl Preview {
             .resizable(true)
             .show(ui, |ui| {
                 self.items_ui(ui, paths);
+                self.details_ui(ui, colours);
                 ui.separator();
                 self.report_ui(ui, colours);
             });
@@ -1141,14 +1206,35 @@ impl Preview {
         });
         let mut remove = None;
         let mut toggled = false;
-        let height = (ui.available_height() * 0.45).max(120.0);
+        let share = if self.selected.is_some() { 0.3 } else { 0.45 };
+        let height = (ui.available_height() * share).max(120.0);
         let (rows, conflicts) = self.rows();
         let (error, warn) = (ui.visuals().error_fg_color, ui.visuals().warn_fg_color);
+        let mut select = None;
         egui::ScrollArea::vertical().id_salt("preview-items").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
-            for (&(i, n), conflict) in rows.iter().zip(&conflicts) {
+            // Rows touch, so the stripes read as a table.
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (stripe, (&(i, n), conflict)) in rows.iter().zip(&conflicts).enumerate() {
                 let item = &self.items[i].items(self.sex)[n];
+                let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y + 2.0);
+                let rect = egui::Rect::from_min_size(ui.cursor().min, row);
+                // Registered before the row's own widgets, so their clicks win over the row's.
+                let response = ui.interact(rect, ui.id().with(("item", i, n)), egui::Sense::click());
+                if response.clicked() {
+                    select = Some(item.path.clone());
+                }
+                let selected = self.selected.as_deref() == Some(item.path.as_str());
+                let fill = if selected {
+                    ui.visuals().selection.bg_fill
+                } else if response.hovered() {
+                    ui.visuals().widgets.hovered.weak_bg_fill
+                } else if stripe % 2 == 1 {
+                    ui.visuals().widgets.inactive.weak_bg_fill.gamma_multiply(0.45)
+                } else {
+                    egui::Color32::TRANSPARENT
+                };
+                ui.painter().rect_filled(rect, 0.0, fill);
                 // The remove button and the slots hold the right edge; the names truncate.
-                let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
                 ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if n == 0 {
                         if ui.small_button("×").on_hover_text("Remove from the list").clicked() {
@@ -1190,6 +1276,9 @@ impl Preview {
                 });
             }
         });
+        if select.is_some() {
+            self.selected = select;
+        }
         if clear {
             self.clear(paths);
             return;
@@ -1199,6 +1288,9 @@ impl Preview {
             for item in gone.items(self.sex) {
                 if !self.items.iter().any(|p| p.items(self.sex).iter().any(|o| o.path == item.path)) {
                     self.hidden.remove(&item.path);
+                    if self.selected.as_deref() == Some(item.path.as_str()) {
+                        self.selected = None;
+                    }
                 }
             }
             self.load(paths, false);
@@ -1206,6 +1298,95 @@ impl Preview {
             // Nothing to read again: the next frame leaves the item out.
             ui.ctx().request_repaint();
         }
+    }
+
+    /// What is known of the selected item, under the list.
+    fn details_ui(&self, ui: &mut egui::Ui, colours: &Colours) {
+        let Some(path) = self.selected.as_deref() else {
+            if !self.items.is_empty() {
+                ui.weak("Select an item to see its details.");
+            }
+            return;
+        };
+        let Some(item) = self.items.iter().flat_map(|p| p.items(self.sex)).find(|i| i.path == path) else { return };
+        let info = match &self.loaded {
+            Some(Ok(loaded)) => loaded.items.iter().position(|p| p == path).and_then(|at| loaded.item_info.get(at)),
+            _ => None,
+        };
+        let (rows, conflicts) = self.rows();
+        let conflict = rows
+            .iter()
+            .zip(&conflicts)
+            .find(|(&(i, n), _)| self.items[i].items(self.sex)[n].path == path)
+            .and_then(|(_, c)| c.clone());
+        ui.separator();
+        let height = (ui.available_height() * 0.7).max(120.0);
+        egui::ScrollArea::vertical().id_salt("preview-details").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+            ui.strong(item.name.as_deref().unwrap_or(&item.label()));
+            let hidden = self.hidden.contains(path);
+            egui::Grid::new("preview-details-grid").num_columns(2).spacing([10.0, 3.0]).show(ui, |ui| {
+                let mut row = |ui: &mut egui::Ui, name: &str, value: String| {
+                    ui.weak(name);
+                    ui.add(egui::Label::new(value).wrap());
+                    ui.end_row();
+                };
+                row(ui, "Model", item.path.clone());
+                if let Some(info) = info {
+                    if let Some(source) = &info.source {
+                        row(ui, "From", source.clone());
+                    }
+                    if !info.shadowed.is_empty() {
+                        row(ui, "Also in", format!("{} (hidden by the above)", info.shadowed.join(", ")));
+                    }
+                    row(ui, "Meshes", info.meshes.to_string());
+                }
+                if let Some(origin) = &item.origin {
+                    row(ui, "Armour", origin.editor_id.clone());
+                    row(ui, "Form ID", format!("{:06X}", origin.form_id));
+                    row(ui, "Added by", origin.defined_in.clone());
+                    if !origin.plugin.eq_ignore_ascii_case(&origin.defined_in) {
+                        row(ui, "Changed by", origin.plugin.clone());
+                    }
+                }
+                if item.slots != 0 {
+                    let slots = (0..32).filter(|b| item.slots & (1 << b) != 0).map(|b| slot_label(30 + b)).collect::<Vec<_>>().join(", ");
+                    row(ui, if item.slots.count_ones() == 1 { "Slot" } else { "Slots" }, slots);
+                }
+                if !item.alts.is_empty() {
+                    row(ui, "Texture swaps", item.alts.iter().map(|a| a.shape.clone()).collect::<Vec<_>>().join(", "));
+                }
+                if hidden {
+                    row(ui, "Shown", "hidden from the picture".to_string());
+                }
+            });
+            if let Some((hidden_item, why)) = conflict {
+                let (colour, what) = if hidden_item { (ui.visuals().warn_fg_color, "Slot conflict, hidden") } else { (ui.visuals().error_fg_color, "Slot conflict") };
+                ui.add(egui::Label::new(egui::RichText::new(format!("{what}: {why}")).color(colour)).wrap());
+            }
+            if let Some(info) = info.filter(|i| !i.textures.is_empty()) {
+                ui.add_space(6.0);
+                ui.weak("Textures");
+                let mut last = "";
+                for t in &info.textures {
+                    if t.mesh != last {
+                        ui.strong(&t.mesh);
+                        last = &t.mesh;
+                    }
+                    let file = t.path.rsplit(['/', '\\']).next().unwrap_or(&t.path);
+                    match &t.result {
+                        TextureResult::Found { source, .. } => {
+                            ui.label(format!("{}: {file}", slot_name(t.slot))).on_hover_text(format!("{}\n{source}", t.path));
+                        }
+                        TextureResult::Missing => {
+                            ui.colored_label(colours.missing, format!("{}: {file}  MISSING", slot_name(t.slot))).on_hover_text(&t.path);
+                        }
+                        TextureResult::Unreadable(why) => {
+                            ui.colored_label(colours.missing, format!("{}: {file}  unreadable: {why}", slot_name(t.slot)));
+                        }
+                    }
+                }
+            }
+        });
     }
 
     /// The list's rows, each as a piece and which of its models, in order of the lowest slot they
@@ -1719,14 +1900,15 @@ pub(crate) mod tests {
         let Reply::Armours { plugin, result: Ok(rows) } = next(&replies) else { panic!() };
         assert_eq!(plugin, "Fixture.esp");
         assert_eq!(rows.len(), 2);
+        let origin = Origin { editor_id: "FixtureCuirass".into(), plugin: "Fixture.esp".into(), defined_in: "Fixture.esp".into(), form_id: 0x801 };
         assert_eq!(
             rows[0],
             ArmourRow {
                 label: "Fixture Cuirass".into(),
                 editor_id: "FixtureCuirass".into(),
                 slots: "Body".into(),
-                female: vec![Item { name: Some("Fixture Cuirass".into()), ..Item::from("meshes/fixture/quad.nif") }],
-                male: vec![Item { name: Some("Fixture Cuirass".into()), ..Item::from("meshes/fixture/quad.nif") }],
+                female: vec![Item { name: Some("Fixture Cuirass".into()), origin: Some(origin.clone()), ..Item::from("meshes/fixture/quad.nif") }],
+                male: vec![Item { name: Some("Fixture Cuirass".into()), origin: Some(origin.clone()), ..Item::from("meshes/fixture/quad.nif") }],
                 changes: None,
                 problems: vec![]
             }
@@ -1856,6 +2038,7 @@ pub(crate) mod tests {
         let mut preview = Preview::start(&ctx);
         // The picture on screen was made from a, b, c; a new load (without a) is still running.
         preview.loaded = Some(Ok(Loaded {
+            item_info: Vec::new(),
             items: ["meshes/a.nif", "meshes/b.nif", "meshes/c.nif"].map(String::from).to_vec(),
             meshes: 3,
             pose: None,
@@ -1866,6 +2049,24 @@ pub(crate) mod tests {
         preview.items = vec![Piece::file(Item::from("meshes/b.nif")), Piece::file(Item::from("meshes/c.nif"))];
         preview.hidden.insert("meshes/c.nif".into());
         assert_eq!(preview.hidden_groups(), [2], "c is the third mesh group of what is drawn, not the second of the list");
+    }
+
+    #[test]
+    fn a_load_says_where_each_item_came_from_and_which_textures_are_its_own() {
+        let paths = fixture_install("preview_item_info");
+        let mut worker = Worker::new(Duration::from_secs(60));
+        let items = vec![Item::from("meshes/fixture/quad.nif"), Item::from("meshes/fixture/nothing.nif")];
+        let request = Request { items, body: false, pose: false, sex: BodySex::Female };
+        let loaded = worker.load(1, &paths, &request, false).unwrap();
+        // One entry for each item, in order, including one the game doesn't have.
+        assert_eq!(loaded.items.len(), 2);
+        assert_eq!(loaded.item_info.len(), 2);
+        let quad = &loaded.item_info[0];
+        assert_eq!(quad.source.as_deref(), Some("loose: meshes/fixture/quad.nif"));
+        assert_eq!(quad.meshes, 1);
+        assert!(quad.textures.iter().any(|t| t.path.ends_with("red.dds")), "{:?}", quad.textures);
+        assert_eq!(loaded.item_info[1].source, None);
+        assert!(loaded.item_info[1].textures.is_empty());
     }
 
     #[test]
