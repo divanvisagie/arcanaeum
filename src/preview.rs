@@ -8,7 +8,7 @@
 //! uses, and says when the file the game would use for one of them changes,
 //! so a recoloured texture shows up as it is saved.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime};
@@ -205,8 +205,57 @@ struct Current {
     watched: Vec<(Watch, Print)>,
 }
 
+/// A model as read, before posing, with the files it depends on and how they were when it was read.
+struct Cached {
+    model: Model,
+    watched: Vec<(Watch, Print)>,
+}
+
+/// Models kept for the next load, so one that hasn't changed isn't read again; past this many,
+/// those not used by the latest load are dropped.
+const CACHE_LIMIT: usize = 120;
+
+/// The model under `key`, from the cache if every file it depends on is as it was, else read
+/// with `read` and kept. Returns a copy to merge and the files it depends on. A model that
+/// isn't there or can't be read isn't kept.
+fn cached(
+    cache: &mut HashMap<String, Cached>,
+    resolver: &AssetResolver,
+    key: String,
+    watch: &Watch,
+    read: impl FnOnce() -> Result<Option<Model>, String>,
+) -> Result<Option<(Model, Vec<(Watch, Print)>)>, String> {
+    if let Some(hit) = cache.get(&key) {
+        if hit.watched.iter().all(|(w, print)| Worker::print(resolver, w) == *print) {
+            return Ok(Some((hit.model.clone(), hit.watched.clone())));
+        }
+    }
+    cache.remove(&key);
+    let Some(model) = read()? else { return Ok(None) };
+    let mut files = vec![watch.clone()];
+    files.extend(model.textures.iter().map(|t| Watch::Asset(t.path.clone())));
+    let mut watched: Vec<(Watch, Print)> = Vec::new();
+    add_watched(&mut watched, files.into_iter().map(|w| {
+        let print = Worker::print(resolver, &w);
+        (w, print)
+    }).collect());
+    cache.insert(key, Cached { model: model.clone(), watched: watched.clone() });
+    Ok(Some((model, watched)))
+}
+
+/// Add the files not already there.
+fn add_watched(into: &mut Vec<(Watch, Print)>, files: Vec<(Watch, Print)>) {
+    for file in files {
+        if !into.iter().any(|(w, _)| *w == file.0) {
+            into.push(file);
+        }
+    }
+}
+
 struct Worker {
     poll: Duration,
+    /// Models read before, by what they are (see [`cached`]).
+    cache: HashMap<String, Cached>,
     /// The game's files, and its female and male skeletons (read once with them).
     resolver: Option<(PathBuf, AssetResolver, [Option<Skeleton>; 2])>,
     current: Option<Current>,
@@ -239,6 +288,10 @@ fn items_of(set: armour::ModelSet, name: Option<&str>) -> Vec<Item> {
 }
 
 impl Worker {
+    fn new(poll: Duration) -> Self {
+        Worker { poll, cache: HashMap::new(), resolver: None, current: None, catalog: None }
+    }
+
     fn resolver(&mut self, paths: &GamePaths, fresh: bool) -> Result<(&AssetResolver, &[Option<Skeleton>; 2]), String> {
         let stale = fresh || self.resolver.as_ref().is_none_or(|(data, _, _)| data != &paths.data_dir);
         if stale {
@@ -266,55 +319,60 @@ impl Worker {
     }
 
     fn load(&mut self, id: u64, paths: &GamePaths, request: &Request, fresh: bool) -> Result<Loaded, String> {
-        let (resolver, skeletons) = self.resolver(paths, fresh)?;
+        self.resolver(paths, fresh)?;
+        if fresh {
+            self.cache.clear();
+        }
+        let Worker { resolver, cache, .. } = self;
+        let (_, resolver, skeletons) = resolver.as_ref().expect("set by resolver()");
         let skeleton = skeletons[request.sex as usize].as_ref();
         let mut model = Model::default();
         let mut problems = Vec::new();
-        let mut watched = Vec::new();
+        let mut watched: Vec<(Watch, Print)> = Vec::new();
+        let mut used = HashSet::new();
         // For each mesh, the index of the item it came from, so the picture can leave an item out.
         let mut groups: Vec<usize> = Vec::new();
         for (index, item) in request.items.iter().enumerate() {
             let on_disk = Path::new(&item.path).is_file();
-            let loaded = if on_disk {
-                read_file(resolver, Path::new(&item.path)).map(Some)
-            } else {
-                read_asset(resolver, &item.path, &item.alts)
-            };
-            match loaded {
-                Ok(Some(m)) => {
+            let watch = if on_disk { Watch::File(PathBuf::from(&item.path)) } else { Watch::Asset(item.path.clone()) };
+            let key = format!("{}|{:?}", item.path, item.alts);
+            used.insert(key.clone());
+            let read = || if on_disk { read_file(resolver, Path::new(&item.path)).map(Some) } else { read_asset(resolver, &item.path, &item.alts) };
+            match cached(cache, resolver, key, &watch, read) {
+                Ok(Some((m, files))) => {
                     model.merge(m);
                     groups.resize(model.mesh_count(), index);
+                    add_watched(&mut watched, files);
                 }
-                Ok(None) => problems.push(format!("{}: the game has no such file", item.path)),
-                Err(e) => problems.push(format!("{}: {e}", item.path)),
+                Ok(None) => {
+                    problems.push(format!("{}: the game has no such file", item.path));
+                    add_watched(&mut watched, vec![(watch.clone(), Self::print(resolver, &watch))]);
+                }
+                Err(e) => {
+                    problems.push(format!("{}: {e}", item.path));
+                    add_watched(&mut watched, vec![(watch.clone(), Self::print(resolver, &watch))]);
+                }
             }
-            watched.push(if on_disk { Watch::File(PathBuf::from(&item.path)) } else { Watch::Asset(item.path.clone()) });
         }
         if request.body {
             for asset in request.sex.body() {
-                if let Ok(Some(body)) = Model::from_asset_shaded(resolver, asset, MAX_TEXTURE_SIDE) {
+                let key = format!("body|{asset}");
+                used.insert(key.clone());
+                let read = || Ok(Model::from_asset_shaded(resolver, asset, MAX_TEXTURE_SIDE).ok().flatten());
+                if let Ok(Some((body, files))) = cached(cache, resolver, key, &Watch::Asset(asset.to_string()), read) {
                     model.merge_underlay(body);
-                    watched.push(Watch::Asset(asset.to_string()));
+                    add_watched(&mut watched, files);
                 }
             }
+        }
+        // Models of items taken out stay for a while, so putting one back costs nothing.
+        if cache.len() > CACHE_LIMIT {
+            cache.retain(|k, _| used.contains(k));
         }
         if model.mesh_count() == 0 {
             return Err(if problems.is_empty() { "nothing to draw: no meshes it can read".into() } else { problems.join("\n") });
         }
         let pose = if request.pose { skeleton.map(|sk| model.pose(sk)) } else { None };
-        for t in &model.textures {
-            let w = Watch::Asset(t.path.clone());
-            if !watched.contains(&w) {
-                watched.push(w);
-            }
-        }
-        let watched = watched
-            .into_iter()
-            .map(|w| {
-                let print = Self::print(resolver, &w);
-                (w, print)
-            })
-            .collect();
         let loaded = Loaded {
             meshes: model.mesh_count(),
             pose,
@@ -422,7 +480,7 @@ fn coalesce(jobs: Vec<Job>) -> Vec<Job> {
 }
 
 fn run(jobs: Receiver<Job>, replies: Sender<Reply>, ctx: egui::Context, poll: Duration) {
-    let mut worker = Worker { poll, resolver: None, current: None, catalog: None };
+    let mut worker = Worker::new(poll);
     loop {
         let mut batch = match jobs.recv_timeout(worker.poll) {
             Ok(job) => vec![job],
@@ -1378,6 +1436,39 @@ pub(crate) mod tests {
         replies.recv_timeout(Duration::from_secs(10)).expect("the worker answers")
     }
 
+    /// How long it takes to change a character's outfit by one item, on a real install:
+    /// `ARCANAEUM_SHOT_DATA`, `ARCANAEUM_SHOT_PLUGINS` and `ARCANAEUM_TIME_SAVE` (a save), then
+    /// `cargo test reload_timing -- --ignored --nocapture`. Reads only.
+    #[test]
+    #[ignore = "needs a real install and a save; see the doc comment"]
+    fn reload_timing() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+        let data = PathBuf::from(var("ARCANAEUM_SHOT_DATA"));
+        let game = data.parent().unwrap().to_path_buf();
+        let paths = GamePaths {
+            data_dir: data,
+            plugins_txt: PathBuf::from(var("ARCANAEUM_SHOT_PLUGINS")),
+            ccc_path: game.join("Skyrim.ccc"),
+            saves_dir: game.join("no-saves/Saves"),
+            edition: Edition::Gog,
+            prefix: None,
+        };
+        let mut worker = Worker::new(Duration::from_secs(60));
+        let dressed = worker.outfit(Path::new(&var("ARCANAEUM_TIME_SAVE")), &paths, BodySex::Female).expect("the outfit reads");
+        let all = dressed.items;
+        let request = |items: &[Item]| Request { items: items.to_vec(), body: true, pose: true, sex: BodySex::Female };
+        let time = |worker: &mut Worker, what: &str, items: &[Item], fresh: bool| {
+            let started = Instant::now();
+            worker.load(1, &paths, &request(items), fresh).expect("loads");
+            println!("{what}: {:?}", started.elapsed());
+        };
+        println!("{} items", all.len());
+        time(&mut worker, "first load, everything", &all, true);
+        time(&mut worker, "load again, nothing changed", &all, false);
+        time(&mut worker, "remove one item", &all[..all.len() - 1], false);
+        time(&mut worker, "add it back", &all, false);
+    }
+
     /// Renders models from a real install on the GPU, offscreen, and writes a PNG, so the result can be
     /// looked at without a window. Reads only. Run with the game and where to write, e.g.:
     /// `ARCANAEUM_SHOT_DATA=".../Skyrim Special Edition/Data" ARCANAEUM_SHOT_PLUGINS=".../Plugins.txt"
@@ -1410,7 +1501,7 @@ pub(crate) mod tests {
             pose: true,
             sex: BodySex::Female,
         };
-        let mut worker = Worker { poll: Duration::from_secs(60), resolver: None, current: None, catalog: None };
+        let mut worker = Worker::new(Duration::from_secs(60));
         let loaded = worker.load(1, &paths, &request, true).expect("the models load");
         for w in &loaded.warnings {
             println!("warning: {w}");
@@ -1704,6 +1795,45 @@ pub(crate) mod tests {
         assert_eq!(conflicts[1], None);
         let (hidden, why) = conflicts[2].clone().unwrap();
         assert!(hidden && why.contains("meshes/body.nif (slot 32)"));
+    }
+
+    #[test]
+    fn a_model_is_read_once_until_a_file_it_uses_changes() {
+        let paths = fixture_install("preview_cache");
+        let mut worker = Worker::new(Duration::from_secs(60));
+        let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex: BodySex::Female };
+        let centre = |worker: &Worker| {
+            let options = Options { width: 64, height: 64, supersample: 1, background: [0, 0, 0, 0], ..Options::default() };
+            let image = render::render(&worker.current.as_ref().unwrap().model, &Camera::default(), &options);
+            image.pixels[(32 * 64 + 32) * 4..][..4].to_vec()
+        };
+        worker.load(1, &paths, &request, false).unwrap();
+        let red = centre(&worker);
+        assert!(red[0] > 100 && red[2] < 40, "{red:?}");
+        assert_eq!(worker.cache.len(), 1);
+
+        // Loaded again, nothing changed: the same model is used, not read again.
+        let before = worker.cache.values().next().unwrap().watched.clone();
+        worker.load(2, &paths, &request, false).unwrap();
+        assert_eq!(worker.cache.len(), 1);
+        assert_eq!(worker.cache.values().next().unwrap().watched, before);
+        assert_eq!(centre(&worker), red);
+
+        // The texture is replaced on disk: the next load reads the model again and sees it.
+        let texture = paths.data_dir.join("textures/fixture/red.dds");
+        std::fs::write(&texture, BLUE).unwrap();
+        std::fs::File::options().write(true).open(&texture).unwrap().set_modified(SystemTime::now() + Duration::from_secs(60)).unwrap();
+        worker.load(3, &paths, &request, false).unwrap();
+        let blue = centre(&worker);
+        assert!(blue[2] > 100 && blue[0] < 40, "{blue:?}");
+        assert_eq!(worker.cache.len(), 1);
+
+        // Taking the item out keeps its model; a reload from scratch drops it.
+        let none = Request { items: vec![Item::from("meshes/fixture/missing.nif")], ..request.clone() };
+        let _ = worker.load(4, &paths, &none, false);
+        assert_eq!(worker.cache.len(), 1);
+        worker.load(5, &paths, &request, true).unwrap();
+        assert_eq!(worker.cache.len(), 1);
     }
 
     #[test]
