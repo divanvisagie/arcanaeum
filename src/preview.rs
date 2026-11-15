@@ -57,11 +57,23 @@ pub struct Origin {
     pub form_id: u32,
     /// What the game says about it: type, rating, weight, value, enchantment.
     pub stats: armour::ArmourStats,
+    /// The load order has Survival Mode, so its warmth is worth showing.
+    pub survival: bool,
 }
 
+/// The Creation Club plugin that adds Survival Mode.
+const SURVIVAL_PLUGIN: &str = "ccQDRSSE001-SurvivalMode.esl";
+
 impl Origin {
-    fn of(a: &armour::Armour) -> Self {
-        Origin { editor_id: a.editor_id.clone(), plugin: a.plugin.clone(), defined_in: a.defined_in.clone(), form_id: a.key.id, stats: a.stats.clone() }
+    fn of(a: &armour::Armour, catalog: &ArmourCatalog) -> Self {
+        Origin {
+            editor_id: a.editor_id.clone(),
+            plugin: a.plugin.clone(),
+            defined_in: a.defined_in.clone(),
+            form_id: a.key.id,
+            stats: a.stats.clone(),
+            survival: catalog.has_plugin(SURVIVAL_PLUGIN),
+        }
     }
 }
 
@@ -116,6 +128,11 @@ fn stat_rows(item: &Item) -> Vec<(&'static str, String)> {
         let slots = (0..32).filter(|b| item.slots & (1 << b) != 0).map(|b| slot_label(30 + b)).collect::<Vec<_>>().join(", ");
         rows.push((if item.slots.count_ones() == 1 { "Slot" } else { "Slots" }, slots));
     }
+    if origin.survival {
+        if let Some(warmth) = survival_warmth(item) {
+            rows.push(("Survival warmth", warmth));
+        }
+    }
     if let Some(ench) = &stats.enchantment {
         let line = |e: &armour::EnchantEffect| {
             let lasts = if e.duration > 0 { format!(" for {} s", e.duration) } else { String::new() };
@@ -138,6 +155,25 @@ fn stat_rows(item: &Item) -> Vec<(&'static str, String)> {
     }
     rows.push(("Editor ID", origin.editor_id.clone()));
     rows
+}
+
+/// How warm an item is in Survival Mode: the tier the game's keywords give it. Armour with
+/// neither keyword is the normal tier, but only for what the game warms with (head and hair, body, hands
+/// and feet); jewellery and the like don't count, so they say nothing. The game turns the tier
+/// into a number itself, in its engine, so there is no number here.
+fn survival_warmth(item: &Item) -> Option<String> {
+    let keywords = &item.origin.as_ref()?.stats.keywords;
+    let has = |name: &str| keywords.iter().any(|k| k == name);
+    let tier = if has("Survival_ArmorWarm") {
+        "Warm"
+    } else if has("Survival_ArmorCold") {
+        "Cold"
+    } else if [30, 31, 32, 33, 37].iter().any(|slot| item.slots & (1 << (slot - 30)) != 0) {
+        "Normal"
+    } else {
+        return None;
+    };
+    Some(if has("Survival_BodyAndHead") { format!("{tier}, counts for body and head") } else { tier.to_string() })
 }
 
 /// The biped slot's name, for the ones the game names.
@@ -512,7 +548,7 @@ impl Worker {
             .into_iter()
             .map(|a| {
                 let name = a.name.clone().filter(|n| !n.is_empty());
-                let origin = Origin::of(&a);
+                let origin = Origin::of(&a, catalog);
                 ArmourRow {
                 label: a.label().to_string(),
                 slots: a.slot_names().join(", "),
@@ -549,7 +585,7 @@ impl Worker {
         for a in armours {
             let label = a.label().to_string();
             let name = a.name.clone().filter(|n| !n.is_empty());
-            let origin = Origin::of(&a);
+            let origin = Origin::of(&a, catalog);
             let piece = Piece { female: items_of(a.female, name.as_deref(), &origin), male: items_of(a.male, name.as_deref(), &origin) };
             if piece.items(sex).is_empty() {
                 notes.push(format!("{label} has no model to show"));
@@ -1902,7 +1938,7 @@ pub(crate) mod tests {
         let Reply::Armours { plugin, result: Ok(rows) } = next(&replies) else { panic!() };
         assert_eq!(plugin, "Fixture.esp");
         assert_eq!(rows.len(), 2);
-        let origin = Origin { editor_id: "FixtureCuirass".into(), plugin: "Fixture.esp".into(), defined_in: "Fixture.esp".into(), form_id: 0x801, stats: armour::ArmourStats { kind: Some(armour::ArmourKind::Heavy), ..Default::default() } };
+        let origin = Origin { editor_id: "FixtureCuirass".into(), plugin: "Fixture.esp".into(), defined_in: "Fixture.esp".into(), form_id: 0x801, stats: armour::ArmourStats { kind: Some(armour::ArmourKind::Heavy), ..Default::default() }, survival: false };
         assert_eq!(
             rows[0],
             ArmourRow {
@@ -2105,7 +2141,7 @@ pub(crate) mod tests {
             keywords: ["ArmorMaterialIron", "ArmorCuirass", "VendorItemArmor"].map(String::from).to_vec(),
             enchantment: Some(Enchantment { name: "Fortify Sneak".into(), effects: vec![EnchantEffect { name: "Fortify Sneak".into(), magnitude: 15.0, duration: 30 }] }),
         };
-        let origin = Origin { editor_id: "ArmorIronCuirass".into(), plugin: "Skyrim.esm".into(), defined_in: "Skyrim.esm".into(), form_id: 0x12E49, stats };
+        let origin = Origin { editor_id: "ArmorIronCuirass".into(), plugin: "Skyrim.esm".into(), defined_in: "Skyrim.esm".into(), form_id: 0x12E49, stats, survival: false };
         let item = Item { slots: 1 << 2, origin: Some(origin), ..Item::from("meshes/a.nif") };
         let rows = stat_rows(&item);
         let get = |label: &str| rows.iter().find(|(l, _)| *l == label).map(|(_, v)| v.as_str());
@@ -2120,6 +2156,34 @@ pub(crate) mod tests {
         assert_eq!(get("Changed by"), None, "the plugin that adds it is the one that changes it");
         // A model added by file has no record to describe.
         assert!(stat_rows(&Item::from("meshes/b.nif")).is_empty());
+    }
+
+    #[test]
+    fn survival_warmth_is_the_keywords_tier_and_only_with_survival_mode() {
+        let item = |slots: u32, keywords: &[&str], survival: bool| Item {
+            slots,
+            origin: Some(Origin {
+                editor_id: "X".into(),
+                plugin: "A.esp".into(),
+                defined_in: "A.esp".into(),
+                form_id: 1,
+                stats: armour::ArmourStats { keywords: keywords.iter().map(|k| k.to_string()).collect(), ..Default::default() },
+                survival,
+            }),
+            ..Item::from("meshes/a.nif")
+        };
+        let warmth = |i: &Item| stat_rows(i).into_iter().find(|(l, _)| *l == "Survival warmth").map(|(_, v)| v);
+        let body = 1 << 2;
+        assert_eq!(warmth(&item(body, &["Survival_ArmorWarm"], true)).as_deref(), Some("Warm"));
+        assert_eq!(warmth(&item(body, &["Survival_ArmorCold"], true)).as_deref(), Some("Cold"));
+        assert_eq!(warmth(&item(body, &[], true)).as_deref(), Some("Normal"));
+        assert_eq!(warmth(&item(body, &["Survival_ArmorWarm", "Survival_BodyAndHead"], true)).as_deref(), Some("Warm, counts for body and head"));
+        // A hood sits on the hair slot (31), and still counts as headwear.
+        assert_eq!(warmth(&item(1 << 1, &[], true)).as_deref(), Some("Normal"));
+        // A ring (slot 36) isn't warmed with, unless the game says so.
+        assert_eq!(warmth(&item(1 << 6, &[], true)), None);
+        // Without Survival Mode there is no such row at all.
+        assert_eq!(warmth(&item(body, &["Survival_ArmorWarm"], false)), None);
     }
 
     #[test]
