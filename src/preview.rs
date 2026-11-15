@@ -55,12 +55,89 @@ pub struct Origin {
     pub defined_in: String,
     /// The FormID without its plugin index.
     pub form_id: u32,
+    /// What the game says about it: type, rating, weight, value, enchantment.
+    pub stats: armour::ArmourStats,
 }
 
 impl Origin {
     fn of(a: &armour::Armour) -> Self {
-        Origin { editor_id: a.editor_id.clone(), plugin: a.plugin.clone(), defined_in: a.defined_in.clone(), form_id: a.key.id }
+        Origin { editor_id: a.editor_id.clone(), plugin: a.plugin.clone(), defined_in: a.defined_in.clone(), form_id: a.key.id, stats: a.stats.clone() }
     }
+}
+
+/// A number as the game shows it: whole when it is, else one decimal.
+fn number(v: f32) -> String {
+    if (v - v.round()).abs() < 0.05 { format!("{v:.0}") } else { format!("{v:.1}") }
+}
+
+/// What the game says about an item, as rows of label and value: its type, rating, weight, value,
+/// slots, enchantment and the mod it comes from. Empty for a model that came from a file.
+fn stat_rows(item: &Item) -> Vec<(&'static str, String)> {
+    let Some(origin) = &item.origin else { return Vec::new() };
+    let stats = &origin.stats;
+    let mut rows = Vec::new();
+    // What it is: the keywords the game sorts armour by.
+    let piece = stats.keywords.iter().find_map(|k| {
+        Some(match k.as_str() {
+            "ArmorHelmet" => "Helmet",
+            "ArmorCuirass" => "Cuirass",
+            "ArmorGauntlets" => "Gauntlets",
+            "ArmorBoots" => "Boots",
+            "ArmorShield" => "Shield",
+            "ClothingBody" => "Body clothing",
+            "ClothingHead" => "Headwear",
+            "ClothingHands" => "Gloves",
+            "ClothingFeet" => "Footwear",
+            "ClothingCirclet" => "Circlet",
+            "ClothingNecklace" => "Necklace",
+            "ClothingRing" => "Ring",
+            _ => return None,
+        })
+    });
+    let kind = stats.kind.map(|k| match k {
+        armour::ArmourKind::Light => "Light armour",
+        armour::ArmourKind::Heavy => "Heavy armour",
+        armour::ArmourKind::Clothing => "Clothing",
+    });
+    match (kind, piece) {
+        (Some(kind), Some(piece)) => rows.push(("Type", format!("{kind}, {piece}"))),
+        (Some(one), None) | (None, Some(one)) => rows.push(("Type", one.to_string())),
+        (None, None) => {}
+    }
+    if let Some(material) = stats.keywords.iter().find_map(|k| k.split_once("ArmorMaterial").map(|(_, m)| m)).filter(|m| !m.is_empty()) {
+        rows.push(("Material", material.to_string()));
+    }
+    if stats.kind != Some(armour::ArmourKind::Clothing) || stats.rating > 0.0 {
+        rows.push(("Armour rating", number(stats.rating)));
+    }
+    rows.push(("Weight", number(stats.weight)));
+    rows.push(("Value", format!("{} gold", stats.value)));
+    if item.slots != 0 {
+        let slots = (0..32).filter(|b| item.slots & (1 << b) != 0).map(|b| slot_label(30 + b)).collect::<Vec<_>>().join(", ");
+        rows.push((if item.slots.count_ones() == 1 { "Slot" } else { "Slots" }, slots));
+    }
+    if let Some(ench) = &stats.enchantment {
+        let line = |e: &armour::EnchantEffect| {
+            let lasts = if e.duration > 0 { format!(" for {} s", e.duration) } else { String::new() };
+            format!("{} {}{lasts}", e.name, number(e.magnitude))
+        };
+        match ench.effects.as_slice() {
+            // One effect that is named as the enchantment is: say it once.
+            [only] if only.name == ench.name => rows.push(("Enchantment", line(only))),
+            effects => {
+                rows.push(("Enchantment", ench.name.clone()));
+                rows.extend(effects.iter().map(|e| ("", line(e))));
+            }
+        }
+    } else if stats.keywords.iter().any(|k| k == "MagicDisallowEnchanting") {
+        rows.push(("Enchantment", "can't be enchanted".to_string()));
+    }
+    rows.push(("Mod", origin.defined_in.clone()));
+    if !origin.plugin.eq_ignore_ascii_case(&origin.defined_in) {
+        rows.push(("Changed by", origin.plugin.clone()));
+    }
+    rows.push(("Editor ID", origin.editor_id.clone()));
+    rows
 }
 
 /// The biped slot's name, for the ones the game names.
@@ -192,22 +269,9 @@ impl ArmourRow {
     }
 }
 
-/// What one item of a load brought, for the details.
-#[derive(Debug, Clone, Default)]
-pub struct ItemInfo {
-    /// Where the game gets the model: the file or archive that wins.
-    pub source: Option<String>,
-    /// Other copies of the model that the winner hides.
-    pub shadowed: Vec<String>,
-    pub meshes: usize,
-    pub textures: Vec<TextureStatus>,
-}
-
 /// What loading a request found.
 #[derive(Debug, Clone)]
 pub struct Loaded {
-    /// What each of `items` brought: where its model came from, its meshes and textures.
-    pub item_info: Vec<ItemInfo>,
     /// The paths of the items the scene was made from, in order: the tags on its meshes are
     /// positions in this list.
     pub items: Vec<String>,
@@ -379,7 +443,6 @@ impl Worker {
         let mut used = HashSet::new();
         // For each mesh, the index of the item it came from, so the picture can leave an item out.
         let mut groups: Vec<usize> = Vec::new();
-        let mut info: Vec<ItemInfo> = Vec::new();
         for (index, item) in request.items.iter().enumerate() {
             let on_disk = Path::new(&item.path).is_file();
             let watch = if on_disk { Watch::File(PathBuf::from(&item.path)) } else { Watch::Asset(item.path.clone()) };
@@ -388,26 +451,15 @@ impl Worker {
             let read = || if on_disk { read_file(resolver, Path::new(&item.path)).map(Some) } else { read_asset(resolver, &item.path, &item.alts) };
             match cached(cache, resolver, key, &watch, read) {
                 Ok(Some((m, files))) => {
-                    let (source, shadowed) = if on_disk {
-                        (Some(format!("file on disk: {}", item.path)), Vec::new())
-                    } else {
-                        match resolver.resolve(&item.path) {
-                            Some(r) => (Some(resolver.describe(&r.winner)), r.shadowed.iter().map(|s| resolver.describe(s)).collect()),
-                            None => (None, Vec::new()),
-                        }
-                    };
-                    info.push(ItemInfo { source, shadowed, meshes: m.mesh_count(), textures: m.textures.clone() });
                     model.merge(m);
                     groups.resize(model.mesh_count(), index);
                     add_watched(&mut watched, files);
                 }
                 Ok(None) => {
-                    info.push(ItemInfo::default());
                     problems.push(format!("{}: the game has no such file", item.path));
                     add_watched(&mut watched, vec![(watch.clone(), Self::print(resolver, &watch))]);
                 }
                 Err(e) => {
-                    info.push(ItemInfo::default());
                     problems.push(format!("{}: {e}", item.path));
                     add_watched(&mut watched, vec![(watch.clone(), Self::print(resolver, &watch))]);
                 }
@@ -433,7 +485,6 @@ impl Worker {
         }
         let pose = if request.pose { skeleton.map(|sk| model.pose(sk)) } else { None };
         let loaded = Loaded {
-            item_info: info,
             items: request.items.iter().map(|i| i.path.clone()).collect(),
             meshes: model.mesh_count(),
             pose,
@@ -1065,7 +1116,7 @@ impl Preview {
                 // and showed the text cursor made the rows hard to hit.
                 ui.style_mut().interaction.selectable_labels = false;
                 self.items_ui(ui, paths);
-                self.details_ui(ui, colours);
+                self.details_ui(ui);
                 ui.separator();
                 self.report_ui(ui, colours);
             });
@@ -1303,8 +1354,8 @@ impl Preview {
         }
     }
 
-    /// What is known of the selected item, under the list.
-    fn details_ui(&self, ui: &mut egui::Ui, colours: &Colours) {
+    /// What the game says about the selected item, under the list.
+    fn details_ui(&self, ui: &mut egui::Ui) {
         let Some(path) = self.selected.as_deref() else {
             if !self.items.is_empty() {
                 ui.weak("Select an item to see its details.");
@@ -1312,10 +1363,6 @@ impl Preview {
             return;
         };
         let Some(item) = self.items.iter().flat_map(|p| p.items(self.sex)).find(|i| i.path == path) else { return };
-        let info = match &self.loaded {
-            Some(Ok(loaded)) => loaded.items.iter().position(|p| p == path).and_then(|at| loaded.item_info.get(at)),
-            _ => None,
-        };
         let (rows, conflicts) = self.rows();
         let conflict = rows
             .iter()
@@ -1326,68 +1373,20 @@ impl Preview {
         let height = (ui.available_height() * 0.7).max(120.0);
         egui::ScrollArea::vertical().id_salt("preview-details").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
             ui.strong(item.name.as_deref().unwrap_or(&item.label()));
-            let hidden = self.hidden.contains(path);
+            let stats = stat_rows(item);
+            if stats.is_empty() {
+                ui.weak("Nothing from the game's records: this model was added by file.");
+            }
             egui::Grid::new("preview-details-grid").num_columns(2).spacing([10.0, 3.0]).show(ui, |ui| {
-                let mut row = |ui: &mut egui::Ui, name: &str, value: String| {
-                    ui.weak(name);
+                for (label, value) in stats {
+                    ui.weak(label);
                     ui.add(egui::Label::new(value).wrap());
                     ui.end_row();
-                };
-                row(ui, "Model", item.path.clone());
-                if let Some(info) = info {
-                    if let Some(source) = &info.source {
-                        row(ui, "From", source.clone());
-                    }
-                    if !info.shadowed.is_empty() {
-                        row(ui, "Also in", format!("{} (hidden by the above)", info.shadowed.join(", ")));
-                    }
-                    row(ui, "Meshes", info.meshes.to_string());
-                }
-                if let Some(origin) = &item.origin {
-                    row(ui, "Armour", origin.editor_id.clone());
-                    row(ui, "Form ID", format!("{:06X}", origin.form_id));
-                    row(ui, "Added by", origin.defined_in.clone());
-                    if !origin.plugin.eq_ignore_ascii_case(&origin.defined_in) {
-                        row(ui, "Changed by", origin.plugin.clone());
-                    }
-                }
-                if item.slots != 0 {
-                    let slots = (0..32).filter(|b| item.slots & (1 << b) != 0).map(|b| slot_label(30 + b)).collect::<Vec<_>>().join(", ");
-                    row(ui, if item.slots.count_ones() == 1 { "Slot" } else { "Slots" }, slots);
-                }
-                if !item.alts.is_empty() {
-                    row(ui, "Texture swaps", item.alts.iter().map(|a| a.shape.clone()).collect::<Vec<_>>().join(", "));
-                }
-                if hidden {
-                    row(ui, "Shown", "hidden from the picture".to_string());
                 }
             });
             if let Some((hidden_item, why)) = conflict {
                 let (colour, what) = if hidden_item { (ui.visuals().warn_fg_color, "Slot conflict, hidden") } else { (ui.visuals().error_fg_color, "Slot conflict") };
                 ui.add(egui::Label::new(egui::RichText::new(format!("{what}: {why}")).color(colour)).wrap());
-            }
-            if let Some(info) = info.filter(|i| !i.textures.is_empty()) {
-                ui.add_space(6.0);
-                ui.weak("Textures");
-                let mut last = "";
-                for t in &info.textures {
-                    if t.mesh != last {
-                        ui.strong(&t.mesh);
-                        last = &t.mesh;
-                    }
-                    let file = t.path.rsplit(['/', '\\']).next().unwrap_or(&t.path);
-                    match &t.result {
-                        TextureResult::Found { source, .. } => {
-                            ui.label(format!("{}: {file}", slot_name(t.slot))).on_hover_text(format!("{}\n{source}", t.path));
-                        }
-                        TextureResult::Missing => {
-                            ui.colored_label(colours.missing, format!("{}: {file}  MISSING", slot_name(t.slot))).on_hover_text(&t.path);
-                        }
-                        TextureResult::Unreadable(why) => {
-                            ui.colored_label(colours.missing, format!("{}: {file}  unreadable: {why}", slot_name(t.slot)));
-                        }
-                    }
-                }
             }
         });
     }
@@ -1903,7 +1902,7 @@ pub(crate) mod tests {
         let Reply::Armours { plugin, result: Ok(rows) } = next(&replies) else { panic!() };
         assert_eq!(plugin, "Fixture.esp");
         assert_eq!(rows.len(), 2);
-        let origin = Origin { editor_id: "FixtureCuirass".into(), plugin: "Fixture.esp".into(), defined_in: "Fixture.esp".into(), form_id: 0x801 };
+        let origin = Origin { editor_id: "FixtureCuirass".into(), plugin: "Fixture.esp".into(), defined_in: "Fixture.esp".into(), form_id: 0x801, stats: armour::ArmourStats { kind: Some(armour::ArmourKind::Heavy), ..Default::default() } };
         assert_eq!(
             rows[0],
             ArmourRow {
@@ -2041,7 +2040,6 @@ pub(crate) mod tests {
         let mut preview = Preview::start(&ctx);
         // The picture on screen was made from a, b, c; a new load (without a) is still running.
         preview.loaded = Some(Ok(Loaded {
-            item_info: Vec::new(),
             items: ["meshes/a.nif", "meshes/b.nif", "meshes/c.nif"].map(String::from).to_vec(),
             meshes: 3,
             pose: None,
@@ -2052,24 +2050,6 @@ pub(crate) mod tests {
         preview.items = vec![Piece::file(Item::from("meshes/b.nif")), Piece::file(Item::from("meshes/c.nif"))];
         preview.hidden.insert("meshes/c.nif".into());
         assert_eq!(preview.hidden_groups(), [2], "c is the third mesh group of what is drawn, not the second of the list");
-    }
-
-    #[test]
-    fn a_load_says_where_each_item_came_from_and_which_textures_are_its_own() {
-        let paths = fixture_install("preview_item_info");
-        let mut worker = Worker::new(Duration::from_secs(60));
-        let items = vec![Item::from("meshes/fixture/quad.nif"), Item::from("meshes/fixture/nothing.nif")];
-        let request = Request { items, body: false, pose: false, sex: BodySex::Female };
-        let loaded = worker.load(1, &paths, &request, false).unwrap();
-        // One entry for each item, in order, including one the game doesn't have.
-        assert_eq!(loaded.items.len(), 2);
-        assert_eq!(loaded.item_info.len(), 2);
-        let quad = &loaded.item_info[0];
-        assert_eq!(quad.source.as_deref(), Some("loose: meshes/fixture/quad.nif"));
-        assert_eq!(quad.meshes, 1);
-        assert!(quad.textures.iter().any(|t| t.path.ends_with("red.dds")), "{:?}", quad.textures);
-        assert_eq!(loaded.item_info[1].source, None);
-        assert!(loaded.item_info[1].textures.is_empty());
     }
 
     /// The pixel position of the text `text` in a frame's output.
@@ -2112,6 +2092,34 @@ pub(crate) mod tests {
         frame(&mut preview, vec![button(at, true)]);
         frame(&mut preview, vec![button(at, false)]);
         assert_eq!(preview.selected.as_deref(), Some("meshes/fixture/a.nif"));
+    }
+
+    #[test]
+    fn an_item_is_described_by_what_the_game_says_about_it() {
+        use armour::{ArmourKind, ArmourStats, EnchantEffect, Enchantment};
+        let stats = ArmourStats {
+            kind: Some(ArmourKind::Heavy),
+            rating: 25.0,
+            weight: 28.5,
+            value: 125,
+            keywords: ["ArmorMaterialIron", "ArmorCuirass", "VendorItemArmor"].map(String::from).to_vec(),
+            enchantment: Some(Enchantment { name: "Fortify Sneak".into(), effects: vec![EnchantEffect { name: "Fortify Sneak".into(), magnitude: 15.0, duration: 30 }] }),
+        };
+        let origin = Origin { editor_id: "ArmorIronCuirass".into(), plugin: "Skyrim.esm".into(), defined_in: "Skyrim.esm".into(), form_id: 0x12E49, stats };
+        let item = Item { slots: 1 << 2, origin: Some(origin), ..Item::from("meshes/a.nif") };
+        let rows = stat_rows(&item);
+        let get = |label: &str| rows.iter().find(|(l, _)| *l == label).map(|(_, v)| v.as_str());
+        assert_eq!(get("Type"), Some("Heavy armour, Cuirass"));
+        assert_eq!(get("Material"), Some("Iron"));
+        assert_eq!(get("Armour rating"), Some("25"));
+        assert_eq!(get("Weight"), Some("28.5"));
+        assert_eq!(get("Value"), Some("125 gold"));
+        assert_eq!(get("Slot"), Some("32 Body"));
+        assert_eq!(get("Mod"), Some("Skyrim.esm"));
+        assert_eq!(get("Enchantment"), Some("Fortify Sneak 15 for 30 s"), "an effect named as its enchantment is one row");
+        assert_eq!(get("Changed by"), None, "the plugin that adds it is the one that changes it");
+        // A model added by file has no record to describe.
+        assert!(stat_rows(&Item::from("meshes/b.nif")).is_empty());
     }
 
     #[test]
