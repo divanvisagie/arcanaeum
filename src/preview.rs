@@ -164,6 +164,9 @@ impl ArmourRow {
 /// What loading a request found.
 #[derive(Debug, Clone)]
 pub struct Loaded {
+    /// The paths of the items the scene was made from, in order: the tags on its meshes are
+    /// positions in this list.
+    pub items: Vec<String>,
     pub meshes: usize,
     /// What posing on the skeleton did, or `None` if it was off or the install has no skeleton.
     pub pose: Option<PoseReport>,
@@ -374,6 +377,7 @@ impl Worker {
         }
         let pose = if request.pose { skeleton.map(|sk| model.pose(sk)) } else { None };
         let loaded = Loaded {
+            items: request.items.iter().map(|i| i.path.clone()).collect(),
             meshes: model.mesh_count(),
             pose,
             textures: model.textures.clone(),
@@ -801,9 +805,15 @@ impl Preview {
         self.items.iter().flat_map(|p| p.items(self.sex).iter().cloned()).collect()
     }
 
-    /// Which of `models()` are hidden: their positions, which the scene's meshes are tagged with.
+    /// Which of the drawn scene's items are hidden: the positions its meshes are tagged with.
+    /// They are positions in the list the drawn scene was made from, which isn't the current
+    /// list while a change is loading.
     fn hidden_groups(&self) -> Vec<usize> {
-        self.models().iter().enumerate().filter(|(_, m)| self.hidden.contains(&m.path)).map(|(i, _)| i).collect()
+        let drawn: Vec<String> = match &self.loaded {
+            Some(Ok(loaded)) => loaded.items.clone(),
+            _ => self.models().into_iter().map(|m| m.path).collect(),
+        };
+        drawn.iter().enumerate().filter(|(_, path)| self.hidden.contains(*path)).map(|(i, _)| i).collect()
     }
 
     fn load(&mut self, paths: &GamePaths, fresh: bool) {
@@ -1327,7 +1337,8 @@ impl Preview {
 
         // Drawn live on the GPU: the scene, the camera and the size on screen go to a paint callback.
         let gpu_scene = match &self.loaded {
-            Some(Ok(loaded)) if !self.loading => loaded.scene.clone(),
+            // While the next load runs, the last scene stays on screen; the new one replaces it.
+            Some(Ok(loaded)) => loaded.scene.clone(),
             _ => None,
         };
         if let Some(scene) = gpu_scene {
@@ -1834,6 +1845,24 @@ pub(crate) mod tests {
         assert_eq!(worker.cache.len(), 1);
         worker.load(5, &paths, &request, true).unwrap();
         assert_eq!(worker.cache.len(), 1);
+    }
+
+    #[test]
+    fn hiding_follows_the_list_the_drawn_scene_was_made_from() {
+        let ctx = egui::Context::default();
+        let mut preview = Preview::start(&ctx);
+        // The picture on screen was made from a, b, c; a new load (without a) is still running.
+        preview.loaded = Some(Ok(Loaded {
+            items: ["meshes/a.nif", "meshes/b.nif", "meshes/c.nif"].map(String::from).to_vec(),
+            meshes: 3,
+            pose: None,
+            textures: Vec::new(),
+            warnings: Vec::new(),
+            scene: None,
+        }));
+        preview.items = vec![Piece::file(Item::from("meshes/b.nif")), Piece::file(Item::from("meshes/c.nif"))];
+        preview.hidden.insert("meshes/c.nif".into());
+        assert_eq!(preview.hidden_groups(), [2], "c is the third mesh group of what is drawn, not the second of the list");
     }
 
     #[test]
