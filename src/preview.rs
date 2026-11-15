@@ -1061,6 +1061,9 @@ impl Preview {
             .default_size(380.0)
             .resizable(true)
             .show(ui, |ui| {
+                // Nothing here is for selecting text (Copy Report has it): labels that took clicks
+                // and showed the text cursor made the rows hard to hit.
+                ui.style_mut().interaction.selectable_labels = false;
                 self.items_ui(ui, paths);
                 self.details_ui(ui, colours);
                 ui.separator();
@@ -1219,7 +1222,7 @@ impl Preview {
                 let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y + 2.0);
                 let rect = egui::Rect::from_min_size(ui.cursor().min, row);
                 // Registered before the row's own widgets, so their clicks win over the row's.
-                let response = ui.interact(rect, ui.id().with(("item", i, n)), egui::Sense::click());
+                let response = ui.interact(rect, ui.id().with(("item", i, n)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                 if response.clicked() {
                     select = Some(item.path.clone());
                 }
@@ -2067,6 +2070,48 @@ pub(crate) mod tests {
         assert!(quad.textures.iter().any(|t| t.path.ends_with("red.dds")), "{:?}", quad.textures);
         assert_eq!(loaded.item_info[1].source, None);
         assert!(loaded.item_info[1].textures.is_empty());
+    }
+
+    /// The pixel position of the text `text` in a frame's output.
+    fn text_at(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+        fn find(shape: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.galley.rect.translate(t.pos.to_vec2()).center()),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, text)),
+                _ => None,
+            }
+        }
+        output.shapes.iter().rev().find_map(|s| find(&s.shape, text))
+    }
+
+    #[test]
+    fn clicking_the_text_of_a_row_selects_it_and_shows_a_pointer() {
+        let paths = fixture_install("preview_select");
+        let ctx = egui::Context::default();
+        let mut preview = Preview::start(&ctx);
+        let colours = crate::table::SkinColours::default().resolve(&egui::Visuals::dark());
+        let named = |name: &str, file: &str| Item { name: Some(name.into()), ..Item::from(file) };
+        preview.items = vec![Piece::file(named("Fixture Cuirass", "meshes/fixture/a.nif")), Piece::file(named("Fixture Boots", "meshes/fixture/b.nif"))];
+        let frame = |preview: &mut Preview, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 768.0))), events, ..Default::default() };
+            ctx.run_ui(input, |ui| preview.ui(ui, &paths, &colours))
+        };
+        let button = |at, pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+
+        // On the name of the second row (the rows are in order of slot, and these have none).
+        let at = text_at(&frame(&mut preview, Vec::new()), "Fixture Boots").expect("the row is drawn");
+        let moved = frame(&mut preview, vec![egui::Event::PointerMoved(at)]);
+        assert_eq!(moved.platform_output.cursor_icon, egui::CursorIcon::PointingHand, "a row isn't a text field");
+        frame(&mut preview, vec![button(at, true)]);
+        frame(&mut preview, vec![button(at, false)]);
+        assert_eq!(preview.selected.as_deref(), Some("meshes/fixture/b.nif"));
+
+        // The other row, by its file name, which is dim text.
+        let at = text_at(&frame(&mut preview, Vec::new()), "a.nif").expect("the file name is drawn");
+        frame(&mut preview, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut preview, vec![button(at, true)]);
+        frame(&mut preview, vec![button(at, false)]);
+        assert_eq!(preview.selected.as_deref(), Some("meshes/fixture/a.nif"));
     }
 
     #[test]
