@@ -58,6 +58,7 @@ mechanics of adding one.
 | [0014](0014-show-the-shine-in-the-model-preview.md) | Show a material's shine in the model preview | Proposed |
 | [0015](0015-draw-the-model-preview-on-the-gpu.md) | Draw the model preview on the GPU, the way the game shades it | Proposed |
 | [0016](0016-read-skyrim-le-models-in-the-preview.md) | Read Skyrim LE models in the preview | Proposed |
+| [0017](0017-an-outfit-from-a-save-is-where-the-list-starts.md) | An outfit read from a save is where the preview's list starts, not a lock | Accepted |
 
 ## Decision Relationship
 
@@ -93,6 +94,7 @@ flowchart TD
 - Orbiting a big scene feels slow, or a model needs the game's own shading → [ADR-0009](0009-preview-models-with-the-renderer-in-skyplug-core.md).
 - The scan for the inventory finds nothing in a save, or male characters need drawing → [ADR-0010](0010-preview-a-characters-outfit-from-the-save.md).
 - Argonian or Khajiit characters need drawing with their own bodies → [ADR-0011](0011-draw-either-body-and-let-a-save-choose-it.md).
+- Clear drops too much at once, or a character's body should be held to the save again → [ADR-0017](0017-an-outfit-from-a-save-is-where-the-list-starts.md).
 - A hair texture set (`TNAM`) or tint needs drawing, or a second kind of patch is wanted → [ADR-0012](0012-hide-hairs-with-a-patch-plugin.md).
 - Steam's copy or Windows needs a Play menu, or the launch command's arguments need to change → [ADR-0013](0013-start-the-game-through-the-installs-launch-command.md).
 - Plugins need reordering, not just switching, or one backup proves too few → [ADR-0006](0006-switch-plugins-then-apply.md).

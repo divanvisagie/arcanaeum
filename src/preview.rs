@@ -125,7 +125,9 @@ pub enum Job {
 /// What a save's character wears, ready to draw.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dressed {
-    pub items: Vec<Item>,
+    /// One piece per armour worn, with its models for a woman and for a man, so the body can be
+    /// switched after.
+    pub pieces: Vec<Piece>,
     /// What the picture leaves out and why.
     pub notes: Vec<String>,
 }
@@ -436,24 +438,22 @@ impl Worker {
         if others > 0 {
             notes.push(format!("Worn but not armour, so not shown: {others} (a weapon or a torch)"));
         }
-        let mut items: Vec<Item> = Vec::new();
+        let mut pieces: Vec<Piece> = Vec::new();
         for a in armours {
             let label = a.label().to_string();
             let name = a.name.clone().filter(|n| !n.is_empty());
-            let set = if sex == BodySex::Male { a.male } else { a.female };
-            if set.models.is_empty() {
+            let piece = Piece { female: items_of(a.female, name.as_deref()), male: items_of(a.male, name.as_deref()) };
+            if piece.items(sex).is_empty() {
                 notes.push(format!("{label} has no model to show"));
             }
-            for item in items_of(set, name.as_deref()) {
-                if !items.contains(&item) {
-                    items.push(item);
-                }
+            if !pieces.contains(&piece) {
+                pieces.push(piece);
             }
         }
-        if items.is_empty() {
+        if pieces.iter().all(|p| p.items(sex).is_empty()) {
             notes.push("nothing the character wears has a model to show".to_string());
         }
-        Ok(Dressed { items, notes })
+        Ok(Dressed { pieces, notes })
     }
 
     /// The id of the loaded model if a file it uses has changed since last looked.
@@ -563,9 +563,6 @@ pub struct Preview {
     body: bool,
     /// Whose body, models and skeleton are drawn.
     sex: BodySex,
-    /// The sex is the character's, from the save the outfit came from, and can't be changed
-    /// until that outfit is cleared.
-    locked: bool,
     /// Pose skinned models on the game's skeleton (on unless turned off).
     pose: bool,
     /// The text being typed to add a model.
@@ -633,7 +630,6 @@ impl Preview {
             hidden: HashSet::new(),
             body: false,
             sex: BodySex::Female,
-            locked: false,
             pose: true,
             input: String::new(),
             id: 0,
@@ -685,7 +681,6 @@ impl Preview {
         self.input.clear();
         self.body = false;
         self.sex = BodySex::Female;
-        self.locked = false;
         self.pose = true;
         self.id += 1;
         self.loading = false;
@@ -719,14 +714,14 @@ impl Preview {
 
     /// Show what the character in a save wears: the worker reads the save and the armours, then
     /// what it finds replaces the models, with the body under them. The body is the character's
-    /// `sex`, and stays so until the outfit is cleared; `beast` is for an Argonian or a Khajiit,
+    /// `sex` to start with (it can be changed after: the outfit is only where the list begins, and
+    /// nothing is written to the save); `beast` is for an Argonian or a Khajiit,
     /// who are drawn with the human models.
     pub fn show_outfit(&mut self, save: &Path, sex: BodySex, beast: bool, paths: &GamePaths) {
         self.items.clear();
         self.hidden.clear();
         self.body = true;
         self.sex = sex;
-        self.locked = true;
         self.notices = if beast { vec!["Argonians and Khajiit are drawn with the human models and body".to_string()] } else { Vec::new() };
         self.dressing = Some(save.to_path_buf());
         self.load(paths, false);
@@ -788,16 +783,17 @@ impl Preview {
         let before = self.items.len();
         self.items.retain(|i| !pieces.contains(i));
         if self.items.len() != before {
-            self.unlock_if_empty();
             self.load(paths, false);
         }
     }
 
-    /// With nothing left of a character's outfit, the body can be chosen again.
-    fn unlock_if_empty(&mut self) {
-        if self.items.is_empty() {
-            self.locked = false;
-        }
+    /// Empty the list, back to typing or picking models by hand.
+    fn clear(&mut self, paths: &GamePaths) {
+        self.items.clear();
+        self.hidden.clear();
+        self.notices.clear();
+        self.dressing = None;
+        self.load(paths, false);
     }
 
     /// The models to draw: each piece's, on the chosen body.
@@ -867,7 +863,7 @@ impl Preview {
                     self.dressing = None;
                     match result {
                         Ok(dressed) => {
-                            self.items = dressed.items.into_iter().map(Piece::file).collect();
+                            self.items = dressed.pieces;
                             self.notices.extend(dressed.notes);
                             self.load(paths, false);
                         }
@@ -960,10 +956,8 @@ impl Preview {
                 .on_hover_text("Pose skinned models on the game's skeleton, as the game does. Off draws them as stored in the file.")
                 .changed();
             ui.separator();
-            let why_locked = "Set by the character in the save. Remove the outfit to choose again.";
             for (sex, name) in [(BodySex::Female, "Female"), (BodySex::Male, "Male")] {
-                let button = ui.add_enabled(!self.locked, egui::Button::selectable(self.sex == sex, name));
-                let button = if self.locked { button.on_disabled_hover_text(why_locked) } else { button.on_hover_text("Draw armours and the body as this sex wears them") };
+                let button = ui.selectable_label(self.sex == sex, name).on_hover_text("Draw armours and the body as this sex wears them");
                 if button.clicked() && self.sex != sex {
                     self.sex = sex;
                     changed_sex = true;
@@ -1138,7 +1132,13 @@ impl Preview {
     /// it out of the list, and (once per piece) a button to remove it.
     fn items_ui(&mut self, ui: &mut egui::Ui, paths: &GamePaths) {
         ui.add_space(4.0);
-        ui.heading(format!("Items ({})", self.items.iter().map(|p| p.items(self.sex).len()).sum::<usize>()));
+        let mut clear = false;
+        ui.horizontal(|ui| {
+            ui.heading(format!("Items ({})", self.items.iter().map(|p| p.items(self.sex).len()).sum::<usize>()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                clear = ui.button("Clear").on_hover_text("Empty the list and start again by hand").clicked();
+            });
+        });
         let mut remove = None;
         let mut toggled = false;
         let height = (ui.available_height() * 0.45).max(120.0);
@@ -1190,6 +1190,10 @@ impl Preview {
                 });
             }
         });
+        if clear {
+            self.clear(paths);
+            return;
+        }
         if let Some(i) = remove {
             let gone = self.items.remove(i);
             for item in gone.items(self.sex) {
@@ -1197,7 +1201,6 @@ impl Preview {
                     self.hidden.remove(&item.path);
                 }
             }
-            self.unlock_if_empty();
             self.load(paths, false);
         } else if toggled {
             // Nothing to read again: the next frame leaves the item out.
@@ -1466,7 +1469,7 @@ pub(crate) mod tests {
         };
         let mut worker = Worker::new(Duration::from_secs(60));
         let dressed = worker.outfit(Path::new(&var("ARCANAEUM_TIME_SAVE")), &paths, BodySex::Female).expect("the outfit reads");
-        let all = dressed.items;
+        let all: Vec<Item> = dressed.pieces.iter().flat_map(|p| p.female.clone()).collect();
         let request = |items: &[Item]| Request { items: items.to_vec(), body: true, pose: true, sex: BodySex::Female };
         let time = |worker: &mut Worker, what: &str, items: &[Item], fresh: bool| {
             let started = Instant::now();
@@ -1877,28 +1880,39 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_body_is_the_characters_until_their_outfit_is_cleared() {
+    fn a_characters_outfit_is_only_where_the_list_starts() {
         let paths = fixture_install("preview_sex_lock");
         let mut preview = Preview::start(&egui::Context::default());
-        assert!(!preview.locked && preview.sex == BodySex::Female);
+        assert_eq!(preview.sex, BodySex::Female);
 
+        // The character's body is the first one shown, and the pieces know both bodies' models.
         preview.show_outfit(Path::new("not-a-save.ess"), BodySex::Male, false, &paths);
-        assert!(preview.locked && preview.sex == BodySex::Male && preview.body);
+        assert!(preview.sex == BodySex::Male && preview.body);
         assert!(preview.notices.is_empty());
-
-        // Pieces from the picker follow the locked body; taking the last one away unlocks it.
         let piece = Piece { female: vec![Item::from("meshes/f.nif")], male: vec![Item::from("meshes/m.nif")] };
         preview.items = vec![piece.clone()];
         assert_eq!(preview.items(), ["meshes/m.nif"]);
-        preview.remove_all(&[piece], &paths);
-        assert!(!preview.locked);
-        assert_eq!(preview.sex, BodySex::Male, "the body stays as it was, but can be changed now");
 
-        // Argonians and Khajiit are drawn as human, and the view says so.
+        // It can be switched with the outfit in place, and the same pieces show the other models.
+        preview.sex = BodySex::Female;
+        assert_eq!(preview.items(), ["meshes/f.nif"]);
+
+        // Pieces from the picker are removed one by one without changing the body.
+        preview.remove_all(&[piece], &paths);
+        assert!(preview.items.is_empty());
+        assert_eq!(preview.sex, BodySex::Female);
+
+        // Clear empties the list and the notices, whatever was there.
         preview.show_outfit(Path::new("not-a-save.ess"), BodySex::Female, true, &paths);
-        assert_eq!(preview.notices.len(), 1);
+        assert_eq!(preview.notices.len(), 1, "Argonians and Khajiit are drawn as human, and the view says so");
+        preview.items = vec![Piece::file(Item::from("meshes/a.nif"))];
+        preview.hidden.insert("meshes/a.nif".into());
+        preview.clear(&paths);
+        assert!(preview.items.is_empty() && preview.hidden.is_empty() && preview.notices.is_empty());
+        assert!(preview.dressing.is_none());
+
         preview.reset();
-        assert!(!preview.locked && preview.sex == BodySex::Female);
+        assert_eq!(preview.sex, BodySex::Female);
     }
 
     #[test]

@@ -4,7 +4,8 @@ Date: 2026-11-05
 
 ## Status
 
-Proposed
+Proposed. The lock on the choice (an outfit from a save fixes the body) is superseded by
+[ADR-0017](0017-an-outfit-from-a-save-is-where-the-list-starts.md); the rest stands.
 
 ## Context
 
