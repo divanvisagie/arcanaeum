@@ -61,13 +61,15 @@ pub struct Origin {
     pub survival: bool,
     /// For a weapon, what its record says; it is not an armour, and is placed on its sheath node.
     pub weapon: Option<armour::WeaponStats>,
+    /// A weapon held in the left hand, the off-hand one; the right hand's is the main weapon.
+    pub left_hand: bool,
 }
 
 /// The Creation Club plugin that adds Survival Mode.
 const SURVIVAL_PLUGIN: &str = "ccQDRSSE001-SurvivalMode.esl";
 
 impl Origin {
-    fn of_weapon(w: &armour::Weapon) -> Self {
+    fn of_weapon(w: &armour::Weapon, left_hand: bool) -> Self {
         Origin {
             editor_id: w.editor_id.clone(),
             plugin: w.plugin.clone(),
@@ -76,6 +78,7 @@ impl Origin {
             stats: armour::ArmourStats::default(),
             survival: false,
             weapon: Some(w.stats.clone()),
+            left_hand,
         }
     }
 
@@ -88,6 +91,7 @@ impl Origin {
             stats: a.stats.clone(),
             survival: catalog.has_plugin(SURVIVAL_PLUGIN),
             weapon: None,
+            left_hand: false,
         }
     }
 }
@@ -188,6 +192,9 @@ fn weapon_rows(origin: &Origin, w: &armour::WeaponStats) -> Vec<(&'static str, S
     }
     if let Some(material) = w.keywords.iter().find_map(|k| k.split_once("WeapMaterial").map(|(_, m)| m)).filter(|m| !m.is_empty()) {
         rows.push(("Material", material.to_string()));
+    }
+    if w.kind.is_some_and(|k| k != armour::WeaponKind::HandToHand) {
+        rows.push(("Held in", if origin.left_hand { "Left hand (off-hand)" } else { "Right hand (main)" }.to_string()));
     }
     rows.push(("Damage", w.damage.to_string()));
     rows.push(("Speed", number(w.speed)));
@@ -322,6 +329,8 @@ pub struct Dressed {
     /// One piece per armour worn, with its models for a woman and for a man, so the body can be
     /// switched after.
     pub pieces: Vec<Piece>,
+    /// Models to start hidden: a weapon in the left hand, since the sheath node shows the main one.
+    pub hidden: Vec<String>,
     /// What the picture leaves out and why.
     pub notes: Vec<String>,
 }
@@ -657,17 +666,27 @@ impl Worker {
             notes.push("nothing the character wears has a model to show".to_string());
         }
         // Weapons come after the armour, each sheathed where the game puts it.
+        let mut hidden: Vec<String> = Vec::new();
         for w in weapons {
+            let left = worn.worn.iter().find(|x| x.key == w.key).is_some_and(|x| x.left);
             let item = Item {
                 path: w.model.clone().unwrap_or_else(|| w.editor_id.clone()),
                 alts: Vec::new(),
                 slots: 0,
                 name: w.name.clone().filter(|n| !n.is_empty()),
-                origin: Some(Origin::of_weapon(&w)),
+                origin: Some(Origin::of_weapon(&w, left)),
             };
+            // Every kind of weapon has one sheath node, so the off-hand one would sit in the main
+            // one's place: it starts hidden, and can be shown.
+            if left {
+                hidden.push(item.path.clone());
+            }
             pieces.push(Piece::file(item));
         }
-        Ok(Dressed { pieces, notes })
+        // A model that is also the main weapon's (one dagger in each hand) stays shown.
+        let main: Vec<String> = pieces.iter().flat_map(|p| p.female.iter()).filter(|i| i.is_weapon() && !i.origin.as_ref().is_some_and(|o| o.left_hand)).map(|i| i.path.clone()).collect();
+        hidden.retain(|p| !main.contains(p));
+        Ok(Dressed { pieces, hidden, notes })
     }
 
     /// The id of the loaded model if a file it uses has changed since last looked.
@@ -1085,6 +1104,7 @@ impl Preview {
                     match result {
                         Ok(dressed) => {
                             self.items = dressed.pieces;
+                            self.hidden.extend(dressed.hidden);
                             self.notices.extend(dressed.notes);
                             self.load(paths, false);
                         }
@@ -1404,7 +1424,10 @@ impl Preview {
                         ui.add_space(ui.spacing().interact_size.y);
                     }
                     let slots = item.slot_numbers();
-                    if let Some((hidden, with)) = conflict {
+                    if item.is_weapon() {
+                        let left = item.origin.as_ref().is_some_and(|o| o.left_hand);
+                        ui.weak(if left { "left hand" } else { "right hand" });
+                    } else if let Some((hidden, with)) = conflict {
                         let (colour, what) = if *hidden { (warn, "Slot conflict, hidden") } else { (error, "Slot conflict") };
                         ui.label(egui::RichText::new(format!("slot {slots}")).color(colour)).on_hover_text(format!("{what}: {with}"));
                     } else if !slots.is_empty() {
@@ -2008,7 +2031,7 @@ pub(crate) mod tests {
         let Reply::Armours { plugin, result: Ok(rows) } = next(&replies) else { panic!() };
         assert_eq!(plugin, "Fixture.esp");
         assert_eq!(rows.len(), 2);
-        let origin = Origin { editor_id: "FixtureCuirass".into(), plugin: "Fixture.esp".into(), defined_in: "Fixture.esp".into(), form_id: 0x801, stats: armour::ArmourStats { kind: Some(armour::ArmourKind::Heavy), ..Default::default() }, survival: false, weapon: None };
+        let origin = Origin { editor_id: "FixtureCuirass".into(), plugin: "Fixture.esp".into(), defined_in: "Fixture.esp".into(), form_id: 0x801, stats: armour::ArmourStats { kind: Some(armour::ArmourKind::Heavy), ..Default::default() }, survival: false, weapon: None, left_hand: false };
         assert_eq!(
             rows[0],
             ArmourRow {
@@ -2211,7 +2234,7 @@ pub(crate) mod tests {
             keywords: ["ArmorMaterialIron", "ArmorCuirass", "VendorItemArmor"].map(String::from).to_vec(),
             enchantment: Some(Enchantment { name: "Fortify Sneak".into(), effects: vec![EnchantEffect { name: "Fortify Sneak".into(), magnitude: 15.0, duration: 30 }] }),
         };
-        let origin = Origin { editor_id: "ArmorIronCuirass".into(), plugin: "Skyrim.esm".into(), defined_in: "Skyrim.esm".into(), form_id: 0x12E49, stats, survival: false, weapon: None };
+        let origin = Origin { editor_id: "ArmorIronCuirass".into(), plugin: "Skyrim.esm".into(), defined_in: "Skyrim.esm".into(), form_id: 0x12E49, stats, survival: false, weapon: None, left_hand: false };
         let item = Item { slots: 1 << 2, origin: Some(origin), ..Item::from("meshes/a.nif") };
         let rows = stat_rows(&item);
         let get = |label: &str| rows.iter().find(|(l, _)| *l == label).map(|(_, v)| v.as_str());
@@ -2240,6 +2263,7 @@ pub(crate) mod tests {
                 stats: armour::ArmourStats { keywords: keywords.iter().map(|k| k.to_string()).collect(), ..Default::default() },
                 survival,
                 weapon: None,
+                left_hand: false,
             }),
             ..Item::from("meshes/a.nif")
         };
@@ -2277,6 +2301,7 @@ pub(crate) mod tests {
             stats: Default::default(),
             survival: false,
             weapon: Some(stats),
+            left_hand: false,
         };
         Item { name: Some("Iron Dagger".into()), origin: Some(origin), ..Item::from("meshes/weapons/iron/irondagger.nif") }
     }
@@ -2286,6 +2311,7 @@ pub(crate) mod tests {
         let rows = stat_rows(&dagger());
         let get = |label: &str| rows.iter().find(|(l, _)| *l == label).map(|(_, v)| v.as_str());
         assert_eq!(get("Type"), Some("One-handed dagger"));
+        assert_eq!(get("Held in"), Some("Right hand (main)"));
         assert_eq!(get("Material"), Some("Iron"));
         assert_eq!(get("Damage"), Some("4"));
         assert_eq!(get("Speed"), Some("1.3"));
@@ -2293,6 +2319,11 @@ pub(crate) mod tests {
         assert_eq!(get("Value"), Some("10 gold"));
         // An armour's rows don't belong to it.
         assert_eq!(get("Armour rating"), None);
+        // The off-hand one says so.
+        let mut off = dagger();
+        off.origin.as_mut().unwrap().left_hand = true;
+        let rows = stat_rows(&off);
+        assert_eq!(rows.iter().find(|(l, _)| *l == "Held in").map(|(_, v)| v.as_str()), Some("Left hand (off-hand)"));
     }
 
     #[test]

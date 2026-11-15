@@ -35,8 +35,11 @@ drawn at the origin and the report says why.
 ## Consequences
 
 - A character's weapons show on them, where the game puts them, and can be hidden.
-- Two weapons of a kind share a node, so they overlap: the game has one sheath node for each kind and
-  puts a second dagger or sword in the same place unless the skeleton is extended. No attempt to separate them.
+- Two weapons of a kind share a node, so they would overlap: the game has one sheath node for each kind.
+  The save says which hand each weapon is in (`WornItem::left`, from `WornLeft`), so the right-hand weapon
+  is the main one and is drawn, and the left-hand one starts hidden and can be shown (it then sits in the
+  same place). Its row says "left hand" and the details say "Held in". If the same model is in both hands,
+  it stays shown.
 - A weapon is shown sheathed, with no scabbard unless the model has its own, and not in the hand.
 - The first scene a weapon is part of takes a mesh or two more; nothing else changes in the cost of a load.
 - Weapons added by file path are not placed, since a path says nothing about what kind of weapon it is.
