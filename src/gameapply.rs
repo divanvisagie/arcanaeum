@@ -1,60 +1,62 @@
-//! Putting saved edits into the game (ADR-0043): the meshes the edits belong to are written into `Data` as loose files at their own
-//! paths, which the game prefers to the same path in an archive, with the moved points in place. A file is never written without its
-//! original being kept first.
+//! Putting saved edits in the game as a mod (ADR-0044, which replaces ADR-0043's way of overwriting files).
 //!
-//! The edits (ADR-0029) are changes of what the preview draws, in the pose it draws; the file stores the vertices before posing, so
-//! each change is taken back through the shape's transform or its bones with [`skyplug_core::nif::Mesh::moved_in_file`], and only the
+//! Nothing the game already has is touched. The edited meshes are written as new files under `Data/meshes/Arcanaeum/…` (the original
+//! path, with that folder in front), and a small plugin, [`PLUGIN`], overrides the armour addons that use the original models so they
+//! use the new ones. It loads last, so it wins. Untick it in the Load Order and the game uses the originals again; the new meshes are
+//! never used without it, so they can stay where they are. [`restore`] takes it all away.
+//!
+//! The edits (ADR-0029) are changes of what the preview draws, in the pose it draws; a file stores the vertices before posing, so each
+//! change is taken back through the shape's transform or its bones with [`skyplug_core::nif::Mesh::moved_in_file`], and only the
 //! position bytes of those shapes are replaced ([`skyplug_core::nif::replace_positions`]). The same changes go on the model's `_0`
-//! (lightest weight) sibling when there is one, so the item fits at both ends of the body (ADR-0042).
-//!
-//! `arcanaeum-edits/originals/<game path>` holds the original of every file written (the game's own bytes, from its archive or from
-//! the loose file it replaced), and `arcanaeum-edits/applied.json` says what was written and whether to restore a loose original or
-//! delete the file we added, so [`restore`] puts the game back exactly. Planning always starts from those originals, so writing twice
-//! does not change a mesh twice.
+//! (lightest weight) sibling when there is one, so the item fits at both ends of the body (ADR-0042); the game finds that sibling from
+//! the new `_1` path as it did from the old.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use skyplug_core::assets::{AssetResolver, Source};
+use skyplug_core::armour::ArmourCatalog;
+use skyplug_core::assets::AssetResolver;
 use skyplug_core::nif::{self, Skeleton};
 
-/// One file to be written.
+/// The plugin that points the armour addons at the edited meshes.
+pub const PLUGIN: &str = "Arcanaeum Edits.esp";
+
+/// The folder (under `meshes/`) the edited meshes go in.
+const FOLDER: &str = "arcanaeum";
+
+/// One mesh file to be written.
 #[derive(Debug, Clone)]
 pub struct PlannedFile {
-    /// The game path, lower case with `/`: `meshes/clothes/.../belt_1.nif`.
+    /// The game path of the model it was made from, lower case with `/`: `meshes/clothes/.../belt_1.nif`.
+    pub from: String,
+    /// The game path it is written to: `meshes/arcanaeum/clothes/.../belt_1.nif`.
     pub path: String,
-    /// The edited model it takes its changes from (the `_1` one; this may be its `_0` sibling).
+    /// The edited (`_1`) model whose changes it has; this may be that model's `_0` sibling.
     pub model: String,
     pub shapes: usize,
     pub moved: usize,
-    /// A loose file is there now (it is what gets replaced), as opposed to the game's own archive entry.
-    pub was_loose: bool,
-    original: Vec<u8>,
     bytes: Vec<u8>,
 }
 
-/// What writing the saved edits would change, and what could not be done.
+/// What putting the saved edits in the game would write, and what could not be done.
 #[derive(Debug, Clone, Default)]
 pub struct Plan {
     pub files: Vec<PlannedFile>,
+    /// The plugin's bytes; empty when no armour addon uses an edited model.
+    plugin: Vec<u8>,
+    /// How many armour addons the plugin overrides.
+    pub addons: usize,
     pub warnings: Vec<String>,
 }
 
-fn originals_dir(dir: &Path) -> PathBuf {
-    dir.join("originals")
+/// Where the edited version of a game path goes.
+pub fn new_path(path: &str) -> String {
+    let rest = path.strip_prefix("meshes/").unwrap_or(path);
+    format!("meshes/{FOLDER}/{rest}")
 }
 
 fn record_file(dir: &Path) -> PathBuf {
     dir.join("applied.json")
-}
-
-/// The game's own bytes of a file: the backup of it if one was made when it was replaced before, else what the game resolves.
-fn original(dir: &Path, resolver: &AssetResolver, path: &str) -> Result<Option<Vec<u8>>> {
-    let backup = originals_dir(dir).join(path);
-    if backup.is_file() {
-        return Ok(Some(std::fs::read(&backup).with_context(|| format!("reading {}", backup.display()))?));
-    }
-    resolver.read_asset(path)
 }
 
 /// Every saved edit: `(model, [(shape, offsets)])`, from the files in `dir`.
@@ -86,36 +88,60 @@ fn saved_edits(dir: &Path) -> Vec<(String, Vec<(String, Vec<(usize, [f32; 3])>)>
     out
 }
 
-/// Work out the files to write for every saved edit in `dir`. `skeleton` is the one the preview posed skinned shapes on (`None`:
-/// as stored). Nothing is written.
-pub fn plan(dir: &Path, resolver: &AssetResolver, skeleton: Option<&Skeleton>) -> Plan {
+/// Work out what to write for every saved edit in `dir`. `skeleton` is the one the preview posed skinned shapes on (`None`: as stored).
+/// `catalog` is the armours of the load order *without* [`PLUGIN`] (the addons it would override must be read as the others leave them).
+/// Nothing is written.
+pub fn plan(dir: &Path, resolver: &AssetResolver, skeleton: Option<&Skeleton>, catalog: &ArmourCatalog) -> Plan {
     let mut plan = Plan::default();
+    let mut swaps: Vec<(String, String)> = Vec::new();
     for (model, shapes) in saved_edits(dir) {
         let model = model.to_ascii_lowercase().replace('\\', "/");
-        let siblings = std::iter::once(model.clone()).chain(crate::preview::weight_zero_path(&model));
-        for path in siblings {
-            match plan_file(dir, resolver, skeleton, &model, &path, &shapes) {
-                Ok(Some(file)) => plan.files.push(file),
+        let mut made = Vec::new();
+        for from in std::iter::once(model.clone()).chain(crate::preview::weight_zero_path(&model)) {
+            match plan_file(resolver, skeleton, &model, &from, &shapes) {
+                Ok(Some(file)) => made.push(file),
                 Ok(None) => {
-                    if path == model {
-                        plan.warnings.push(format!("{path}: the game has no such file"));
+                    if from == model {
+                        plan.warnings.push(format!("{from}: the game has no such file"));
                     }
                 }
-                Err(e) => plan.warnings.push(format!("{path}: {e:#}")),
+                Err(e) => plan.warnings.push(format!("{from}: {e:#}")),
             }
+        }
+        if made.iter().any(|f| f.from == model) {
+            swaps.push((model.clone(), new_path(&model)));
+            plan.files.extend(made);
+        }
+    }
+    let description = "Edited meshes from Arcanaeum: points the armour addons that use an edited model at the copy under meshes/Arcanaeum. Untick this plugin to use the originals again.";
+    match catalog.model_patch(&swaps, description) {
+        Ok(patch) => {
+            for unused in &patch.unused {
+                plan.warnings.push(format!("{unused}: no armour addon uses it, so the game cannot be pointed at the edited copy"));
+                plan.files.retain(|f| &f.model != unused);
+            }
+            if patch.addons == 0 {
+                plan.files.clear();
+            }
+            plan.plugin = patch.bytes;
+            plan.addons = patch.addons;
+        }
+        Err(e) => {
+            plan.warnings.push(format!("the plugin could not be made: {e:#}"));
+            plan.files.clear();
         }
     }
     plan
 }
 
-fn plan_file(dir: &Path, resolver: &AssetResolver, skeleton: Option<&Skeleton>, model: &str, path: &str, shapes: &[(String, Vec<(usize, [f32; 3])>)]) -> Result<Option<PlannedFile>> {
-    let Some(original) = original(dir, resolver, path)? else { return Ok(None) };
+fn plan_file(resolver: &AssetResolver, skeleton: Option<&Skeleton>, model: &str, from: &str, shapes: &[(String, Vec<(usize, [f32; 3])>)]) -> Result<Option<PlannedFile>> {
+    let Some(original) = resolver.read_asset(from)? else { return Ok(None) };
     let parsed = nif::parse(&original).map_err(|e| anyhow::anyhow!("reading it: {e:#}"))?;
     let mut changed: Vec<(String, Vec<[f32; 3]>)> = Vec::new();
     let mut moved = 0;
     for (shape, offsets) in shapes {
         let Some(mesh) = parsed.meshes.iter().find(|m| &m.name == shape) else {
-            if path == model {
+            if from == model {
                 bail!("it has no shape named '{shape}'");
             }
             continue; // the lightest-weight sibling may not have every shape: nothing to say
@@ -136,12 +162,11 @@ fn plan_file(dir: &Path, resolver: &AssetResolver, skeleton: Option<&Skeleton>, 
     }
     let edits: Vec<(&str, &[[f32; 3]])> = changed.iter().map(|(s, p)| (s.as_str(), p.as_slice())).collect();
     let bytes = nif::replace_positions(&original, &edits)?;
-    let was_loose = matches!(resolver.resolve(path).map(|r| r.winner), Some(Source::Loose(_)));
-    Ok(Some(PlannedFile { path: path.to_string(), model: model.to_string(), shapes: changed.len(), moved, was_loose, original, bytes }))
+    Ok(Some(PlannedFile { from: from.to_string(), path: new_path(from), model: model.to_string(), shapes: changed.len(), moved, bytes }))
 }
 
-/// Where a game path is in `Data`, reusing the folders and file that are there whatever their case (the file system tells `Belt` from
-/// `belt`, Wine resolves only one of them); what is not there yet is made in lower case.
+/// Where a game path is in `Data`, reusing the folders and file that are there whatever their case (the file system tells `Meshes` from
+/// `meshes`, and Wine resolves only one of them); what is not there yet is made in lower case.
 fn data_target(data_dir: &Path, path: &str) -> PathBuf {
     let mut at = data_dir.to_path_buf();
     for part in path.split('/') {
@@ -151,85 +176,93 @@ fn data_target(data_dir: &Path, path: &str) -> PathBuf {
     at
 }
 
+fn put(root: &Path, path: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let target = data_target(root, path);
+    std::fs::create_dir_all(target.parent().context("a path with no folder")?)?;
+    std::fs::write(&target, bytes).with_context(|| format!("writing {}", target.display()))?;
+    Ok(target)
+}
+
 /// What [`write`] did.
 #[derive(Debug, Clone, Default)]
 pub struct Written {
     pub files: Vec<PathBuf>,
+    pub plugin: Option<PathBuf>,
 }
 
-/// Write the planned files into the folder `stage` instead of the game, laid out like `Data` and with no original kept or record made:
-/// to look at the result (`arcanaeum shot --overlay <stage>`) without changing the game.
+/// Write the plan into the folder `stage` instead of the game, laid out like `Data` (the plugin at its top), and enable nothing: to look at
+/// the files (`arcanaeum shot --overlay <stage> --replace OLD=NEW`) without changing the game.
 pub fn stage(stage: &Path, plan: &Plan) -> Result<Written> {
     let mut done = Written::default();
     for file in &plan.files {
-        let target = stage.join(&file.path);
-        std::fs::create_dir_all(target.parent().context("a path with no folder")?)?;
-        std::fs::write(&target, &file.bytes).with_context(|| format!("writing {}", target.display()))?;
-        done.files.push(target);
+        done.files.push(put(stage, &file.path, &file.bytes)?);
+    }
+    if !plan.plugin.is_empty() {
+        done.plugin = Some(put(stage, PLUGIN, &plan.plugin)?);
     }
     Ok(done)
 }
 
-/// Write the planned files into `data_dir`, keeping every original first (and the record of what was written), so [`restore`] can undo it.
-pub fn write(data_dir: &Path, dir: &Path, plan: &Plan) -> Result<Written> {
-    let mut record = read_record(dir);
+/// Make the mod in the game: the meshes under `meshes/Arcanaeum`, the plugin in `Data`, the plugin switched on last in `Plugins.txt`, and a
+/// record of it all so [`restore`] can take it away. Nothing the game had is changed.
+pub fn write(data_dir: &Path, plugins_txt: &Path, dir: &Path, plan: &Plan) -> Result<Written> {
+    if plan.plugin.is_empty() {
+        bail!("no armour addon uses an edited model: there is nothing to put in the game");
+    }
     let mut done = Written::default();
+    let mut recorded = Vec::new();
     for file in &plan.files {
-        let backup = originals_dir(dir).join(&file.path);
-        if !backup.is_file() {
-            std::fs::create_dir_all(backup.parent().context("a path with no folder")?)?;
-            std::fs::write(&backup, &file.original).with_context(|| format!("keeping the original of {}", file.path))?;
-        }
-        let target = data_target(data_dir, &file.path);
-        std::fs::create_dir_all(target.parent().context("a path with no folder")?)?;
-        std::fs::write(&target, &file.bytes).with_context(|| format!("writing {}", target.display()))?;
-        record.retain(|r| r["path"] != file.path.as_str());
-        record.push(serde_json::json!({ "path": file.path, "was_loose": file.was_loose, "moved": file.moved }));
+        let target = put(data_dir, &file.path, &file.bytes)?;
+        recorded.push(serde_json::json!({ "path": file.path, "moved": file.moved }));
         done.files.push(target);
     }
-    write_record(dir, &record)?;
+    done.plugin = Some(put(data_dir, PLUGIN, &plan.plugin)?);
+    // The plugin is enabled where it is added (last) or, if the user already has it in the list, where they put it.
+    skyplug_core::plugins::set_plugin_enabled(plugins_txt, PLUGIN, true)?;
+    std::fs::create_dir_all(dir)?;
+    let json = serde_json::json!({ "format": "arcanaeum-applied", "version": 2, "plugin": PLUGIN, "addons": plan.addons, "files": recorded });
+    std::fs::write(record_file(dir), serde_json::to_string_pretty(&json)?).context("writing the record of what was put in the game")?;
     Ok(done)
 }
 
-fn read_record(dir: &Path) -> Vec<serde_json::Value> {
-    std::fs::read_to_string(record_file(dir)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["files"].as_array().cloned()).unwrap_or_default()
+fn read_record(dir: &Path) -> Option<serde_json::Value> {
+    let json: serde_json::Value = std::fs::read_to_string(record_file(dir)).ok().and_then(|t| serde_json::from_str(&t).ok())?;
+    (json["format"] == "arcanaeum-applied" && json["version"] == 2).then_some(json)
 }
 
-fn write_record(dir: &Path, files: &[serde_json::Value]) -> Result<()> {
-    let json = serde_json::json!({ "format": "arcanaeum-applied", "version": 1, "files": files });
-    std::fs::write(record_file(dir), serde_json::to_string_pretty(&json)?).context("writing the record of what was put in the game")
+/// What the mod holds now: `(game path, moved points)` of each mesh it wrote, and the addons it overrides.
+pub fn applied(dir: &Path) -> (Vec<(String, usize)>, usize) {
+    let Some(r) = read_record(dir) else { return (Vec::new(), 0) };
+    let files = r["files"].as_array().map(|a| a.iter().filter_map(|f| Some((f["path"].as_str()?.to_string(), f["moved"].as_u64().unwrap_or(0) as usize))).collect()).unwrap_or_default();
+    (files, r["addons"].as_u64().unwrap_or(0) as usize)
 }
 
-/// What has been written into the game and not restored: `(game path, moved points)`.
-pub fn applied(dir: &Path) -> Vec<(String, usize)> {
-    read_record(dir).iter().filter_map(|r| Some((r["path"].as_str()?.to_string(), r["moved"].as_u64().unwrap_or(0) as usize))).collect()
-}
-
-/// Put the game back: a loose file that was replaced gets its original back, a file that was added is deleted. Returns how many files.
-pub fn restore(data_dir: &Path, dir: &Path) -> Result<usize> {
-    let mut left = Vec::new();
+/// Take the mod away: the plugin is switched off in `Plugins.txt` and deleted, and the meshes it wrote and the folders left empty by that are
+/// deleted. Returns how many files were deleted.
+pub fn restore(data_dir: &Path, plugins_txt: &Path, dir: &Path) -> Result<usize> {
+    let Some(record) = read_record(dir) else { return Ok(0) };
     let mut count = 0;
-    for r in read_record(dir) {
-        let Some(path) = r["path"].as_str() else { continue };
+    skyplug_core::plugins::set_plugin_enabled(plugins_txt, PLUGIN, false)?;
+    let plugin = data_target(data_dir, PLUGIN);
+    if std::fs::remove_file(&plugin).is_ok() {
+        count += 1;
+    }
+    for f in record["files"].as_array().cloned().unwrap_or_default() {
+        let Some(path) = f["path"].as_str() else { continue };
         let target = data_target(data_dir, path);
-        let backup = originals_dir(dir).join(path);
-        let result = if r["was_loose"].as_bool().unwrap_or(false) {
-            std::fs::read(&backup).and_then(|bytes| std::fs::write(&target, bytes))
-        } else {
-            match std::fs::remove_file(&target) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                other => other,
+        if std::fs::remove_file(&target).is_ok() {
+            count += 1;
+        }
+        // The folders it made, from the deepest up, while they are empty (never `meshes` itself).
+        let mut at = target.parent().map(Path::to_path_buf);
+        while let Some(folder) = at {
+            if folder == data_dir.join("meshes") || folder == data_dir || std::fs::remove_dir(&folder).is_err() {
+                break;
             }
-        };
-        match result {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&backup);
-                count += 1;
-            }
-            Err(_) => left.push(r), // keep the record, and the backup, of what could not be put back
+            at = folder.parent().map(Path::to_path_buf);
         }
     }
-    write_record(dir, &left)?;
+    let _ = std::fs::remove_file(record_file(dir));
     Ok(count)
 }
 
@@ -238,64 +271,10 @@ mod tests {
     use super::*;
     use crate::preview::tests::fixture_install;
 
-    fn edits(dir: &Path, model: &str, shape: &str, offsets: serde_json::Value) {
-        crate::edits::write(dir, model, &serde_json::json!({
-            "format": "arcanaeum-edits", "version": 1,
-            "garments": [{ "model": model, "shape": shape, "vertices": 4, "offsets": offsets }],
-        }))
-        .unwrap();
-    }
-
-    fn quad_shape(data: &Path) -> (String, Vec<[f32; 3]>) {
-        let nif = nif::parse(&std::fs::read(data.join("meshes/fixture/quad.nif")).unwrap()).unwrap();
-        (nif.meshes[0].name.clone(), nif.meshes[0].positions.clone())
-    }
-
     #[test]
-    fn saved_edits_are_written_into_the_game_with_the_original_kept_and_restored_exactly() {
-        let paths = fixture_install("gameapply");
-        let (data, dir) = (paths.data_dir.clone(), crate::edits::dir(&paths.data_dir));
-        let original_bytes = std::fs::read(data.join("meshes/fixture/quad.nif")).unwrap();
-        let (shape, before) = quad_shape(&data);
-        edits(&dir, "meshes/fixture/quad.nif", &shape, serde_json::json!([[0, 0.0, 0.0, 2.5], [2, 1.0, 0.0, 0.0]]));
-        let resolver = AssetResolver::for_game(&paths).unwrap();
-
-        let plan = plan(&dir, &resolver, None);
-        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
-        assert_eq!(plan.files.len(), 1, "the fixture has no _0 sibling");
-        assert_eq!((plan.files[0].path.as_str(), plan.files[0].moved, plan.files[0].was_loose), ("meshes/fixture/quad.nif", 2, true));
-        assert_eq!(std::fs::read(data.join("meshes/fixture/quad.nif")).unwrap(), original_bytes, "planning writes nothing");
-
-        write(&data, &dir, &plan).unwrap();
-        let (_, after) = quad_shape(&data);
-        assert_eq!(after[0], [before[0][0], before[0][1], before[0][2] + 2.5]);
-        assert_eq!(after[2], [before[2][0] + 1.0, before[2][1], before[2][2]]);
-        assert_eq!(after[1], before[1], "points that did not move did not");
-        assert_eq!(applied(&dir), [("meshes/fixture/quad.nif".to_string(), 2)]);
-        assert_eq!(std::fs::read(dir.join("originals/meshes/fixture/quad.nif")).unwrap(), original_bytes);
-
-        // Writing again starts from the original: the mesh is moved once, not twice.
-        let again = self::plan(&dir, &AssetResolver::for_game(&paths).unwrap(), None);
-        write(&data, &dir, &again).unwrap();
-        assert_eq!(quad_shape(&data).1, after);
-
-        assert_eq!(restore(&data, &dir).unwrap(), 1);
-        assert_eq!(std::fs::read(data.join("meshes/fixture/quad.nif")).unwrap(), original_bytes, "the original is back, byte for byte");
-        assert!(applied(&dir).is_empty() && !dir.join("originals/meshes/fixture/quad.nif").exists());
-    }
-
-    #[test]
-    fn an_edit_for_another_mesh_is_refused_and_a_missing_model_is_said() {
-        let paths = fixture_install("gameapply_bad");
-        let dir = crate::edits::dir(&paths.data_dir);
-        let (shape, _) = quad_shape(&paths.data_dir);
-        edits(&dir, "meshes/fixture/quad.nif", &shape, serde_json::json!([[99, 0.0, 0.0, 1.0]]));
-        edits(&dir, "meshes/none.nif", "Nothing", serde_json::json!([[0, 0.0, 0.0, 1.0]]));
-        let plan = plan(&dir, &AssetResolver::for_game(&paths).unwrap(), None);
-        assert!(plan.files.is_empty());
-        assert_eq!(plan.warnings.len(), 2, "{:?}", plan.warnings);
-        assert!(plan.warnings.iter().any(|w| w.contains("vertex 99")));
-        assert!(plan.warnings.iter().any(|w| w.contains("no such file")));
+    fn the_edited_copy_of_a_model_goes_under_its_own_folder() {
+        assert_eq!(new_path("meshes/clothes/belt_1.nif"), "meshes/arcanaeum/clothes/belt_1.nif");
+        assert_eq!(new_path("clothes/belt_1.nif"), "meshes/arcanaeum/clothes/belt_1.nif");
     }
 
     #[test]
@@ -305,7 +284,24 @@ mod tests {
         std::fs::create_dir_all(root.join("Meshes/Clothes/CasualPirate")).unwrap();
         std::fs::write(root.join("Meshes/Clothes/CasualPirate/Belt_1.nif"), b"x").unwrap();
         assert_eq!(data_target(&root, "meshes/clothes/casualpirate/belt_1.nif"), root.join("Meshes/Clothes/CasualPirate/Belt_1.nif"));
-        assert_eq!(data_target(&root, "meshes/clothes/casualpirate/belt_0.nif"), root.join("Meshes/Clothes/CasualPirate/belt_0.nif"), "a new file goes in the existing folder");
-        assert_eq!(data_target(&root, "meshes/new/thing.nif"), root.join("Meshes/new/thing.nif"));
+        assert_eq!(data_target(&root, "meshes/arcanaeum/new/thing.nif"), root.join("Meshes/arcanaeum/new/thing.nif"), "under the existing Meshes folder");
+    }
+
+    #[test]
+    fn a_plan_with_no_addon_using_the_model_writes_nothing() {
+        let paths = fixture_install("gameapply_none");
+        let dir = crate::edits::dir(&paths.data_dir);
+        let nif = nif::parse(&std::fs::read(paths.data_dir.join("meshes/fixture/quad.nif")).unwrap()).unwrap();
+        crate::edits::write(&dir, "meshes/fixture/quad.nif", &serde_json::json!({
+            "format": "arcanaeum-edits", "version": 1,
+            "garments": [{ "model": "meshes/fixture/quad.nif", "shape": nif.meshes[0].name, "vertices": 4, "offsets": [[0, 0.0, 0.0, 2.5]] }],
+        })).unwrap();
+        let resolver = AssetResolver::for_game(&paths).unwrap();
+        // An empty catalog: no armour addon uses the model, so there is no plugin and so no files.
+        let catalog = ArmourCatalog::open(&paths.data_dir, &[]);
+        let p = plan(&dir, &resolver, None, &catalog);
+        assert!(p.files.is_empty() && p.addons == 0, "{p:?}");
+        assert!(p.warnings.iter().any(|w| w.contains("no armour addon uses")), "{:?}", p.warnings);
+        assert!(write(&paths.data_dir, &paths.plugins_txt, &dir, &p).is_err());
     }
 }

@@ -908,8 +908,10 @@ pub struct Preview {
     in_flight: Option<ViewParams>,
     /// The armour picker, while its window is open.
     picker: Option<Picker>,
-    /// The window that lists what writing the saved edits into the game would change (ADR-0043).
+    /// The window that lists what putting the saved edits in the game as a mod would write (ADR-0044), once worked out.
     install: Option<crate::gameapply::Plan>,
+    /// Being worked out on another thread (it reads every plugin of the load order).
+    installing: Option<std::sync::Arc<std::sync::Mutex<Option<Result<crate::gameapply::Plan, String>>>>>,
     /// The hair picker (ADR-0012), which has its own worker.
     hair: crate::hair::HairPicker,
     /// The save whose outfit is being read.
@@ -1016,6 +1018,7 @@ impl Preview {
             in_flight: None,
             picker: None,
             install: None,
+            installing: None,
             hair,
             dressing: None,
             notices: Vec::new(),
@@ -1755,55 +1758,101 @@ impl Preview {
 
     /// The models in the picture, each with its biped slots, a switch to hide it without taking
     /// it out of the list, and (once per piece) a button to remove it.
-    /// What writing the saved edits into the game would change (nothing is written).
-    fn install_plan(&self, paths: &GamePaths) -> Result<crate::gameapply::Plan, String> {
+    /// What putting the saved edits in the game would write (nothing is written). It reads the armours of the whole load order, which
+    /// takes a few seconds; `sex` and `pose` are what the picture shows.
+    fn plan_install(paths: &GamePaths, sex: BodySex, pose: bool) -> Result<crate::gameapply::Plan, String> {
         let resolver = AssetResolver::for_game(paths).map_err(|e| format!("{e:#}"))?;
-        let skeleton = if self.pose { render::load_skeleton_for(&resolver, self.sex) } else { None };
-        Ok(crate::gameapply::plan(&crate::edits::dir(&paths.data_dir), &resolver, skeleton.as_ref()))
+        let skeleton = if pose { render::load_skeleton_for(&resolver, sex) } else { None };
+        // The armours as the other plugins leave them: without the plugin this makes, which overrides them.
+        let mut enabled: Vec<_> = paths.plugin_status().map_err(|e| format!("{e:#}"))?.into_iter().filter(|p| p.state == skyplug_core::plugins::State::Enabled).collect();
+        enabled.sort_by_key(|p| p.load_order);
+        let names: Vec<String> = enabled.into_iter().map(|p| p.name).filter(|n| !n.eq_ignore_ascii_case(crate::gameapply::PLUGIN)).collect();
+        let catalog = ArmourCatalog::open(&paths.data_dir, &names);
+        Ok(crate::gameapply::plan(&crate::edits::dir(&paths.data_dir), &resolver, skeleton.as_ref(), &catalog))
     }
 
-    /// The window of the Put in game button: the files that would be written, and what to do about it.
+    /// Start working out what to write, on another thread; the window opens when it is done.
+    fn start_install_plan(&mut self, paths: &GamePaths, ctx: &egui::Context) {
+        if self.installing.is_some() {
+            return;
+        }
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        self.installing = Some(slot.clone());
+        let (paths, sex, pose, ctx) = (paths.clone(), self.sex, self.pose, ctx.clone());
+        std::thread::spawn(move || {
+            let result = Self::plan_install(&paths, sex, pose);
+            *slot.lock().unwrap() = Some(result);
+            ctx.request_repaint();
+        });
+    }
+
+    /// The window of the Put in game button: what the mod would write, and what to do about it.
     fn install_ui(&mut self, ctx: &egui::Context, paths: &GamePaths) {
+        if let Some(slot) = &self.installing {
+            let done = slot.lock().unwrap().take();
+            match done {
+                Some(Ok(plan)) => {
+                    self.install = Some(plan);
+                    self.installing = None;
+                }
+                Some(Err(e)) => {
+                    self.notices.push(format!("Couldn't work out what to write: {e}"));
+                    self.installing = None;
+                }
+                None => {
+                    egui::Window::new("Put the edits in the game").collapsible(false).show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Reading the armours of the load order…");
+                        });
+                    });
+                    ctx.request_repaint_after(Duration::from_millis(200));
+                    return;
+                }
+            }
+        }
         let Some(plan) = self.install.clone() else { return };
         let dir = crate::edits::dir(&paths.data_dir);
-        let applied = crate::gameapply::applied(&dir);
+        let (applied, applied_addons) = crate::gameapply::applied(&dir);
         let mut close = false;
         let mut write = false;
         let mut restore = false;
-        egui::Window::new("Put the edits in the game").collapsible(false).resizable(true).default_width(560.0).show(ctx, |ui| {
-            ui.label("Writes the edited meshes into the game's Data folder as loose files at their own paths, which the game uses instead of the ones in its archives. Each original is kept first and can be restored. Every item that uses one of these files changes, and so do both body weights where a _0 file exists.");
-            ui.colored_label(egui::Color32::from_rgb(255, 200, 90), "Take a snapshot of the game first (make snapshot).");
+        egui::Window::new("Put the edits in the game").collapsible(false).resizable(true).default_width(580.0).show(ctx, |ui| {
+            ui.label(format!("Makes a mod, {}: the edited meshes as new files under meshes/Arcanaeum, and a plugin that points the armour addons using the originals at them. It loads last. Nothing the game has is changed; untick the plugin in the Load Order and the originals are used again.", crate::gameapply::PLUGIN));
+            ui.colored_label(egui::Color32::from_rgb(255, 200, 90), "It adds files to the game's Data folder: take a snapshot of the game first (make snapshot).");
             ui.separator();
             if plan.files.is_empty() {
-                ui.label("No saved edits to write.");
+                ui.label("Nothing to put in the game: no saved edit has an armour addon that uses its model.");
+            } else {
+                ui.label(format!("{} armour addon{} will use the edited meshes. Every item that uses one of these models changes, at both body weights where a _0 file exists.", plan.addons, if plan.addons == 1 { "" } else { "s" }));
             }
             for file in &plan.files {
-                ui.label(format!("{}  ({} points of {} shape{}; {})", file.path, file.moved, file.shapes, if file.shapes == 1 { "" } else { "s" }, if file.was_loose { "replaces a loose file" } else { "added; the game's own is in an archive" }));
+                ui.label(format!("{}  ({} points of {} shape{})", file.path, file.moved, file.shapes, if file.shapes == 1 { "" } else { "s" }));
             }
             for w in &plan.warnings {
                 ui.colored_label(ui.visuals().warn_fg_color, w);
             }
             if !applied.is_empty() {
                 ui.separator();
-                ui.label(format!("Already in the game: {}", applied.iter().map(|(p, n)| format!("{p} ({n})")).collect::<Vec<_>>().join(", ")));
+                ui.label(format!("The mod is in the game now: {} mesh file{}, {applied_addons} armour addons.", applied.len(), if applied.len() == 1 { "" } else { "s" }));
             }
             ui.horizontal(|ui| {
-                write = ui.add_enabled(!plan.files.is_empty(), egui::Button::new("Write to game")).clicked();
-                restore = ui.add_enabled(!applied.is_empty(), egui::Button::new("Restore the game's files")).on_hover_text("Put every file written back: a replaced file gets its original, an added one is deleted.").clicked();
+                write = ui.add_enabled(!plan.files.is_empty(), egui::Button::new(if applied.is_empty() { "Make the mod" } else { "Update the mod" })).clicked();
+                restore = ui.add_enabled(!applied.is_empty(), egui::Button::new("Remove the mod")).on_hover_text("Delete the plugin and the meshes it made, and switch it off. To only switch it off, untick it in the Load Order.").clicked();
                 close = ui.button("Close").clicked();
             });
         });
         if write {
-            match crate::gameapply::write(&paths.data_dir, &dir, &plan) {
-                Ok(done) => self.notices.push(format!("Wrote {} file{} into the game", done.files.len(), if done.files.len() == 1 { "" } else { "s" })),
-                Err(e) => self.notices.push(format!("Couldn't write into the game: {e:#}")),
+            match crate::gameapply::write(&paths.data_dir, &paths.plugins_txt, &dir, &plan) {
+                Ok(done) => self.notices.push(format!("Made {} with {} mesh file{}; it is switched on", crate::gameapply::PLUGIN, done.files.len(), if done.files.len() == 1 { "" } else { "s" })),
+                Err(e) => self.notices.push(format!("Couldn't put the edits in the game: {e:#}")),
             }
             close = true;
         }
         if restore {
-            match crate::gameapply::restore(&paths.data_dir, &dir) {
-                Ok(n) => self.notices.push(format!("Put {n} file{} back as the game had them", if n == 1 { "" } else { "s" })),
-                Err(e) => self.notices.push(format!("Couldn't restore the game's files: {e:#}")),
+            match crate::gameapply::restore(&paths.data_dir, &paths.plugins_txt, &dir) {
+                Ok(n) => self.notices.push(format!("Removed the mod ({n} file{})", if n == 1 { "" } else { "s" })),
+                Err(e) => self.notices.push(format!("Couldn't remove the mod: {e:#}")),
             }
             close = true;
         }
@@ -1828,16 +1877,13 @@ impl Preview {
                 if ui.add_enabled(!edited.is_empty(), egui::Button::new("Reset edits")).on_hover_text("Put every edited item back as it was loaded. It can be undone.").clicked() {
                     reset_all = true;
                 }
-                if ui.button("Put in game…").on_hover_text("Write the saved edits into the game, as loose meshes with the originals kept. Asks first.").clicked() {
+                if ui.button("Put in game…").on_hover_text("Make a mod of the saved edits: new meshes and a plugin you can untick in the Load Order. Asks first.").clicked() {
                     open_install = true;
                 }
             });
         });
         if open_install {
-            match self.install_plan(paths) {
-                Ok(plan) => self.install = Some(plan),
-                Err(e) => self.notices.push(format!("Couldn't work out what to write: {e}")),
-            }
+            self.start_install_plan(paths, ui.ctx());
         }
         let mut remove = None;
         let mut toggled = false;
@@ -2626,23 +2672,25 @@ impl Preview {
                 Ok(json!({ "ok": true, "moved": delta, "meshes": parts.len() }))
             }
             "install" => {
-                // Plan, and with confirm=true write, the saved edits into the game (ADR-0043). Take a snapshot of the game first.
-                let plan = self.install_plan(paths)?;
+                // Plan, and with stage=DIR write to a folder instead, or with confirm=true make the mod in the game (ADR-0044).
+                // Take a snapshot of the game first.
+                let plan = Self::plan_install(paths, self.sex, self.pose)?;
                 let dir = crate::edits::dir(&paths.data_dir);
-                let files: Vec<serde_json::Value> = plan.files.iter().map(|f| json!({ "path": f.path, "model": f.model, "moved": f.moved, "shapes": f.shapes, "replaces_loose": f.was_loose })).collect();
+                let files: Vec<serde_json::Value> = plan.files.iter().map(|f| json!({ "path": f.path, "from": f.from, "moved": f.moved, "shapes": f.shapes })).collect();
                 let wrote = if let Some(folder) = text("stage") {
-                    // To a folder laid out like Data, not the game: to look at the result first.
-                    Some(crate::gameapply::stage(Path::new(folder), &plan).map_err(|e| format!("{e:#}"))?.files.len())
+                    let w = crate::gameapply::stage(Path::new(folder), &plan).map_err(|e| format!("{e:#}"))?;
+                    Some(w.files.len() + usize::from(w.plugin.is_some()))
                 } else if flag("confirm").unwrap_or(false) {
-                    Some(crate::gameapply::write(&paths.data_dir, &dir, &plan).map_err(|e| format!("{e:#}"))?.files.len())
+                    let w = crate::gameapply::write(&paths.data_dir, &paths.plugins_txt, &dir, &plan).map_err(|e| format!("{e:#}"))?;
+                    Some(w.files.len() + usize::from(w.plugin.is_some()))
                 } else {
                     None
                 };
-                Ok(json!({ "ok": true, "files": files, "warnings": plan.warnings, "wrote": wrote }))
+                Ok(json!({ "ok": true, "plugin": crate::gameapply::PLUGIN, "addons": plan.addons, "files": files, "warnings": plan.warnings, "wrote": wrote }))
             }
             "uninstall" => {
-                let n = crate::gameapply::restore(&paths.data_dir, &crate::edits::dir(&paths.data_dir)).map_err(|e| format!("{e:#}"))?;
-                Ok(json!({ "ok": true, "restored": n }))
+                let n = crate::gameapply::restore(&paths.data_dir, &paths.plugins_txt, &crate::edits::dir(&paths.data_dir)).map_err(|e| format!("{e:#}"))?;
+                Ok(json!({ "ok": true, "removed": n }))
             }
             "collide" => {
                 let path = self.find_item(text("item").ok_or("collide needs item=NAME on=true|false")?)?;
@@ -3927,7 +3975,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn install_and_uninstall_put_saved_edits_in_the_game_and_take_them_out_again() {
+    fn install_makes_a_mod_of_the_saved_edits_that_points_the_armour_at_them_and_uninstall_removes_it() {
         use serde_json::json;
         let paths = fixture_install("install-cmd");
         let dir = crate::edits::dir(&paths.data_dir);
@@ -3937,17 +3985,41 @@ pub(crate) mod tests {
         let original = std::fs::read(&quad).unwrap();
         let shape = skyplug_core::nif::parse(&original).unwrap().meshes[0].name.clone();
         crate::edits::write(&dir, "meshes/fixture/quad.nif", &json!({ "format": "arcanaeum-edits", "version": 1, "garments": [{ "model": "meshes/fixture/quad.nif", "shape": shape, "vertices": 4, "offsets": [[0, 0.0, 0.0, 3.0]] }] })).unwrap();
-        // Asking changes nothing; confirming writes.
+        let new_mesh = paths.data_dir.join("meshes/arcanaeum/fixture/quad.nif");
+        let plugin = paths.data_dir.join(crate::gameapply::PLUGIN);
+        // Asking changes nothing.
         let r = preview.remote("install", &json!({"cmd": "install"}), &paths).unwrap();
-        assert_eq!(r["files"][0]["path"], "meshes/fixture/quad.nif");
-        assert_eq!(r["wrote"], serde_json::Value::Null);
-        assert_eq!(std::fs::read(&quad).unwrap(), original);
+        let addons = r["addons"].as_u64().unwrap();
+        assert!(addons >= 1, "{r}");
+        assert_eq!(r["files"][0]["path"], "meshes/arcanaeum/fixture/quad.nif");
+        assert!(!new_mesh.exists() && !plugin.exists());
+        // Confirming makes the mod: the new mesh, the plugin, and the plugin switched on last.
         let r = preview.remote("install", &json!({"cmd": "install", "confirm": true}), &paths).unwrap();
-        assert_eq!(r["wrote"], 1);
-        assert_ne!(std::fs::read(&quad).unwrap(), original);
+        assert_eq!(r["wrote"], 2, "{r}");
+        assert!(new_mesh.is_file() && plugin.is_file());
+        assert_eq!(std::fs::read(&quad).unwrap(), original, "the game's own mesh is not touched");
+        let moved = skyplug_core::nif::parse(&std::fs::read(&new_mesh).unwrap()).unwrap().meshes[0].positions[0];
+        let was = skyplug_core::nif::parse(&original).unwrap().meshes[0].positions[0];
+        assert!((moved[2] - was[2] - 3.0).abs() < 1e-4, "the edited copy has the point moved: {moved:?} from {was:?}");
+        let order = std::fs::read_to_string(&paths.plugins_txt).unwrap();
+        assert_eq!(order.lines().last(), Some("*Arcanaeum Edits.esp"), "{order}");
+        // The game's armours, with the plugin on, now use the edited mesh.
+        let catalog = ArmourCatalog::for_game(&paths).unwrap();
+        let models: Vec<String> = catalog.armours_in("Fixture.esp", None).unwrap().iter().flat_map(|a| a.female.models.clone()).collect();
+        assert!(models.contains(&"meshes/arcanaeum/fixture/quad.nif".to_string()), "{models:?}");
+        // Planning again, with the plugin on, finds the same addons (it reads the others, not itself).
+        let again = preview.remote("install", &json!({"cmd": "install"}), &paths).unwrap();
+        assert_eq!(again["addons"].as_u64().unwrap(), addons, "{again}");
+        // Switching the plugin off in Plugins.txt is all it takes to get the original back.
+        skyplug_core::plugins::set_plugin_enabled(&paths.plugins_txt, crate::gameapply::PLUGIN, false).unwrap();
+        let off = ArmourCatalog::for_game(&paths).unwrap();
+        let models: Vec<String> = off.armours_in("Fixture.esp", None).unwrap().iter().flat_map(|a| a.female.models.clone()).collect();
+        assert!(!models.iter().any(|m| m.contains("arcanaeum")), "{models:?}");
+        // Removing the mod deletes the plugin, the mesh and the folders it made.
         let r = preview.remote("uninstall", &json!({"cmd": "uninstall"}), &paths).unwrap();
-        assert_eq!(r["restored"], 1);
-        assert_eq!(std::fs::read(&quad).unwrap(), original, "the game's file is back as it was");
+        assert_eq!(r["removed"], 2);
+        assert!(!new_mesh.exists() && !plugin.exists() && !paths.data_dir.join("meshes/arcanaeum").exists());
+        assert!(paths.data_dir.join("meshes").is_dir() && quad.is_file());
     }
 
     #[test]

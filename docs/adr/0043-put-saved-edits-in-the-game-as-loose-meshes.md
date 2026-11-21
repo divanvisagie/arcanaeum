@@ -4,7 +4,7 @@ Date: 2026-11-21
 
 ## Status
 
-Accepted and built. It carries out ADR-0041 (overrides now; new and merged items later). The user asked for the mesh writer.
+Accepted and built; **superseded in how it reaches the game by [ADR-0044](0044-put-the-edits-in-the-game-as-a-mod-you-can-untick.md)** (a mod you can untick, not overwritten files). The conversion of edits into mesh files and the writer described here are still what 0044 uses. It carries out ADR-0041 (overrides now; new and merged items later).
 
 ## Context
 
