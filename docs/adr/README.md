@@ -101,6 +101,7 @@ flowchart TD
 - Survival warmth needs a number → [ADR-0018](0018-describe-an-item-by-what-the-game-says-about-it.md).
 - Edits should be kept somewhere else, shared, or built into a plugin, or a saved edit no longer fits its mesh → [ADR-0029](0029-edits-are-saved-as-made-and-come-back.md).
 - A fit should be checked at the lightest body weight too (the _0 meshes), or which weight a character uses → [ADR-0042](0042-draw-the-lightest-body-weight-to-check-a-fit-there-too.md).
+- Fitting one item over another (the fit only stops at items, or pulls to the body) → [ADR-0046](0046-fit-over-an-item.md).
 - An item should be made bigger or smaller by hand, or the fit cannot grow an item over another → [ADR-0045](0045-a-scale-tool-with-handles.md).
 - Putting the edits in the game as a mod (a plugin to untick, new meshes under meshes/Arcanaeum), instead of overwriting files → [ADR-0044](0044-put-the-edits-in-the-game-as-a-mod-you-can-untick.md).
 - Writing the saved edits into the game, the Put in game button, restoring the originals → [ADR-0043](0043-put-saved-edits-in-the-game-as-loose-meshes.md).

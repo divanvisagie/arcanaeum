@@ -883,6 +883,9 @@ pub struct Preview {
     /// The items the fit stops at (ticked "Collide"). The body always collides; a garment only when the user asks, because items
     /// are often meant to overlap (a belt over a top, under a cape) and pushing the fit off them dents it.
     collide: HashSet<String>,
+    /// The items the fit goes over (ticked "Over"): treated as the body is, the surface to sit on, so the item ends outside them and
+    /// close to them (ADR-0046).
+    over: HashSet<String>,
     wrap_cache: Option<WrapView>,
     /// The thread that measures and fits (ADR-0031): jobs go to it, results come back, and `fit_id` numbers the measurings.
     fit_jobs: Sender<fitjob::Job>,
@@ -1005,6 +1008,7 @@ impl Preview {
             wrap: false,
             wrap_set: WrapSettings::default(),
             collide: HashSet::new(),
+            over: HashSet::new(),
             move_tool: false,
             scale_tool: false,
             gizmo_drag: None,
@@ -1050,6 +1054,8 @@ impl Preview {
         let edited = self.edited_items();
         let mut colliding: Vec<&String> = self.collide.iter().collect();
         colliding.sort();
+        let mut over: Vec<&String> = self.over.iter().collect();
+        over.sort();
         let items: Vec<serde_json::Value> = self
             .items
             .iter()
@@ -1105,6 +1111,7 @@ impl Preview {
                 "max_strain": self.wrap_set.max_strain,
                 "body": self.wrap_set.body,
                 "colliding": colliding,
+                "over": over,
                 "rigid_move": self.wrap_cache.as_ref().and_then(|c| c.rigid).map(|r| serde_json::json!({ "move": r.t, "scale": r.s, "centre": r.centre })),
                 "report": self.wrap_cache.as_ref().and_then(|c| c.report).map(|r| serde_json::json!({
                     "inside_before": r.inside_before, "inside_after": r.inside_after, "least_gap": r.min_gap,
@@ -1881,6 +1888,7 @@ impl Preview {
         let mut open_install = false;
         let mut reset_one: Option<String> = None;
         let mut collide_toggle: Option<String> = None;
+        let mut over_toggle: Option<String> = None;
         ui.horizontal(|ui| {
             ui.heading(format!("Items ({})", self.items.iter().map(|p| p.items(self.sex).len()).sum::<usize>()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1946,6 +1954,10 @@ impl Preview {
                         if ui.checkbox(&mut collide, "Collide").on_hover_text("The fit stops at this item instead of going through it. Off by default: items are often meant to overlap.").changed() {
                             collide_toggle = Some(item.path.clone());
                         }
+                        let mut over = self.over.contains(&item.path);
+                        if ui.checkbox(&mut over, "Over").on_hover_text("Fit over this item: it is treated like the body, so the selected item ends outside it and sits close to it, even if it started under it. Untick Body to fit over only the ticked items.").changed() {
+                            over_toggle = Some(item.path.clone());
+                        }
                     }
                     let slots = item.slot_numbers();
                     if item.is_weapon() {
@@ -1992,7 +2004,14 @@ impl Preview {
         }
         if let Some(path) = collide_toggle {
             if !self.collide.remove(&path) {
+                self.over.remove(&path);
                 self.collide.insert(path);
+            }
+        }
+        if let Some(path) = over_toggle {
+            if !self.over.remove(&path) {
+                self.collide.remove(&path);
+                self.over.insert(path);
             }
         }
         if reset_all {
@@ -2461,6 +2480,8 @@ impl Preview {
         let hidden = self.hidden_groups();
         let mut on: Vec<String> = self.collide.iter().cloned().collect();
         on.sort();
+        let mut over: Vec<String> = self.over.iter().cloned().collect();
+        over.sort();
         let set = self.wrap_set;
         let key = WrapKey {
             groups: groups.clone(),
@@ -2472,6 +2493,7 @@ impl Preview {
             lock: set.lock,
             body: set.body,
             off: on,
+            over,
             scene: std::sync::Arc::as_ptr(scene) as usize,
             hidden: hidden.clone(),
             revision: self.sculpt.revision(),
@@ -2493,7 +2515,9 @@ impl Preview {
                     continue; // hidden items, and the body parts a worn item covers, are not colliders
                 }
                 if garment {
-                    if items.get(group).is_some_and(|p| self.collide.contains(p)) {
+                    if items.get(group).is_some_and(|p| self.over.contains(p)) {
+                        skin.push(fitjob::mesh_data(scene, i)); // an item to go over is the surface, as the body is
+                    } else if items.get(group).is_some_and(|p| self.collide.contains(p)) {
                         cloth.push(fitjob::mesh_data(scene, i));
                     }
                 } else if set.body {
@@ -2740,10 +2764,26 @@ impl Preview {
                 let n = crate::gameapply::restore(&paths.data_dir, &paths.plugins_txt, &crate::edits::dir(&paths.data_dir)).map_err(|e| format!("{e:#}"))?;
                 Ok(json!({ "ok": true, "removed": n }))
             }
+            "over" => {
+                let path = self.find_item(text("item").ok_or("over needs item=NAME on=true|false")?)?;
+                let on = flag("on").ok_or("over needs on=true|false")?;
+                if on {
+                    self.collide.remove(&path);
+                    self.over.insert(path.clone());
+                } else {
+                    self.over.remove(&path);
+                }
+                Ok(json!({ "ok": true, "item": path, "over": on }))
+            }
             "collide" => {
                 let path = self.find_item(text("item").ok_or("collide needs item=NAME on=true|false")?)?;
                 let on = flag("on").ok_or("collide needs on=true|false")?;
-                if on { self.collide.insert(path.clone()); } else { self.collide.remove(&path); }
+                if on {
+                    self.over.remove(&path);
+                    self.collide.insert(path.clone());
+                } else {
+                    self.collide.remove(&path);
+                }
                 Ok(json!({ "ok": true, "item": path, "collides": on }))
             }
             "visibility" => {
@@ -2847,7 +2887,7 @@ impl Preview {
                 }
                 Ok(json!({ "ok": true, "reloading": reload }))
             }
-            other => Err(format!("unknown command {other:?} (ping state snapshot wait characters open_outfit select tool fit apply cancel move scale install uninstall collide visibility camera focus reset undo redo brush view)")),
+            other => Err(format!("unknown command {other:?} (ping state snapshot wait characters open_outfit select tool fit apply cancel move scale install uninstall collide over visibility camera focus reset undo redo brush view)")),
         }
     }
 
@@ -4166,6 +4206,46 @@ pub(crate) mod tests {
         settle(&mut preview, &scene);
         assert_ne!(key(&preview).unwrap(), before, "the key changes with the edits");
         assert!(preview.wrap_cache.as_ref().unwrap().id >= first);
+    }
+
+    #[test]
+    fn an_item_ticked_over_is_treated_like_the_body_so_an_item_under_it_comes_out_over_it() {
+        use serde_json::json;
+        // A belt at height 1, under pants at height 3, with the body at 0: the belt starts under the pants.
+        let mut model = render::Model::from_meshes(vec![(flat(6, 1.0, "Belt"), None), (flat(6, 3.0, "Pants"), None)]);
+        model.merge_underlay(render::Model::from_meshes(vec![(flat(30, 0.0, "Body"), None)]));
+        let scene = std::sync::Arc::new(crate::gpu::Scene::from_model_clearance(&model, &[0, 1], &[]));
+        let ctx = egui::Context::default();
+        let mut preview = Preview::start(&ctx);
+        preview.items = vec![Piece::file(Item::from("meshes/belt.nif")), Piece::file(Item::from("meshes/pants.nif"))];
+        preview.loaded = Some(Ok(Loaded { items: vec!["meshes/belt.nif".into(), "meshes/pants.nif".into()], covers: vec![0, 0], defaults: vec![], meshes: 3, pose: None, textures: vec![], warnings: vec![], scene: Some(scene.clone()) }));
+        preview.selected = Some("meshes/belt.nif".into());
+        preview.wrap = true;
+        preview.wrap_set = WrapSettings { offset: 0.5, rigid: 1.0, refit: 1.0, body: false, stiffness: 0.0, ..WrapSettings::default() };
+        let paths = fixture_install("over");
+        let run = |p: &mut Preview, request: serde_json::Value| -> serde_json::Value {
+            let cmd = request["cmd"].as_str().unwrap().to_string();
+            match p.remote(&cmd, &request, &paths) {
+                Ok(v) => v,
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        };
+        let belt_z = |scene: &crate::gpu::Scene| scene.positions(0).iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
+        // Stopping at the pants keeps the belt on the side it began (under them): it does not come out.
+        run(&mut preview, json!({"cmd": "collide", "item": "pants", "on": true}));
+        settle(&mut preview, &scene);
+        assert!(belt_z(&scene) < 3.0, "under the pants it stays: {}", belt_z(&scene));
+        // Going over them treats them as the surface: the belt ends outside them, a standoff above.
+        let r = run(&mut preview, json!({"cmd": "over", "item": "pants", "on": true}));
+        assert_eq!(r["ok"], true);
+        assert!(!preview.collide.contains("meshes/pants.nif") && preview.over.contains("meshes/pants.nif"), "over replaces collide");
+        settle(&mut preview, &scene);
+        assert!(belt_z(&scene) >= 3.0 + 0.5 - 1e-3, "over the pants plus the standoff: {}", belt_z(&scene));
+        assert!(belt_z(&scene) < 4.5, "and not flung away: {}", belt_z(&scene));
+        assert_eq!(preview.describe()["fit"]["over"][0], "meshes/pants.nif");
+        // Ticking collide again takes it out of over.
+        run(&mut preview, json!({"cmd": "collide", "item": "pants", "on": true}));
+        assert!(!preview.over.contains("meshes/pants.nif"));
     }
 
     #[test]

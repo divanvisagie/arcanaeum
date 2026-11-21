@@ -22,4 +22,4 @@ We will add a **Scale** tool to the palette, beside Move (`ctl tool name=scale`)
 
 - An item can be made bigger or smaller by hand, by axis or all together, then fitted, moved or touched up with the brush.
 - The scale is about the box's middle, not the body's axis or an origin; to scale about another point, Move first or use `ctl scale` with a pivot.
-- The Fit tool still cannot grow an item over another item. A way to say "fit over this item" (treating a ticked item like the body: the item must end outside it, and is pulled to sit close to it) is not built; it would change the Collide setting from on/off to off / stop at / fit over.
+- The Fit tool still cannot grow an item over another item. A way to say "fit over this item" was built next: [ADR-0046](0046-fit-over-an-item.md) (the Over tick).

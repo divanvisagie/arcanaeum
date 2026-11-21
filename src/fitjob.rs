@@ -82,6 +82,8 @@ pub struct WrapKey {
     pub lock: [bool; 3],
     pub body: bool,
     pub off: Vec<String>,
+    /// The items the fit goes over: treated as the body is (ADR-0046).
+    pub over: Vec<String>,
     pub scene: usize,
     pub hidden: Vec<usize>,
     /// Changes whenever the kept edits do (a move, a scale, an undo): the item is measured again from where it now is.
