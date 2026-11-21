@@ -1055,6 +1055,7 @@ impl Preview {
                 "refit": self.wrap_set.refit,
                 "amount": self.wrap_set.amount,
                 "move": self.wrap_set.translate,
+                "lock": self.wrap_set.lock.iter().enumerate().filter(|(_, l)| **l).map(|(k, _)| ["x", "y", "z"][k]).collect::<Vec<_>>().join(""),
                 "scale": self.wrap_set.scale,
                 "uniform": self.wrap_set.uniform,
                 "stiffness": self.wrap_set.stiffness,
@@ -1518,6 +1519,14 @@ impl Preview {
                         let mut stretch = self.wrap_set.max_strain * 100.0;
                         if ui.add(egui::DragValue::new(&mut stretch).range(0.0..=200.0).speed(1.0).fixed_decimals(0).prefix("stretch ≤ ").suffix(" %")).on_hover_text("Where the refit would stretch or squash an edge by more than this, it gives way and the item keeps its own form. 0: no limit.").changed() {
                             self.wrap_set.max_strain = stretch / 100.0;
+                        }
+                    });
+                    ui.push_id("fit-lock", |ui| {
+                        ui.label("lock");
+                        for (k, name) in ["X", "Y", "Z"].iter().enumerate() {
+                            ui.push_id(k, |ui| {
+                                ui.checkbox(&mut self.wrap_set.lock[k], *name).on_hover_text("The item may not move along this axis, in the move and in what comes after it: it works within the constraint, so lock Z to keep a belt from sliding up or down the body (game axes: Z is up).");
+                            });
                         }
                     });
                 } else {
@@ -2218,6 +2227,7 @@ impl Preview {
             translate: set.translate,
             scale: set.scale,
             uniform: set.uniform,
+            lock: set.lock,
             body: set.body,
             off: on,
             scene: std::sync::Arc::as_ptr(scene) as usize,
@@ -2398,6 +2408,10 @@ impl Preview {
                 if let Some(v) = num("stiffness") { w.stiffness = v.clamp(0.0, 100.0) as f32; }
                 if let Some(v) = num("stretch") { w.max_strain = (v / 100.0).clamp(0.0, 2.0) as f32; }
                 if let Some(v) = flag("move") { w.translate = v; }
+                if let Some(l) = text("lock") {
+                    let l = l.to_lowercase();
+                    w.lock = [l.contains('x'), l.contains('y'), l.contains('z')];
+                }
                 if let Some(v) = flag("scale") { w.scale = v; }
                 if let Some(v) = flag("uniform") { w.uniform = v; }
                 if let Some(v) = flag("body") { w.body = v; }

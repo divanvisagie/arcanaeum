@@ -100,6 +100,7 @@ flowchart TD
 - Clear drops too much at once, or a character's body should be held to the save again → [ADR-0017](0017-an-outfit-from-a-save-is-where-the-list-starts.md).
 - Survival warmth needs a number → [ADR-0018](0018-describe-an-item-by-what-the-game-says-about-it.md).
 - Edits should be kept somewhere else, shared, or built into a plugin, or a saved edit no longer fits its mesh → [ADR-0029](0029-edits-are-saved-as-made-and-come-back.md).
+- The fit moves an item along an axis it should stay on (a belt sliding up the body) → [ADR-0039](0039-the-fit-can-lock-an-axis.md).
 - An item should be placed by hand, moved along x, y or z, like Blender's arrows → [ADR-0038](0038-a-move-tool-with-arrows.md).
 - The fit pushes an item off things it should not stop at, or items should (not) collide by default → [ADR-0037](0037-only-the-body-collides-until-an-item-is-ticked.md).
 - The mesh of an item needs showing differently, or the mesh view should be in the headless pictures → [ADR-0036](0036-a-mesh-view-for-the-selected-item.md).

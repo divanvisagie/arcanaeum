@@ -303,11 +303,13 @@ pub struct RigidOptions {
     pub scale: bool,
     /// One scale for width and depth, so the piece keeps its proportions (a buckle is not made thinner front to back than across).
     pub uniform: bool,
+    /// Axes (x, y, z) the move may not use: a locked axis stays where it is (a belt that must not slide up the body).
+    pub lock: [bool; 3],
 }
 
 impl Default for RigidOptions {
     fn default() -> Self {
-        RigidOptions { translate: true, scale: true, uniform: true }
+        RigidOptions { translate: true, scale: true, uniform: true, lock: [false; 3] }
     }
 }
 
@@ -382,14 +384,19 @@ pub fn fit_rigid(positions: &[V3], skin: &Body, cloth: &Body, axis: &Axis, o: &O
     let centre = axis.centre(zmean).unwrap_or(middle);
     let encloses = (lo[0]..=hi[0]).contains(&centre[0]) && (lo[1]..=hi[1]).contains(&centre[1]);
     // A piece that goes round the axis starts centred on it; any other starts where it is.
-    let start = if ro.translate && encloses { [centre[0] - middle[0], centre[1] - middle[1]] } else { [0.0, 0.0] };
+    let mut start = if ro.translate && encloses { [centre[0] - middle[0], centre[1] - middle[1]] } else { [0.0, 0.0] };
+    for k in 0..2 {
+        if ro.lock[k] {
+            start[k] = 0.0; // a locked axis is not moved along, not even to start on the body's axis
+        }
+    }
 
     let step = (n / 400).max(1);
     let samples: Vec<V3> = positions.iter().step_by(step).copied().collect();
     let sides = sides_of(&samples, cloth, o.reach);
     let uniform = ro.uniform;
     // With a uniform scale, sx and sy are one number (kept equal), so only the first of the two is a free parameter.
-    let active = [ro.translate, ro.translate, ro.translate, ro.scale, ro.scale && !uniform];
+    let active = [ro.translate && !ro.lock[0], ro.translate && !ro.lock[1], ro.translate && !ro.lock[2], ro.scale, ro.scale && !uniform];
     let theta0 = [start[0] as f64, start[1] as f64, 0.0, 1.0, 1.0];
     let prior = [0.05, 0.05, 0.05, 0.75, 0.75];
 
@@ -1066,17 +1073,23 @@ mod tests {
         let axis = Axis::new(&points);
         let belt = ring(64);
         let o = Options { offset: 0.5, ..Options::default() };
-        let moved_only = fit_rigid(&belt, &skin, &Body::new(), &axis, &o, &RigidOptions { translate: true, scale: false, uniform: true });
+        let moved_only = fit_rigid(&belt, &skin, &Body::new(), &axis, &o, &RigidOptions { translate: true, scale: false, uniform: true, ..RigidOptions::default() });
         assert_eq!(moved_only.s, [1.0, 1.0], "no scaling asked for");
         assert!(moved_only.t[1].abs() > 1.0, "but it moved: {moved_only:?}");
         // Scaling alone cannot rescue a ring that is off to one side (its front is inside and its back far away); a centred ring
         // that is too big it can.
         let centred: Vec<[f32; 3]> = belt.iter().map(|p| [p[0], p[1] - 8.0, p[2]]).collect();
-        let scaled_only = fit_rigid(&centred, &skin, &Body::new(), &axis, &o, &RigidOptions { translate: false, scale: true, uniform: true });
+        let scaled_only = fit_rigid(&centred, &skin, &Body::new(), &axis, &o, &RigidOptions { translate: false, scale: true, uniform: true, ..RigidOptions::default() });
         assert_eq!(scaled_only.t, [0.0; 3], "no moving asked for");
         assert!(scaled_only.s[0] < 0.8 && scaled_only.s[1] < 0.8, "but it scaled in towards the body: {scaled_only:?}");
         let end: Vec<[f32; 3]> = centred.iter().map(|&p| scaled_only.apply(p, 1.0)).collect();
         assert!(end.iter().all(|&p| gap(&skin, p) >= 0.4), "and nothing is inside");
+        // A locked axis is not moved along, the rest still fits.
+        let locked = fit_rigid(&belt, &skin, &Body::new(), &axis, &o, &RigidOptions { lock: [false, false, true], ..RigidOptions::default() });
+        assert_eq!(locked.t[2], 0.0, "z is locked: {locked:?}");
+        assert!(locked.t[1].abs() > 1.0, "y still moves: {locked:?}");
+        let locked_xy = fit_rigid(&belt, &skin, &Body::new(), &axis, &o, &RigidOptions { lock: [true, true, false], ..RigidOptions::default() });
+        assert!(locked_xy.t[0] == 0.0 && locked_xy.t[1] == 0.0, "{locked_xy:?}");
         // Half way is half of each.
         let both = fit_rigid(&belt, &skin, &Body::new(), &axis, &o, &RigidOptions::default());
         let half = both.apply([15.0, 0.0, 10.0], 0.5);
@@ -1097,7 +1110,7 @@ mod tests {
             [14.0 * a.cos(), 9.0 * a.sin(), 10.0]
         }).collect();
         let o = Options { offset: 0.5, ..Options::default() };
-        let two = fit_rigid(&belt, &skin, &Body::new(), &axis, &o, &RigidOptions { translate: true, scale: true, uniform: false });
+        let two = fit_rigid(&belt, &skin, &Body::new(), &axis, &o, &RigidOptions { translate: true, scale: true, uniform: false, ..RigidOptions::default() });
         let one = fit_rigid(&belt, &skin, &Body::new(), &axis, &o, &RigidOptions::default());
         assert_eq!(one.s[0], one.s[1], "one scale for width and depth: {one:?}");
         assert!(two.s[0] != two.s[1], "two scales differ: {two:?}");

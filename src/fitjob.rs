@@ -38,6 +38,8 @@ pub struct WrapSettings {
     pub scale: bool,
     /// Fit: one scale for width and depth, so the item keeps its proportions.
     pub uniform: bool,
+    /// Fit: axes (x, y, z) the item may not move along, in the move and in the refit and push-out after it.
+    pub lock: [bool; 3],
     /// Fit: the stretch edges may take, as a fraction.
     pub max_strain: f32,
     /// Around and Nearest: how far towards the wrapped position the points are taken, 0 to 1.
@@ -57,7 +59,7 @@ pub struct WrapSettings {
 
 impl Default for WrapSettings {
     fn default() -> Self {
-        WrapSettings { offset: 0.15, method: FitMethod::Fit, rigid: 0.0, refit: 0.0, translate: true, scale: true, uniform: true, max_strain: 0.3, amount: 0.0, smooth: 4.0, smooth_strength: 1.0, stiffness: 8.0, body: true }
+        WrapSettings { offset: 0.15, method: FitMethod::Fit, rigid: 0.0, refit: 0.0, translate: true, scale: true, uniform: true, lock: [false; 3], max_strain: 0.3, amount: 0.0, smooth: 4.0, smooth_strength: 1.0, stiffness: 8.0, body: true }
     }
 }
 
@@ -77,6 +79,7 @@ pub struct WrapKey {
     pub translate: bool,
     pub scale: bool,
     pub uniform: bool,
+    pub lock: [bool; 3],
     pub body: bool,
     pub off: Vec<String>,
     pub scene: usize,
@@ -244,7 +247,7 @@ fn measure(id: u64, set: &WrapSettings, data: Measure) -> Cache {
     if set.method == FitMethod::Fit {
         // One move and scale for the whole item, all its meshes together, so a buckle goes with its belt.
         let all: Vec<[f32; 3]> = parts.iter().flat_map(|w| w.positions.iter().copied()).collect();
-        let fit = shrink::fit_rigid(&all, &skin, &cloth, &axis, &options, &shrink::RigidOptions { translate: set.translate, scale: set.scale, uniform: set.uniform });
+        let fit = shrink::fit_rigid(&all, &skin, &cloth, &axis, &options, &shrink::RigidOptions { translate: set.translate, scale: set.scale, uniform: set.uniform, lock: set.lock });
         for w in &mut parts {
             w.sides = shrink::sides_of(&w.positions, &cloth, options.reach);
             let fitted: Vec<[f32; 3]> = w.positions.iter().map(|&p| fit.apply(p, 1.0)).collect();
@@ -285,8 +288,24 @@ fn update(cache: &Cache, gen: u64, set: &WrapSettings) -> Reply {
                 if set.max_strain > 0.0 {
                     shrink::limit_strain(&base, &mut moves, 1.0, &w.neighbours, set.max_strain);
                 }
+                // A locked axis does not move in the refit or the push-out either: the item works within it.
+                for m in moves.iter_mut() {
+                    for k in 0..3 {
+                        if set.lock[k] {
+                            m[k] = 0.0;
+                        }
+                    }
+                }
                 let mut end = shrink::moved(&base, &moves, 1.0);
+                let before_push = end.clone();
                 shrink::push_out(&mut end, &w.neighbours, &cache.skin, &cache.cloth, &w.sides, &cache.options, 4);
+                for (e, b) in end.iter_mut().zip(&before_push) {
+                    for k in 0..3 {
+                        if set.lock[k] {
+                            e[k] = b[k];
+                        }
+                    }
+                }
                 end
             }
             (FitMethod::Fit, None) => w.positions.clone(),
