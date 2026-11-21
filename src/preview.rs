@@ -851,6 +851,10 @@ pub struct Preview {
     stroking: bool,
     /// The shrink wrap tool is the active one (ADR-0028); `brush` is off then.
     wrap: bool,
+    /// The Move tool is the active one: arrows on the selected item move it as a whole (ADR-0038).
+    move_tool: bool,
+    /// An arrow being dragged.
+    gizmo_drag: Option<GizmoDrag>,
     wrap_set: WrapSettings,
     /// The items the fit stops at (ticked "Collide"). The body always collides; a garment only when the user asks, because items
     /// are often meant to overlap (a belt over a top, under a cape) and pushing the fit off them dents it.
@@ -889,6 +893,23 @@ pub struct Preview {
     /// What to tell about the models: what an outfit leaves out, or why it couldn't be read.
     notices: Vec<String>,
 }
+
+/// An arrow of the Move tool being dragged: which axis, where every vertex of the item was when the drag began, where the pointer
+/// was, which way the arrow points on screen and how many points of screen one game unit along it is.
+struct GizmoDrag {
+    axis: usize,
+    start: Vec<(usize, Vec<[f32; 3]>)>,
+    mouse0: egui::Pos2,
+    dir: egui::Vec2,
+    per_unit: f32,
+    amount: f32,
+}
+
+/// The arrows' colours, as in Blender: X red, Y green, Z blue.
+const GIZMO_COLOURS: [egui::Color32; 3] = [egui::Color32::from_rgb(235, 70, 70), egui::Color32::from_rgb(110, 210, 70), egui::Color32::from_rgb(70, 130, 245)];
+/// How long an arrow is on screen (points), and how near the pointer must be to grab it.
+const GIZMO_LENGTH: f32 = 90.0;
+const GIZMO_GRAB: f32 = 9.0;
 
 /// The armour picker's state: plugins on the left, the chosen one's armours on the right.
 #[derive(Default)]
@@ -949,6 +970,8 @@ impl Preview {
             wrap: false,
             wrap_set: WrapSettings::default(),
             collide: HashSet::new(),
+            move_tool: false,
+            gizmo_drag: None,
             wrap_cache: None,
             fit_jobs,
             fit_replies,
@@ -1006,6 +1029,8 @@ impl Preview {
             .collect();
         let tool = if self.wrap {
             "fit"
+        } else if self.move_tool {
+            "move"
         } else if self.brush {
             Self::tool_text(Some(self.sculpt.settings.mode)).0
         } else {
@@ -2019,11 +2044,12 @@ impl Preview {
                             None => !self.brush,
                             Some(mode) => self.brush && self.sculpt.settings.mode == mode,
                         };
-                        let active = active && !self.wrap;
+                        let active = active && !self.wrap && !self.move_tool;
                         if ui.add_sized([76.0, 24.0], egui::Button::new(name).selected(active)).on_hover_text(tip).clicked() {
                             if self.wrap {
                                 self.leave_wrap();
                             }
+                            self.leave_move();
                             match tool {
                                 None => self.brush = false,
                                 Some(mode) => {
@@ -2036,7 +2062,16 @@ impl Preview {
                     }
                     ui.separator();
                     let tip = "Fit the selected item to the body and the other items: move and scale it as a whole so nothing is inside the body, then take away the standoff that is left while keeping its relief and shape. Pick how far with the sliders; nothing is kept until Apply, and Undo takes it back. Only the body collides; tick Collide on an item in the list to make the fit stop at it too.";
+                    if ui.add_sized([76.0, 24.0], egui::Button::new("Move").selected(self.move_tool)).on_hover_text("Move the selected item as a whole: drag one of the three arrows (X red, Y green, Z blue); hold Shift to step by half a unit. One drag is one step to undo.").clicked() && !self.move_tool {
+                        if self.wrap {
+                            self.leave_wrap();
+                        }
+                        self.brush = false;
+                        self.move_tool = true;
+                        self.clearance = true;
+                    }
                     if ui.add_sized([76.0, 24.0], egui::Button::new("Fit").selected(self.wrap)).on_hover_text(tip).clicked() && !self.wrap {
+                        self.leave_move();
                         self.brush = false;
                         self.wrap = true;
                         self.clearance = true;
@@ -2139,6 +2174,14 @@ impl Preview {
     }
 
     /// Leave the shrink wrap tool; a preview that was not applied is dropped.
+    /// Leave the Move tool, keeping whatever drag was in progress.
+    fn leave_move(&mut self) {
+        if self.gizmo_drag.take().is_some() {
+            self.sculpt.commit_preview();
+        }
+        self.move_tool = false;
+    }
+
     fn leave_wrap(&mut self) {
         if let Some(scene) = self.sculpt_scene() {
             self.sculpt.cancel_preview(&scene);
@@ -2294,9 +2337,21 @@ impl Preview {
                 Ok(json!({ "ok": true, "selected": path }))
             }
             "tool" => {
-                let name = text("name").ok_or("tool needs name=orbit|push|pull|smooth|fit")?;
+                let name = text("name").ok_or("tool needs name=orbit|move|push|pull|smooth|fit")?;
+                if name.to_lowercase() != "move" {
+                    self.leave_move();
+                }
                 let brush = match name.to_lowercase().as_str() {
                     "orbit" => None,
+                    "move" => {
+                        if self.wrap {
+                            self.leave_wrap();
+                        }
+                        self.brush = false;
+                        self.move_tool = true;
+                        self.clearance = true;
+                        return Ok(json!({ "ok": true, "tool": "move" }));
+                    }
                     "push" => Some(BrushMode::Push),
                     "pull" => Some(BrushMode::Pull),
                     "smooth" => Some(BrushMode::Smooth),
@@ -2308,7 +2363,7 @@ impl Preview {
                         }
                         return Ok(json!({ "ok": true, "tool": "fit" }));
                     }
-                    other => return Err(format!("no tool {other:?}; the tools are orbit, push, pull, smooth, fit")),
+                    other => return Err(format!("no tool {other:?}; the tools are orbit, move, push, pull, smooth, fit")),
                 };
                 if self.wrap {
                     self.leave_wrap();
@@ -2363,6 +2418,24 @@ impl Preview {
             "cancel" => {
                 self.fit_cancel();
                 Ok(json!({ "ok": true }))
+            }
+            "move" => {
+                // The Move tool's drag, as one step: the selected item moves by dx, dy, dz game units.
+                let scene = match &self.loaded {
+                    Some(Ok(loaded)) => loaded.scene.clone(),
+                    _ => None,
+                }
+                .ok_or("nothing is loaded")?;
+                let parts = self.move_parts(&scene);
+                if parts.is_empty() {
+                    return Err("select a shown item to move".into());
+                }
+                let delta = [num("dx").unwrap_or(0.0) as f32, num("dy").unwrap_or(0.0) as f32, num("dz").unwrap_or(0.0) as f32];
+                self.sync_sculpt(&scene);
+                let start: Vec<(usize, Vec<[f32; 3]>)> = parts.iter().map(|&i| (i, scene.positions(i))).collect();
+                self.translate_preview(&scene, &start, delta);
+                self.sculpt.commit_preview();
+                Ok(json!({ "ok": true, "moved": delta, "meshes": parts.len() }))
             }
             "collide" => {
                 let path = self.find_item(text("item").ok_or("collide needs item=NAME on=true|false")?)?;
@@ -2471,6 +2544,138 @@ impl Preview {
     }
 
     /// The groups of the drawn scene that the brush may touch: the meshes of the selected item, if it is shown (ADR-0026).
+    /// The meshes of the selected item that the Move tool moves: its garment meshes that are shown.
+    fn move_parts(&self, scene: &crate::gpu::Scene) -> Vec<usize> {
+        let groups = self.editable_groups();
+        (0..scene.part_count()).filter(|&i| {
+            let (garment, group, _) = scene.part_info(i);
+            garment && groups.contains(&group)
+        }).collect()
+    }
+
+    /// Where the Move tool's arrows start: the middle of the box round the item.
+    fn gizmo_origin(&self, scene: &crate::gpu::Scene, parts: &[usize]) -> Option<[f32; 3]> {
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        let mut any = false;
+        for &i in parts {
+            for p in scene.positions(i) {
+                any = true;
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+        }
+        any.then(|| [0, 1, 2].map(|k| (lo[k] + hi[k]) / 2.0))
+    }
+
+    /// Show the item `delta` game units from where `start` has it (one step to undo once kept with `commit_preview`).
+    fn translate_preview(&mut self, scene: &crate::gpu::Scene, start: &[(usize, Vec<[f32; 3]>)], delta: [f32; 3]) {
+        let targets: Vec<(usize, Vec<[f32; 3]>)> = start
+            .iter()
+            .map(|(part, pos)| (*part, pos.iter().map(|p| [p[0] + delta[0], p[1] + delta[1], p[2] + delta[2]]).collect()))
+            .collect();
+        self.sculpt.set_preview(scene, &targets);
+    }
+
+    /// Each arrow as screen points: from the origin, its unit direction on screen and its points of screen per game unit; `None` for an
+    /// arrow that points almost straight at the camera.
+    fn gizmo_screen(&self, scene: &crate::gpu::Scene, rect: egui::Rect, ppp: f32, size: [f32; 2], origin: [f32; 3]) -> (egui::Pos2, [Option<(egui::Vec2, f32)>; 3]) {
+        let to_screen = |p: [f32; 3]| {
+            let q = scene.project(&self.camera, self.pan, size, p);
+            egui::pos2(rect.min.x + q[0] / ppp, rect.min.y + q[1] / ppp)
+        };
+        let o = to_screen(origin);
+        let arrows = [0, 1, 2].map(|k| {
+            let mut e = origin;
+            e[k] += 10.0;
+            let d = to_screen(e) - o;
+            (d.length() > 3.0).then(|| (d / d.length(), d.length() / 10.0))
+        });
+        (o, arrows)
+    }
+
+    /// Which arrow the point `at` is on, if any.
+    fn gizmo_handle_at(&self, scene: &crate::gpu::Scene, rect: egui::Rect, ppp: f32, size: [f32; 2], at: egui::Pos2) -> Option<usize> {
+        let origin = self.gizmo_origin(scene, &self.move_parts(scene))?;
+        let (o, arrows) = self.gizmo_screen(scene, rect, ppp, size, origin);
+        let near = |a: egui::Pos2, b: egui::Pos2| {
+            let ab = b - a;
+            let t = ((at - a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
+            (at - (a + ab * t)).length()
+        };
+        (0..3)
+            .filter_map(|k| arrows[k].map(|(u, _)| (k, near(o, o + u * GIZMO_LENGTH))))
+            .filter(|&(_, d)| d <= GIZMO_GRAB)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(k, _)| k)
+    }
+
+    /// The Move tool, every frame it is the tool (ADR-0038): the arrows over the selected item, and the drag of one.
+    fn move_ui(&mut self, ui: &mut egui::Ui, rect: egui::Rect, ppp: f32, scene: &std::sync::Arc<crate::gpu::Scene>, size: [f32; 2]) {
+        self.sync_sculpt(scene);
+        let parts = self.move_parts(scene);
+        let Some(origin) = self.gizmo_origin(scene, &parts) else {
+            self.gizmo_drag = None;
+            let hint = if self.selected.is_some() { "The selected item is hidden: show it to move it" } else { "Select an item in the list to move it" };
+            ui.painter().text(rect.center_top() + egui::vec2(0.0, 14.0), egui::Align2::CENTER_TOP, hint, egui::FontId::proportional(15.0), egui::Color32::from_rgb(255, 200, 90));
+            return;
+        };
+        let down = ui.input(|i| i.pointer.primary_down());
+        let pointer = ui.input(|i| i.pointer.hover_pos());
+        if let Some(drag) = self.gizmo_drag.take() {
+            if down {
+                let mut drag = drag;
+                if let Some(mouse) = pointer {
+                    let mut amount = (mouse - drag.mouse0).dot(drag.dir) / drag.per_unit;
+                    if ui.input(|i| i.modifiers.shift) {
+                        amount = (amount * 2.0).round() / 2.0;
+                    }
+                    drag.amount = amount;
+                    let mut delta = [0.0; 3];
+                    delta[drag.axis] = amount;
+                    self.translate_preview(scene, &drag.start, delta);
+                }
+                self.gizmo_drag = Some(drag);
+                ui.ctx().request_repaint();
+            } else {
+                self.sculpt.commit_preview();
+            }
+        }
+        let (o, arrows) = self.gizmo_screen(scene, rect, ppp, size, origin);
+        let hovered = match (&self.gizmo_drag, pointer) {
+            (Some(d), _) => Some(d.axis),
+            (None, Some(at)) => self.gizmo_handle_at(scene, rect, ppp, size, at),
+            _ => None,
+        };
+        let painter = ui.painter();
+        for (k, arrow) in arrows.iter().enumerate() {
+            let Some((u, _)) = arrow else { continue };
+            let colour = GIZMO_COLOURS[k];
+            let lit = hovered == Some(k);
+            let width = if lit { 4.5 } else { 3.0 };
+            let tip = o + *u * GIZMO_LENGTH;
+            let side = egui::vec2(-u.y, u.x);
+            painter.line_segment([o, tip], egui::Stroke::new(width + 2.0, egui::Color32::from_black_alpha(140)));
+            painter.line_segment([o, tip], egui::Stroke::new(width, colour));
+            let head = vec![tip + *u * 14.0, tip + side * 6.0, tip - side * 6.0];
+            painter.add(egui::Shape::convex_polygon(head, colour, egui::Stroke::new(1.0, egui::Color32::from_black_alpha(160))));
+            painter.text(tip + *u * 24.0, egui::Align2::CENTER_CENTER, ["X", "Y", "Z"][k], egui::FontId::proportional(13.0), colour);
+        }
+        painter.circle_filled(o, 4.0, egui::Color32::WHITE);
+        if let Some(d) = &self.gizmo_drag {
+            let text = format!("{} {:+.2} units", ["x", "y", "z"][d.axis], d.amount);
+            painter.text(o + egui::vec2(14.0, 14.0), egui::Align2::LEFT_TOP, text, egui::FontId::monospace(13.0), egui::Color32::WHITE);
+        }
+        let redo = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z));
+        let undo = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z));
+        if redo {
+            self.sculpt.redo(scene);
+        } else if undo {
+            self.sculpt.undo(scene);
+        }
+    }
+
     fn editable_groups(&self) -> Vec<usize> {
         let hidden = self.hidden_groups();
         match (&self.selected, &self.loaded) {
@@ -2582,9 +2787,31 @@ impl Preview {
         self.tool_palette(ui, rect);
 
         let mut moving = false;
+        // The Move tool's arrows take the left button when it goes down on one (ADR-0038); anywhere else it turns the view.
+        if self.move_tool && self.gizmo_drag.is_none() && response.drag_started_by(egui::PointerButton::Primary) {
+            let scene_now = match &self.loaded {
+                Some(Ok(loaded)) => loaded.scene.clone(),
+                _ => None,
+            };
+            let press = ui.input(|i| i.pointer.press_origin());
+            if let (Some(scene), Some(press)) = (scene_now, press) {
+                let size = [(rect.width() * ppp).round().max(1.0), (rect.height() * ppp).round().max(1.0)];
+                if let Some(axis) = self.gizmo_handle_at(&scene, rect, ppp, size, press) {
+                    let parts = self.move_parts(&scene);
+                    if let Some(origin) = self.gizmo_origin(&scene, &parts) {
+                        if let (_, arrows) = self.gizmo_screen(&scene, rect, ppp, size, origin) {
+                            if let Some((dir, per_unit)) = arrows[axis] {
+                                let start = parts.iter().map(|&i| (i, scene.positions(i))).collect();
+                                self.gizmo_drag = Some(GizmoDrag { axis, start, mouse0: press, dir, per_unit, amount: 0.0 });
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Right drag turns the view with any tool, middle drag pans it, the wheel zooms. With Orbit the left button turns it too;
         // with a brush tool the left button paints (ADR-0024).
-        let orbit = if self.brush {
+        let orbit = if self.brush || self.gizmo_drag.is_some() {
             response.dragged_by(egui::PointerButton::Secondary)
         } else {
             response.dragged_by(egui::PointerButton::Primary) || response.dragged_by(egui::PointerButton::Secondary)
@@ -2633,6 +2860,9 @@ impl Preview {
             ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, crate::gpu::Paint { scene: scene.clone(), camera: self.camera, pan: self.pan, hidden: self.hidden_groups(), solo: self.solo_groups(), wire: self.wire_groups(), clearance: if self.clearance { self.clearance_margin.max(0.001) } else { 0.0 }, size_px }));
             self.camera_readout(ui, rect, &scene);
             // After the picture, so the brush's dots and ring are drawn over it, not under.
+            if self.move_tool {
+                self.move_ui(ui, rect, ppp, &scene, [size_px[0] as f32, size_px[1] as f32]);
+            }
             if self.brush {
                 self.brush_ui(ui, &response, rect, ppp, &scene, [size_px[0] as f32, size_px[1] as f32]);
             } else if self.stroking {
@@ -3418,6 +3648,69 @@ pub(crate) mod tests {
         assert_eq!(preview.wire_groups(), None, "nothing selected, no edges");
         assert_eq!(run(&mut preview, json!({"cmd": "view", "wire": false}))["ok"], true);
         assert_eq!(run(&mut preview, json!({"cmd": "frobnicate"}))["ok"], false);
+    }
+
+    #[test]
+    fn the_move_tool_moves_the_selected_item_as_a_whole_in_one_step_to_undo() {
+        let mut model = render::Model::from_meshes(vec![(flat(6, 10.0, "Belt"), None), (flat(6, 1.0, "Pants"), None)]);
+        model.merge_underlay(render::Model::from_meshes(vec![(flat(30, 0.0, "Body"), None)]));
+        let scene = std::sync::Arc::new(crate::gpu::Scene::from_model_clearance(&model, &[0, 1], &[]));
+        let ctx = egui::Context::default();
+        let mut preview = Preview::start(&ctx);
+        preview.items = vec![Piece::file(Item::from("meshes/belt.nif")), Piece::file(Item::from("meshes/pants.nif"))];
+        preview.loaded = Some(Ok(Loaded {
+            items: vec!["meshes/belt.nif".into(), "meshes/pants.nif".into()],
+            covers: vec![0, 0],
+            defaults: vec![],
+            meshes: 3,
+            pose: None,
+            textures: vec![],
+            warnings: vec![],
+            scene: Some(scene.clone()),
+        }));
+        use serde_json::json;
+        let paths = fixture_install("remote-move");
+        let run = |p: &mut Preview, request: serde_json::Value| -> serde_json::Value {
+            let cmd = request["cmd"].as_str().unwrap().to_string();
+            match p.remote(&cmd, &request, &paths) {
+                Ok(v) => v,
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        };
+        let z = |scene: &crate::gpu::Scene, part: usize| scene.positions(part)[10][2];
+        // Nothing selected: nothing to move.
+        assert_eq!(run(&mut preview, json!({"cmd": "move", "dz": 1.0}))["ok"], false);
+        preview.selected = Some("meshes/belt.nif".into());
+        assert_eq!(run(&mut preview, json!({"cmd": "tool", "name": "move"}))["tool"], "move");
+        assert_eq!(preview.describe()["tool"], "move");
+        let (x0, y0) = (scene.positions(0)[10][0], scene.positions(0)[10][1]);
+        let r = run(&mut preview, json!({"cmd": "move", "dx": 2.0, "dz": 3.0}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert!((z(&scene, 0) - 13.0).abs() < 1e-5 && (scene.positions(0)[10][0] - x0 - 2.0).abs() < 1e-5, "the belt moved by (2, 0, 3)");
+        assert!((scene.positions(0)[10][1] - y0).abs() < 1e-5);
+        assert!((z(&scene, 1) - 1.0).abs() < 1e-6, "only the selected item moves");
+        assert!(preview.sculpt.can_undo() && !preview.sculpt.has_preview(), "kept, as one step");
+        assert_eq!(run(&mut preview, json!({"cmd": "move", "dz": 1.0}))["ok"], true);
+        assert!((z(&scene, 0) - 14.0).abs() < 1e-5, "moves add up");
+        preview.sculpt.undo(&scene);
+        assert!((z(&scene, 0) - 13.0).abs() < 1e-5, "one move is one undo");
+        // Another tool ends the Move tool.
+        run(&mut preview, json!({"cmd": "tool", "name": "orbit"}));
+        assert!(!preview.move_tool);
+
+        // The arrows: Z points up the picture from the item's middle; grabbing near it finds it, far away finds nothing.
+        preview.camera.azimuth = 0.0;
+        preview.camera.elevation = 0.0;
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 300.0));
+        let size = [400.0, 300.0];
+        let parts = preview.move_parts(&scene);
+        let origin = preview.gizmo_origin(&scene, &parts).unwrap();
+        let (o, arrows) = preview.gizmo_screen(&scene, rect, 1.0, size, origin);
+        let (up, per_unit) = arrows[2].expect("z is across the picture from the side");
+        assert!(up.y < -0.99 && per_unit > 0.0, "z goes up the screen: {up:?}");
+        assert_eq!(preview.gizmo_handle_at(&scene, rect, 1.0, size, o + up * 50.0), Some(2));
+        assert_eq!(preview.gizmo_handle_at(&scene, rect, 1.0, size, o + up * 50.0 + egui::vec2(40.0, 0.0)), None);
+        assert!(arrows[1].is_none(), "y points at the camera: no arrow to grab");
     }
 
     #[test]
