@@ -11,6 +11,7 @@ mod config;
 mod control;
 mod edits;
 mod fitjob;
+mod gameapply;
 mod features;
 mod game;
 mod gpu;

@@ -908,6 +908,8 @@ pub struct Preview {
     in_flight: Option<ViewParams>,
     /// The armour picker, while its window is open.
     picker: Option<Picker>,
+    /// The window that lists what writing the saved edits into the game would change (ADR-0043).
+    install: Option<crate::gameapply::Plan>,
     /// The hair picker (ADR-0012), which has its own worker.
     hair: crate::hair::HairPicker,
     /// The save whose outfit is being read.
@@ -1013,6 +1015,7 @@ impl Preview {
             drawn: None,
             in_flight: None,
             picker: None,
+            install: None,
             hair,
             dressing: None,
             notices: Vec::new(),
@@ -1376,6 +1379,7 @@ impl Preview {
         }
 
         self.picker_ui(ui.ctx(), paths, colours);
+        self.install_ui(ui.ctx(), paths);
         self.hair.ui(ui.ctx(), paths, colours);
         ui.add_space(6.0);
         ui.heading("Model Preview");
@@ -1751,12 +1755,70 @@ impl Preview {
 
     /// The models in the picture, each with its biped slots, a switch to hide it without taking
     /// it out of the list, and (once per piece) a button to remove it.
+    /// What writing the saved edits into the game would change (nothing is written).
+    fn install_plan(&self, paths: &GamePaths) -> Result<crate::gameapply::Plan, String> {
+        let resolver = AssetResolver::for_game(paths).map_err(|e| format!("{e:#}"))?;
+        let skeleton = if self.pose { render::load_skeleton_for(&resolver, self.sex) } else { None };
+        Ok(crate::gameapply::plan(&crate::edits::dir(&paths.data_dir), &resolver, skeleton.as_ref()))
+    }
+
+    /// The window of the Put in game button: the files that would be written, and what to do about it.
+    fn install_ui(&mut self, ctx: &egui::Context, paths: &GamePaths) {
+        let Some(plan) = self.install.clone() else { return };
+        let dir = crate::edits::dir(&paths.data_dir);
+        let applied = crate::gameapply::applied(&dir);
+        let mut close = false;
+        let mut write = false;
+        let mut restore = false;
+        egui::Window::new("Put the edits in the game").collapsible(false).resizable(true).default_width(560.0).show(ctx, |ui| {
+            ui.label("Writes the edited meshes into the game's Data folder as loose files at their own paths, which the game uses instead of the ones in its archives. Each original is kept first and can be restored. Every item that uses one of these files changes, and so do both body weights where a _0 file exists.");
+            ui.colored_label(egui::Color32::from_rgb(255, 200, 90), "Take a snapshot of the game first (make snapshot).");
+            ui.separator();
+            if plan.files.is_empty() {
+                ui.label("No saved edits to write.");
+            }
+            for file in &plan.files {
+                ui.label(format!("{}  ({} points of {} shape{}; {})", file.path, file.moved, file.shapes, if file.shapes == 1 { "" } else { "s" }, if file.was_loose { "replaces a loose file" } else { "added; the game's own is in an archive" }));
+            }
+            for w in &plan.warnings {
+                ui.colored_label(ui.visuals().warn_fg_color, w);
+            }
+            if !applied.is_empty() {
+                ui.separator();
+                ui.label(format!("Already in the game: {}", applied.iter().map(|(p, n)| format!("{p} ({n})")).collect::<Vec<_>>().join(", ")));
+            }
+            ui.horizontal(|ui| {
+                write = ui.add_enabled(!plan.files.is_empty(), egui::Button::new("Write to game")).clicked();
+                restore = ui.add_enabled(!applied.is_empty(), egui::Button::new("Restore the game's files")).on_hover_text("Put every file written back: a replaced file gets its original, an added one is deleted.").clicked();
+                close = ui.button("Close").clicked();
+            });
+        });
+        if write {
+            match crate::gameapply::write(&paths.data_dir, &dir, &plan) {
+                Ok(done) => self.notices.push(format!("Wrote {} file{} into the game", done.files.len(), if done.files.len() == 1 { "" } else { "s" })),
+                Err(e) => self.notices.push(format!("Couldn't write into the game: {e:#}")),
+            }
+            close = true;
+        }
+        if restore {
+            match crate::gameapply::restore(&paths.data_dir, &dir) {
+                Ok(n) => self.notices.push(format!("Put {n} file{} back as the game had them", if n == 1 { "" } else { "s" })),
+                Err(e) => self.notices.push(format!("Couldn't restore the game's files: {e:#}")),
+            }
+            close = true;
+        }
+        if close {
+            self.install = None;
+        }
+    }
+
     fn items_ui(&mut self, ui: &mut egui::Ui, paths: &GamePaths) {
         ui.add_space(4.0);
         let mut clear = false;
         // Edited items (ADR-0027): marked in the list, each with a Reset button, and one for all of them beside Clear.
         let edited = self.edited_items();
         let mut reset_all = false;
+        let mut open_install = false;
         let mut reset_one: Option<String> = None;
         let mut collide_toggle: Option<String> = None;
         ui.horizontal(|ui| {
@@ -1766,8 +1828,17 @@ impl Preview {
                 if ui.add_enabled(!edited.is_empty(), egui::Button::new("Reset edits")).on_hover_text("Put every edited item back as it was loaded. It can be undone.").clicked() {
                     reset_all = true;
                 }
+                if ui.button("Put in game…").on_hover_text("Write the saved edits into the game, as loose meshes with the originals kept. Asks first.").clicked() {
+                    open_install = true;
+                }
             });
         });
+        if open_install {
+            match self.install_plan(paths) {
+                Ok(plan) => self.install = Some(plan),
+                Err(e) => self.notices.push(format!("Couldn't work out what to write: {e}")),
+            }
+        }
         let mut remove = None;
         let mut toggled = false;
         let share = if self.selected.is_some() { 0.3 } else { 0.45 };
@@ -2554,6 +2625,25 @@ impl Preview {
                 self.sculpt.commit_preview();
                 Ok(json!({ "ok": true, "moved": delta, "meshes": parts.len() }))
             }
+            "install" => {
+                // Plan, and with confirm=true write, the saved edits into the game (ADR-0043). Take a snapshot of the game first.
+                let plan = self.install_plan(paths)?;
+                let dir = crate::edits::dir(&paths.data_dir);
+                let files: Vec<serde_json::Value> = plan.files.iter().map(|f| json!({ "path": f.path, "model": f.model, "moved": f.moved, "shapes": f.shapes, "replaces_loose": f.was_loose })).collect();
+                let wrote = if let Some(folder) = text("stage") {
+                    // To a folder laid out like Data, not the game: to look at the result first.
+                    Some(crate::gameapply::stage(Path::new(folder), &plan).map_err(|e| format!("{e:#}"))?.files.len())
+                } else if flag("confirm").unwrap_or(false) {
+                    Some(crate::gameapply::write(&paths.data_dir, &dir, &plan).map_err(|e| format!("{e:#}"))?.files.len())
+                } else {
+                    None
+                };
+                Ok(json!({ "ok": true, "files": files, "warnings": plan.warnings, "wrote": wrote }))
+            }
+            "uninstall" => {
+                let n = crate::gameapply::restore(&paths.data_dir, &crate::edits::dir(&paths.data_dir)).map_err(|e| format!("{e:#}"))?;
+                Ok(json!({ "ok": true, "restored": n }))
+            }
             "collide" => {
                 let path = self.find_item(text("item").ok_or("collide needs item=NAME on=true|false")?)?;
                 let on = flag("on").ok_or("collide needs on=true|false")?;
@@ -2661,7 +2751,7 @@ impl Preview {
                 }
                 Ok(json!({ "ok": true, "reloading": reload }))
             }
-            other => Err(format!("unknown command {other:?} (ping state snapshot wait characters open_outfit select tool fit apply cancel collide visibility camera focus reset undo redo brush view)")),
+            other => Err(format!("unknown command {other:?} (ping state snapshot wait characters open_outfit select tool fit apply cancel move install uninstall collide visibility camera focus reset undo redo brush view)")),
         }
     }
 
@@ -3834,6 +3924,30 @@ pub(crate) mod tests {
         assert_eq!(preview.gizmo_handle_at(&scene, rect, 1.0, size, o + up * 50.0), Some(2));
         assert_eq!(preview.gizmo_handle_at(&scene, rect, 1.0, size, o + up * 50.0 + egui::vec2(40.0, 0.0)), None);
         assert!(arrows[1].is_none(), "y points at the camera: no arrow to grab");
+    }
+
+    #[test]
+    fn install_and_uninstall_put_saved_edits_in_the_game_and_take_them_out_again() {
+        use serde_json::json;
+        let paths = fixture_install("install-cmd");
+        let dir = crate::edits::dir(&paths.data_dir);
+        let ctx = egui::Context::default();
+        let mut preview = Preview::start(&ctx);
+        let quad = paths.data_dir.join("meshes/fixture/quad.nif");
+        let original = std::fs::read(&quad).unwrap();
+        let shape = skyplug_core::nif::parse(&original).unwrap().meshes[0].name.clone();
+        crate::edits::write(&dir, "meshes/fixture/quad.nif", &json!({ "format": "arcanaeum-edits", "version": 1, "garments": [{ "model": "meshes/fixture/quad.nif", "shape": shape, "vertices": 4, "offsets": [[0, 0.0, 0.0, 3.0]] }] })).unwrap();
+        // Asking changes nothing; confirming writes.
+        let r = preview.remote("install", &json!({"cmd": "install"}), &paths).unwrap();
+        assert_eq!(r["files"][0]["path"], "meshes/fixture/quad.nif");
+        assert_eq!(r["wrote"], serde_json::Value::Null);
+        assert_eq!(std::fs::read(&quad).unwrap(), original);
+        let r = preview.remote("install", &json!({"cmd": "install", "confirm": true}), &paths).unwrap();
+        assert_eq!(r["wrote"], 1);
+        assert_ne!(std::fs::read(&quad).unwrap(), original);
+        let r = preview.remote("uninstall", &json!({"cmd": "uninstall"}), &paths).unwrap();
+        assert_eq!(r["restored"], 1);
+        assert_eq!(std::fs::read(&quad).unwrap(), original, "the game's file is back as it was");
     }
 
     #[test]

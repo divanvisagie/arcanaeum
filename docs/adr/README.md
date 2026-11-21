@@ -101,6 +101,7 @@ flowchart TD
 - Survival warmth needs a number → [ADR-0018](0018-describe-an-item-by-what-the-game-says-about-it.md).
 - Edits should be kept somewhere else, shared, or built into a plugin, or a saved edit no longer fits its mesh → [ADR-0029](0029-edits-are-saved-as-made-and-come-back.md).
 - A fit should be checked at the lightest body weight too (the _0 meshes), or which weight a character uses → [ADR-0042](0042-draw-the-lightest-body-weight-to-check-a-fit-there-too.md).
+- Writing the saved edits into the game, the Put in game button, restoring the originals → [ADR-0043](0043-put-saved-edits-in-the-game-as-loose-meshes.md).
 - How edits reach the game, or whether to override items or make new or merged ones → [ADR-0041](0041-edits-reach-the-game-as-overrides-new-and-merged-items-later.md).
 - The picture should show which way x, y and z point, or look along an axis → [ADR-0040](0040-an-axis-gizmo-in-the-corner.md).
 - The fit moves an item along an axis it should stay on (a belt sliding up the body) → [ADR-0039](0039-the-fit-can-lock-an-axis.md).

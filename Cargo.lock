@@ -226,6 +226,7 @@ dependencies = [
 name = "arcanaeum"
 version = "0.2.9"
 dependencies = [
+ "anyhow",
  "bytemuck",
  "dirs 5.0.0",
  "eframe",

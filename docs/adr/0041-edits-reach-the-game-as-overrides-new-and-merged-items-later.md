@@ -4,7 +4,7 @@ Date: 2026-11-21
 
 ## Status
 
-Accepted as the plan. Nothing here is built yet: today the edits (ADR-0029) are Arcanaeum's own notes in `arcanaeum-edits/` and the game never reads them.
+Accepted as the plan. The override half is built in [ADR-0043](0043-put-saved-edits-in-the-game-as-loose-meshes.md); new and merged items are not.
 
 ## Context
 
