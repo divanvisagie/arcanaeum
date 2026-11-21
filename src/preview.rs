@@ -299,6 +299,15 @@ pub struct Request {
     pub pose: bool,
     /// The body to put under the models, and the skeleton to pose them on.
     pub sex: BodySex,
+    /// Draw the lightest body weight: each `_1.nif` (full weight) is read as its `_0.nif` sibling, the body too, where there is one. The
+    /// items keep their own (`_1`) names, so saved edits still belong to them and are applied to the `_0` mesh (ADR-0042).
+    pub weight_zero: bool,
+}
+
+/// The lightest-weight sibling of a full-weight model path (`..._1.nif` becomes `..._0.nif`), if it is named that way.
+pub fn weight_zero_path(path: &str) -> Option<String> {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with("_1.nif").then(|| format!("{}0.nif", &path[..path.len() - "1.nif".len()]))
 }
 
 /// How to draw it.
@@ -565,10 +574,19 @@ impl Worker {
         let mut defaults: Vec<(usize, u32)> = Vec::new();
         for (index, item) in request.items.iter().enumerate() {
             let on_disk = Path::new(&item.path).is_file();
-            let watch = if on_disk { Watch::File(PathBuf::from(&item.path)) } else { Watch::Asset(item.path.clone()) };
-            let key = format!("{}|{:?}", item.path, item.alts);
+            // At the lightest weight the `_0` sibling is read in its place; without one, the full-weight model is drawn and it is said.
+            let read_path = match request.weight_zero.then(|| weight_zero_path(&item.path)).flatten() {
+                Some(zero) if (if on_disk { Path::new(&zero).is_file() } else { resolver.resolve(&zero).is_some() }) => zero,
+                Some(_) => {
+                    problems.push(format!("{}: there is no _0 version, so the full-weight one is drawn", item.path));
+                    item.path.clone()
+                }
+                None => item.path.clone(),
+            };
+            let watch = if on_disk { Watch::File(PathBuf::from(&read_path)) } else { Watch::Asset(read_path.clone()) };
+            let key = format!("{}|{:?}", read_path, item.alts);
             used.insert(key.clone());
-            let read = || if on_disk { read_file(resolver, Path::new(&item.path)).map(Some) } else { read_asset(resolver, &item.path, &item.alts) };
+            let read = || if on_disk { read_file(resolver, Path::new(&read_path)).map(Some) } else { read_asset(resolver, &read_path, &item.alts) };
             match cached(cache, resolver, key, &watch, read) {
                 Ok(Some((mut m, files))) => {
                     // A weapon is put where the game sheathes it on this body.
@@ -599,6 +617,8 @@ impl Worker {
         if request.body {
             // Body, hands, feet: biped slots 32, 33, 37.
             for (k, (asset, bit)) in request.sex.body().iter().zip([1u32 << 2, 1 << 3, 1 << 7]).enumerate() {
+                let zero = request.weight_zero.then(|| weight_zero_path(asset)).flatten().filter(|z| resolver.resolve(z).is_some());
+                let asset: &str = zero.as_deref().unwrap_or(asset);
                 let key = format!("body|{asset}");
                 used.insert(key.clone());
                 let read = || Ok(Model::from_asset_shaded(resolver, asset, MAX_TEXTURE_SIDE).ok().flatten());
@@ -843,6 +863,8 @@ pub struct Preview {
     solo: bool,
     /// Draw the edges of the selected item's meshes over it (the mesh view).
     wire: bool,
+    /// Draw the `_0` (lightest body weight) meshes of items and body instead of the `_1` ones (ADR-0042).
+    weight_zero: bool,
     /// The brush is on: dragging with the left button moves points of the garments instead of turning the camera (ADR-0023).
     brush: bool,
     sculpt: Sculpt,
@@ -963,6 +985,7 @@ impl Preview {
             clearance_margin: CLEARANCE_MARGIN,
             solo: false,
             wire: false,
+            weight_zero: false,
             brush: false,
             sculpt: Sculpt::new(),
             sculpt_for: None,
@@ -1044,6 +1067,7 @@ impl Preview {
             "clearance_margin": self.clearance_margin,
             "solo": self.solo,
             "wire": self.wire,
+            "weight": if self.weight_zero { 0 } else { 100 },
             "tool": tool.to_lowercase(),
             "camera": { "azimuth": self.camera.azimuth, "elevation": self.camera.elevation, "zoom": self.camera.zoom, "pan": self.pan, "looking_at": self.loaded.as_ref().and_then(|l| l.as_ref().ok()).and_then(|l| l.scene.as_ref()).map(|sc| self.view_centre(sc)) },
             "selected": self.selected,
@@ -1265,7 +1289,7 @@ impl Preview {
         let job = Job::Load {
             id: self.id,
             paths: Box::new(paths.clone()),
-            request: Request { items: self.models(), body: self.body, pose: self.pose, sex: self.sex },
+            request: Request { items: self.models(), body: self.body, pose: self.pose, sex: self.sex, weight_zero: self.weight_zero },
             fresh,
         };
         if self.jobs.send(job).is_err() {
@@ -1407,6 +1431,13 @@ impl Preview {
             }
             ui.checkbox(&mut self.wire, "Mesh").on_hover_text("Draw the edges of the selected item's triangles over it, and only that item's, so you can see how its mesh moves.");
             ui.checkbox(&mut self.solo, "Solo").on_hover_text("Draw only the selected item and the body. The other items are still there for the fit, the collisions and the clearance: they are just not drawn, so the selected one can be seen.");
+            ui.separator();
+            for (zero, name, tip) in [(false, "Weight 100", "Draw the full-weight meshes (the _1 files), the ones the game's records name"), (true, "Weight 0", "Draw the lightest-weight meshes (the _0 files) of the items and the body, to see whether a fit works there too. Edits are applied to them as they are to the _1 ones. An item with no _0 file is drawn at full weight.")] {
+                if ui.selectable_label(self.weight_zero == zero, name).on_hover_text(tip).clicked() && self.weight_zero != zero {
+                    self.weight_zero = zero;
+                    changed_sex = true;
+                }
+            }
             ui.separator();
             for (sex, name) in [(BodySex::Female, "Female"), (BodySex::Male, "Male")] {
                 let button = ui.selectable_label(self.sex == sex, name).on_hover_text("Draw armours and the body as this sex wears them");
@@ -2615,6 +2646,11 @@ impl Preview {
                 if let Some(v) = flag("solo") { self.solo = v; }
                 if let Some(v) = flag("wire") { self.wire = v; }
                 if let Some(v) = num("margin") { self.clearance_margin = (v as f32).clamp(0.0, 2.0); }
+                if let Some(v) = num("weight") {
+                    let zero = v < 50.0;
+                    reload |= zero != self.weight_zero;
+                    self.weight_zero = zero;
+                }
                 if let Some(sex) = text("sex") {
                     let want = match sex.to_lowercase().as_str() { "male" => BodySex::Male, _ => BodySex::Female };
                     reload |= want != self.sex;
@@ -2885,11 +2921,10 @@ impl Preview {
                 if let Some(axis) = self.gizmo_handle_at(&scene, rect, ppp, size, press) {
                     let parts = self.move_parts(&scene);
                     if let Some(origin) = self.gizmo_origin(&scene, &parts) {
-                        if let (_, arrows) = self.gizmo_screen(&scene, rect, ppp, size, origin) {
-                            if let Some((dir, per_unit)) = arrows[axis] {
-                                let start = parts.iter().map(|&i| (i, scene.positions(i))).collect();
-                                self.gizmo_drag = Some(GizmoDrag { axis, start, mouse0: press, dir, per_unit, amount: 0.0 });
-                            }
+                        let (_, arrows) = self.gizmo_screen(&scene, rect, ppp, size, origin);
+                        if let Some((dir, per_unit)) = arrows[axis] {
+                            let start = parts.iter().map(|&i| (i, scene.positions(i))).collect();
+                            self.gizmo_drag = Some(GizmoDrag { axis, start, mouse0: press, dir, per_unit, amount: 0.0 });
                         }
                     }
                 }
@@ -3067,7 +3102,7 @@ pub fn render_shot(o: &ShotOptions) -> Result<Vec<String>, String> {
     if items.is_empty() {
         return Err("nothing to draw: give a save or a model".into());
     }
-    let request = Request { items, body: o.body, pose: true, sex: o.sex };
+    let request = Request { items, body: o.body, pose: true, sex: o.sex, weight_zero: false };
     let loaded = worker.load(1, &o.paths, &request, true)?;
     notes.extend(loaded.warnings.iter().cloned());
     let covered = loaded.covered_defaults(|_| false);
@@ -3147,7 +3182,7 @@ pub(crate) mod tests {
     }
 
     fn load(jobs: &Sender<Job>, paths: &GamePaths, id: u64, items: &[&str]) {
-        let request = Request { items: items.iter().map(|s| Item::from(*s)).collect(), body: false, pose: true, sex: BodySex::Female };
+        let request = Request { items: items.iter().map(|s| Item::from(*s)).collect(), body: false, pose: true, sex: BodySex::Female, weight_zero: false };
         jobs.send(Job::Load { id, paths: Box::new(paths.clone()), request, fresh: false }).unwrap();
     }
 
@@ -3192,7 +3227,7 @@ pub(crate) mod tests {
         let mut worker = Worker::new(Duration::from_secs(60));
         let dressed = worker.outfit(Path::new(&var("ARCANAEUM_TIME_SAVE")), &paths, BodySex::Female).expect("the outfit reads");
         let all: Vec<Item> = dressed.pieces.iter().flat_map(|p| p.female.clone()).collect();
-        let request = |items: &[Item]| Request { items: items.to_vec(), body: true, pose: true, sex: BodySex::Female };
+        let request = |items: &[Item]| Request { items: items.to_vec(), body: true, pose: true, sex: BodySex::Female, weight_zero: false };
         let time = |worker: &mut Worker, what: &str, items: &[Item], fresh: bool| {
             let started = Instant::now();
             worker.load(1, &paths, &request(items), fresh).expect("loads");
@@ -3236,6 +3271,7 @@ pub(crate) mod tests {
             body: var("ARCANAEUM_SHOT_BODY").is_some(),
             pose: true,
             sex: BodySex::Female,
+            weight_zero: false,
         };
         let mut worker = Worker::new(Duration::from_secs(60));
         let loaded = worker.load(1, &paths, &request, true).expect("the models load");
@@ -3303,7 +3339,7 @@ pub(crate) mod tests {
         jobs.send(Job::Armours { plugin: "Fixture.esp".into(), sex: BodySex::Female }).unwrap();
         let Reply::Armours { result: Ok(rows), .. } = next(&replies) else { panic!() };
         let centre = |item: Item, id: u64| {
-            let request = Request { items: vec![item], body: false, pose: false, sex: BodySex::Female };
+            let request = Request { items: vec![item], body: false, pose: false, sex: BodySex::Female, weight_zero: false };
             jobs.send(Job::Load { id, paths: Box::new(paths.clone()), request, fresh: false }).unwrap();
             let Reply::Loaded { result: Ok(loaded), .. } = next(&replies) else { panic!() };
             jobs.send(Job::Render { id, view: view(0.0) }).unwrap();
@@ -3323,7 +3359,7 @@ pub(crate) mod tests {
     fn posing_can_be_turned_off() {
         let paths = fixture_install("preview_pose_off");
         let (jobs, replies) = start(10_000);
-        let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex: BodySex::Female };
+        let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex: BodySex::Female, weight_zero: false };
         jobs.send(Job::Load { id: 1, paths: Box::new(paths), request, fresh: false }).unwrap();
         let Reply::Loaded { result: Ok(loaded), .. } = next(&replies) else { panic!() };
         assert_eq!(loaded.pose, None);
@@ -3487,7 +3523,7 @@ pub(crate) mod tests {
     #[test]
     fn coalescing_keeps_the_newest_render_and_everything_else_in_order() {
         let paths = fixture_install("preview_coalesce_unit");
-        let req = || Request { items: vec![], body: false, pose: true, sex: BodySex::Female };
+        let req = || Request { items: vec![], body: false, pose: true, sex: BodySex::Female, weight_zero: false };
         let load = |id| Job::Load { id, paths: Box::new(paths.clone()), request: req(), fresh: false };
         let render = |id, az| Job::Render { id, view: view(az) };
         let armours = || Job::Armours { plugin: "A.esp".into(), sex: BodySex::Female };
@@ -3801,6 +3837,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_lightest_weight_model_is_the_zero_sibling_of_a_one_model() {
+        assert_eq!(weight_zero_path("meshes/armor/iron/f/Cuirass_1.nif").as_deref(), Some("meshes/armor/iron/f/Cuirass_0.nif"));
+        assert_eq!(weight_zero_path("meshes/x/BELT_1.NIF").as_deref(), Some("meshes/x/BELT_0.nif"), "any case; the new suffix is written lower case");
+        assert_eq!(weight_zero_path("meshes/x/ring.nif"), None, "no weights in the name: nothing to swap");
+        assert_eq!(weight_zero_path("meshes/x/belt_0.nif"), None, "already the light one");
+    }
+
+    #[test]
+    fn the_weight_switch_is_a_view_setting_that_reloads() {
+        use serde_json::json;
+        let ctx = egui::Context::default();
+        let mut preview = Preview::start(&ctx);
+        assert_eq!(preview.describe()["weight"], 100);
+        let paths = fixture_install("weight-switch");
+        let r = preview.remote("view", &json!({"cmd": "view", "weight": 0}), &paths).unwrap();
+        assert_eq!(r["ok"], true);
+        assert_eq!(preview.describe()["weight"], 0);
+        preview.remote("view", &json!({"cmd": "view", "weight": 100}), &paths).unwrap();
+        assert_eq!(preview.describe()["weight"], 100);
+    }
+
+    #[test]
     fn the_camera_readout_says_where_the_view_is_looking() {
         let mut model = render::Model::from_meshes(vec![(flat(6, 10.0, "Belt"), None)]);
         model.merge_underlay(render::Model::from_meshes(vec![(flat(30, 0.0, "Body"), None)]));
@@ -3943,7 +4001,7 @@ pub(crate) mod tests {
     fn a_model_is_read_once_until_a_file_it_uses_changes() {
         let paths = fixture_install("preview_cache");
         let mut worker = Worker::new(Duration::from_secs(60));
-        let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex: BodySex::Female };
+        let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex: BodySex::Female, weight_zero: false };
         let centre = |worker: &Worker| {
             let options = Options { width: 64, height: 64, supersample: 1, background: [0, 0, 0, 0], ..Options::default() };
             let image = render::render(&worker.current.as_ref().unwrap().model, &Camera::default(), &options);
@@ -4209,7 +4267,7 @@ pub(crate) mod tests {
         let paths = fixture_install("preview_sex_skeleton");
         let (jobs, replies) = start(10_000);
         for (id, sex, posed) in [(1, BodySex::Female, true), (2, BodySex::Male, false)] {
-            let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: true, sex };
+            let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: true, sex, weight_zero: false };
             jobs.send(Job::Load { id, paths: Box::new(paths.clone()), request, fresh: false }).unwrap();
             let Reply::Loaded { result: Ok(loaded), .. } = next(&replies) else { panic!() };
             assert_eq!(loaded.pose.is_some(), posed, "{sex:?}");
