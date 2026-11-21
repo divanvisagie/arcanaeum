@@ -178,6 +178,90 @@ pub fn clear(positions: &mut [V3], floors: &[Option<Floor>]) {
     }
 }
 
+/// A mesh with the vertices that sit at the same spot made one. A texture seam or a hard edge is stored as duplicate vertices, and the
+/// triangles of the two sides then share none of them; a fit that moves each vertex on its own pulls the sides apart and tears the mesh
+/// (a dagger handle came apart that way). The fit works on the welded mesh, where a seam is no seam, and gives every duplicate the place
+/// of the vertex it was merged into.
+#[derive(Debug, Clone, Default)]
+pub struct Welded {
+    /// For each vertex, the number of its merged vertex.
+    rep_of: Vec<u32>,
+    /// For each merged vertex, the vertices it stands for.
+    groups: Vec<Vec<u32>>,
+    /// The edges between merged vertices (what the triangles joined, with the seams closed).
+    pub neighbours: Vec<Vec<u32>>,
+}
+
+impl Welded {
+    /// Merge the vertices at the same spot (to a thousandth of a unit); `neighbours` are the mesh's edges by vertex number.
+    pub fn new(positions: &[V3], neighbours: &[Vec<u32>]) -> Welded {
+        let mut at: std::collections::HashMap<(i64, i64, i64), u32> = std::collections::HashMap::new();
+        let mut rep_of = Vec::with_capacity(positions.len());
+        let mut groups: Vec<Vec<u32>> = Vec::new();
+        for (v, p) in positions.iter().enumerate() {
+            let key = ((p[0] * 1000.0).round() as i64, (p[1] * 1000.0).round() as i64, (p[2] * 1000.0).round() as i64);
+            let id = *at.entry(key).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() as u32 - 1
+            });
+            groups[id as usize].push(v as u32);
+            rep_of.push(id);
+        }
+        let mut nb: Vec<Vec<u32>> = vec![Vec::new(); groups.len()];
+        for (v, list) in neighbours.iter().enumerate().take(positions.len()) {
+            let a = rep_of[v];
+            for &u in list {
+                if let Some(&b) = rep_of.get(u as usize) {
+                    if a != b && !nb[a as usize].contains(&b) {
+                        nb[a as usize].push(b);
+                    }
+                }
+            }
+        }
+        Welded { rep_of, groups, neighbours: nb }
+    }
+
+    /// How many vertices there are once merged.
+    pub fn len(&self) -> usize {
+        self.groups.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    /// A value per vertex as the merged vertex has it: the first of its vertices'.
+    pub fn first<T: Copy>(&self, values: &[T]) -> Vec<T> {
+        self.groups.iter().map(|g| values[g[0] as usize]).collect()
+    }
+
+    /// A point per vertex as the merged vertex has it: the mean of its vertices'.
+    pub fn mean(&self, values: &[V3]) -> Vec<V3> {
+        self.groups
+            .iter()
+            .map(|g| {
+                let mut s = [0.0f32; 3];
+                for &v in g {
+                    for k in 0..3 {
+                        s[k] += values[v as usize][k];
+                    }
+                }
+                s.map(|c| c / g.len() as f32)
+            })
+            .collect()
+    }
+
+    /// A number per vertex as the merged vertex has it: the mean of its vertices'.
+    pub fn mean_f(&self, values: &[f32]) -> Vec<f32> {
+        self.groups.iter().map(|g| g.iter().map(|&v| values[v as usize]).sum::<f32>() / g.len() as f32).collect()
+    }
+
+    /// Every vertex gets the value of the merged vertex it was merged into.
+    pub fn expand<T: Copy>(&self, merged: &[T]) -> Vec<T> {
+        self.rep_of.iter().map(|&r| merged[r as usize]).collect()
+    }
+}
+
 /// The mean length of the mesh's edges, in game units (what a number of smoothing passes is measured against).
 pub fn mean_edge(positions: &[V3], neighbours: &[Vec<u32>]) -> f32 {
     let (mut sum, mut n) = (0.0f64, 0u64);
@@ -186,8 +270,11 @@ pub fn mean_edge(positions: &[V3], neighbours: &[Vec<u32>]) -> f32 {
             let j = j as usize;
             if j > i && j < positions.len() {
                 let (a, b) = (positions[i], positions[j]);
-                sum += ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt() as f64;
-                n += 1;
+                let l = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+                if l >= MIN_EDGE {
+                    sum += l as f64; // not the links between a seam's duplicate vertices, which have no length
+                    n += 1;
+                }
             }
         }
     }
@@ -808,6 +895,9 @@ pub struct Report {
     pub bend_mean: f32,
     pub bend_p95: f32,
     pub bend_max: f32,
+    /// How far apart the vertices that were at the same spot before ended up (texture seams are stored as duplicate vertices): 0 if every
+    /// seam held, a tear otherwise. The largest.
+    pub seam_max: f32,
 }
 
 /// How many of `positions` are inside the skin.
@@ -848,7 +938,20 @@ pub fn report(inside_before: usize, before: &[V3], reference: &[V3], after: &[V3
     } else {
         (bends.iter().sum::<f32>() / bends.len() as f32, bends[((bends.len() as f32 * 0.95) as usize).min(bends.len() - 1)], bends[bends.len() - 1])
     };
-    Report { inside_before, inside_after, min_gap: if min_gap.is_finite() { min_gap } else { 0.0 }, size, bend_mean, bend_p95, bend_max }
+    // Seams: vertices at the same spot before (to a thousandth of a unit) must still be together.
+    let mut first: std::collections::HashMap<(i64, i64, i64), usize> = std::collections::HashMap::new();
+    let mut seam_max = 0.0f32;
+    for (i, p) in before.iter().enumerate() {
+        let key = ((p[0] * 1000.0).round() as i64, (p[1] * 1000.0).round() as i64, (p[2] * 1000.0).round() as i64);
+        match first.get(&key) {
+            Some(&j) if i < after.len() && j < after.len() => seam_max = seam_max.max(len(after[i], after[j])),
+            Some(_) => {}
+            None => {
+                first.insert(key, i);
+            }
+        }
+    }
+    Report { inside_before, inside_after, min_gap: if min_gap.is_finite() { min_gap } else { 0.0 }, size, bend_mean, bend_p95, bend_max, seam_max }
 }
 
 #[cfg(test)]
@@ -1326,6 +1429,76 @@ mod tests {
         let mut small = vec![[0.0; 3], [0.0; 3], [0.2, 0.0, 0.0]];
         assert_eq!(limit_strain(&pts, &mut small, 1.0, &nb, 0.3), 0);
         assert_eq!(small[2], [0.2, 0.0, 0.0]);
+    }
+
+    /// A strip of two quads whose middle edge is a seam: vertices 2, 3 and 4, 5 are duplicates at the same two spots.
+    ///   0 --- 2 | 4 --- 6      (x = 0, 1 | 1, 2 at y = 0 and y = 1)
+    ///   1 --- 3 | 5 --- 7
+    fn seamed_strip() -> (Vec<V3>, Vec<Vec<u32>>) {
+        let pos = vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [2.0, 0.0, 0.0], [2.0, 1.0, 0.0]];
+        // Triangles (0,1,2), (1,3,2), (4,5,6), (5,7,6): the two quads share no vertex.
+        let mut nb: Vec<Vec<u32>> = vec![Vec::new(); 8];
+        for t in [[0u32, 1, 2], [1, 3, 2], [4, 5, 6], [5, 7, 6]] {
+            for k in 0..3 {
+                let (a, b) = (t[k] as usize, t[(k + 1) % 3]);
+                if !nb[a].contains(&b) {
+                    nb[a].push(b);
+                }
+                if !nb[b as usize].contains(&(a as u32)) {
+                    nb[b as usize].push(a as u32);
+                }
+            }
+        }
+        (pos, nb)
+    }
+
+    #[test]
+    fn welding_merges_the_vertices_at_one_spot_and_closes_the_seam() {
+        let (pos, nb) = seamed_strip();
+        let w = Welded::new(&pos, &nb);
+        assert_eq!(w.len(), 6, "8 vertices, two pairs at the same spot");
+        // The two quads were not connected; welded, they are one piece (0's side reaches 6's side).
+        let mut seen = vec![false; w.len()];
+        let mut stack = vec![0usize];
+        while let Some(v) = stack.pop() {
+            if !std::mem::replace(&mut seen[v], true) {
+                stack.extend(w.neighbours[v].iter().map(|&u| u as usize));
+            }
+        }
+        assert!(seen.iter().all(|&s| s), "one connected piece once welded");
+        // Per-vertex values come out of and go back into the merged mesh: the first, the mean, and every duplicate the same.
+        let values: Vec<f32> = (0..8).map(|i| i as f32).collect();
+        let merged = w.first(&values);
+        assert_eq!(merged.len(), 6);
+        assert_eq!(w.mean_f(&values)[2], 3.0, "vertices 2 and 4 are one: the mean of 2 and 4");
+        let back = w.expand(&merged);
+        assert_eq!(back[2], back[4], "duplicates are expanded to the same value");
+        assert_eq!(w.expand(&w.mean(&pos)), pos, "positions come back as they were when nothing moved");
+    }
+
+    #[test]
+    fn a_fit_on_the_welded_mesh_keeps_a_seam_closed_where_one_on_the_raw_mesh_tears_it() {
+        let (pos, nb) = seamed_strip();
+        // The sides of the seam want different places: the left quad's seam vertices go up, the right quad's stay.
+        let mut target = pos.clone();
+        for v in [2usize, 3] {
+            target[v][2] = 3.0;
+        }
+        let weight = vec![1.0f32; 8];
+        let raw = deform_stiff(&pos, &target, &weight, &nb, 2.0);
+        let torn = (0..2).map(|k| ((raw[2 + k][2] - raw[4 + k][2]).powi(2)).sqrt()).fold(0.0f32, f32::max);
+        assert!(torn > 0.2, "on the raw mesh the sides of the seam end apart: {torn}");
+        let w = Welded::new(&pos, &nb);
+        let merged = deform_stiff(&w.first(&pos), &w.mean(&target), &w.mean_f(&weight), &w.neighbours, 2.0);
+        let after = w.expand(&merged);
+        for k in 0..2 {
+            assert_eq!(after[2 + k], after[4 + k], "the seam holds");
+        }
+        // The report measures it: the raw result tears, the welded one does not.
+        let skin = Body::new();
+        let o = Options::default();
+        let tear = |end: &[V3]| report(0, &pos, &pos, end, &nb, &skin, &o).seam_max;
+        assert!(tear(&raw) > 0.2 && tear(&after) == 0.0, "{} {}", tear(&raw), tear(&after));
     }
 
     #[test]

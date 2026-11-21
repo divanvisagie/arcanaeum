@@ -1115,7 +1115,7 @@ impl Preview {
                 "rigid_move": self.wrap_cache.as_ref().and_then(|c| c.rigid).map(|r| serde_json::json!({ "move": r.t, "scale": r.s, "centre": r.centre })),
                 "report": self.wrap_cache.as_ref().and_then(|c| c.report).map(|r| serde_json::json!({
                     "inside_before": r.inside_before, "inside_after": r.inside_after, "least_gap": r.min_gap,
-                    "size": r.size, "bend_mean": r.bend_mean, "bend_p95": r.bend_p95, "bend_max": r.bend_max,
+                    "size": r.size, "bend_mean": r.bend_mean, "bend_p95": r.bend_p95, "bend_max": r.bend_max, "seam_max": r.seam_max,
                 })),
             },
             "items": items,
@@ -1602,6 +1602,9 @@ impl Preview {
                         "inside {} → {} · least gap {:.2} · size {:.0}% · bent mean {:.2}, 95% {:.2}, max {:.2} units",
                         r.inside_before, r.inside_after, r.min_gap, r.size * 100.0, r.bend_mean, r.bend_p95, r.bend_max
                     ));
+                }
+                if let Some(r) = report.filter(|r| r.seam_max > 0.05) {
+                    ui.colored_label(ui.visuals().warn_fg_color, format!("seams torn by up to {:.2} units", r.seam_max));
                 }
                 ui.weak("Only the body collides. Tick Collide on an item in the list to make the fit stop at it.");
             });

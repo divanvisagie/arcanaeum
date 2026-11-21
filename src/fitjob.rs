@@ -149,6 +149,8 @@ struct Part {
     moves: Vec<[f32; 3]>,
     floors: Vec<Option<shrink::Floor>>,
     sides: Vec<f32>,
+    /// The mesh with its seams closed: the fit works on this (see [`shrink::Welded`]).
+    weld: shrink::Welded,
     /// Fit: the gap to the skin at each point after the whole rigid fit, and the mean edge length (to turn a smoothing distance into passes).
     field: Option<shrink::GapField>,
     edge: f32,
@@ -244,7 +246,8 @@ fn measure(id: u64, set: &WrapSettings, data: Measure) -> Cache {
                 }
             };
             let edge = shrink::mean_edge(&d.positions, &d.neighbours);
-            Part { part: d.part, positions: d.positions, neighbours: d.neighbours, moves, floors, sides: Vec::new(), field: None, edge }
+            let weld = shrink::Welded::new(&d.positions, &d.neighbours);
+            Part { part: d.part, positions: d.positions, neighbours: d.neighbours, moves, floors, sides: Vec::new(), weld, field: None, edge }
         })
         .collect();
     let mut rigid = None;
@@ -286,11 +289,15 @@ fn update(cache: &Cache, gen: u64, set: &WrapSettings) -> Reply {
                     }
                     None => (base.clone(), vec![1.0; base.len()]),
                 };
+                // The rest is done on the mesh with its seams closed, so the two sides of a seam cannot be pulled apart (the targets of
+                // the vertices a seam has are averaged), and every vertex gets the result of the one it was merged into.
+                let weld = &w.weld;
+                let (base, targets, weights, sides) = (weld.first(&base), weld.mean(&targets), weld.mean_f(&weights), weld.first(&w.sides));
                 // The stiffness decides how far the points move in relation to each other to get there.
-                let solved = shrink::deform_stiff(&base, &targets, &weights, &w.neighbours, set.stiffness);
+                let solved = shrink::deform_stiff(&base, &targets, &weights, &weld.neighbours, set.stiffness);
                 let mut moves: Vec<[f32; 3]> = solved.iter().zip(&base).map(|(s, b)| [s[0] - b[0], s[1] - b[1], s[2] - b[2]]).collect();
                 if set.max_strain > 0.0 {
-                    shrink::limit_strain(&base, &mut moves, 1.0, &w.neighbours, set.max_strain);
+                    shrink::limit_strain(&base, &mut moves, 1.0, &weld.neighbours, set.max_strain);
                 }
                 // A locked axis does not move in the refit or the push-out either: the item works within it.
                 for m in moves.iter_mut() {
@@ -302,7 +309,7 @@ fn update(cache: &Cache, gen: u64, set: &WrapSettings) -> Reply {
                 }
                 let mut end = shrink::moved(&base, &moves, 1.0);
                 let before_push = end.clone();
-                shrink::push_out(&mut end, &w.neighbours, &cache.skin, &cache.cloth, &w.sides, &cache.options, 4);
+                shrink::push_out(&mut end, &weld.neighbours, &cache.skin, &cache.cloth, &sides, &cache.options, 4);
                 for (e, b) in end.iter_mut().zip(&before_push) {
                     for k in 0..3 {
                         if set.lock[k] {
@@ -310,7 +317,7 @@ fn update(cache: &Cache, gen: u64, set: &WrapSettings) -> Reply {
                         }
                     }
                 }
-                end
+                weld.expand(&end)
             }
             (FitMethod::Fit, None) => w.positions.clone(),
             _ => {

@@ -149,6 +149,19 @@ impl Sculpt {
                     }
                 }
             }
+            // A texture seam or a hard edge is stored as duplicate vertices at one spot, and the triangles of the two sides then share
+            // none of them: left alone, a fit pulls the sides apart and tears the mesh (a dagger handle came apart that way). Vertices
+            // at the same spot are linked, so they move as one.
+            let pos = scene.positions(part);
+            let mut first: std::collections::HashMap<(i64, i64, i64), u32> = std::collections::HashMap::new();
+            for (v, p) in pos.iter().enumerate() {
+                let key = ((p[0] * 1000.0).round() as i64, (p[1] * 1000.0).round() as i64, (p[2] * 1000.0).round() as i64);
+                let head = *first.entry(key).or_insert(v as u32);
+                if head != v as u32 {
+                    nb[v].push(head);
+                    nb[head as usize].push(v as u32);
+                }
+            }
             nb
         })
     }
