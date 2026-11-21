@@ -656,7 +656,7 @@ impl Worker {
 
     fn plugins(&mut self, paths: &GamePaths, fresh: bool) -> Result<PluginList, String> {
         self.resolver(paths, fresh)?;
-        let catalog = ArmourCatalog::for_game(paths).map_err(|e| format!("{e:#}"))?;
+        let catalog = crate::gameapply::armour_catalog(paths).map_err(|e| format!("{e:#}"))?;
         let result = (catalog.plugins_with_armours(), catalog.problems().to_vec());
         self.catalog = Some(catalog);
         Ok(result)
@@ -689,7 +689,7 @@ impl Worker {
         let worn = skyplug_core::outfit::read_outfit_from_file(path).map_err(|e| format!("{e:#}"))?;
         self.resolver(paths, false)?;
         if self.catalog.is_none() {
-            self.catalog = Some(ArmourCatalog::for_game(paths).map_err(|e| format!("{e:#}"))?);
+            self.catalog = Some(crate::gameapply::armour_catalog(paths).map_err(|e| format!("{e:#}"))?);
         }
         let catalog = self.catalog.as_ref().ok_or("the armours haven't been read yet")?;
         let resolver = self.resolver.as_ref().map(|(_, r, _)| r);
@@ -1784,11 +1784,8 @@ impl Preview {
     fn plan_install(paths: &GamePaths, sex: BodySex, pose: bool) -> Result<crate::gameapply::Plan, String> {
         let resolver = AssetResolver::for_game(paths).map_err(|e| format!("{e:#}"))?;
         let skeleton = if pose { render::load_skeleton_for(&resolver, sex) } else { None };
-        // The armours as the other plugins leave them: without the plugin this makes, which overrides them.
-        let mut enabled: Vec<_> = paths.plugin_status().map_err(|e| format!("{e:#}"))?.into_iter().filter(|p| p.state == skyplug_core::plugins::State::Enabled).collect();
-        enabled.sort_by_key(|p| p.load_order);
-        let names: Vec<String> = enabled.into_iter().map(|p| p.name).filter(|n| !n.eq_ignore_ascii_case(crate::gameapply::PLUGIN)).collect();
-        let catalog = ArmourCatalog::open(&paths.data_dir, &names);
+        // The armours as the other plugins leave them: without the plugin this makes, which overrides them (the editor's own view too).
+        let catalog = crate::gameapply::armour_catalog(paths).map_err(|e| format!("{e:#}"))?;
         Ok(crate::gameapply::plan(&crate::edits::dir(&paths.data_dir), &resolver, skeleton.as_ref(), &catalog))
     }
 
@@ -1840,6 +1837,7 @@ impl Preview {
         let mut restore = false;
         egui::Window::new("Put the edits in the game").collapsible(false).resizable(true).default_width(580.0).show(ctx, |ui| {
             ui.label(format!("Makes a mod, {}: the edited meshes as new files under meshes/Arcanaeum, and a plugin that points the armour addons using the originals at them. It loads last. Nothing the game has is changed; untick the plugin in the Load Order and the originals are used again.", crate::gameapply::PLUGIN));
+            ui.label("The editor always shows the game's own meshes, as if this mod were off, so your edits are against the originals and Reset goes back to them. After you change or reset edits, Update the mod.");
             ui.colored_label(egui::Color32::from_rgb(255, 200, 90), "It adds files to the game's Data folder: take a snapshot of the game first (make snapshot).");
             ui.separator();
             if plan.files.is_empty() {
@@ -4150,6 +4148,10 @@ pub(crate) mod tests {
         let catalog = ArmourCatalog::for_game(&paths).unwrap();
         let models: Vec<String> = catalog.armours_in("Fixture.esp", None).unwrap().iter().flat_map(|a| a.female.models.clone()).collect();
         assert!(models.contains(&"meshes/arcanaeum/fixture/quad.nif".to_string()), "{models:?}");
+        // The editor does not see the mod: it works from the game's own meshes, so edits are always against those (ADR-0048).
+        let editor = crate::gameapply::armour_catalog(&paths).unwrap();
+        let seen: Vec<String> = editor.armours_in("Fixture.esp", None).unwrap().iter().flat_map(|a| a.female.models.clone()).collect();
+        assert!(seen.contains(&"meshes/fixture/quad.nif".to_string()) && !seen.iter().any(|m| m.contains("arcanaeum")), "{seen:?}");
         // Planning again, with the plugin on, finds the same addons (it reads the others, not itself).
         let again = preview.remote("install", &json!({"cmd": "install"}), &paths).unwrap();
         assert_eq!(again["addons"].as_u64().unwrap(), addons, "{again}");

@@ -49,6 +49,17 @@ pub struct Plan {
     pub warnings: Vec<String>,
 }
 
+/// The armours of the game as the editor sees them: the enabled plugins in load order **without** [`PLUGIN`] (ADR-0048). The mod's
+/// own plugin points the armours at the edited copies, so with it in, the editor would show an edit's result as if it were the game's
+/// mesh and every new edit would sit on top of the last one (and Reset would go back to the copy, not the game). Without it, items are
+/// the game's own meshes, edits are always against those, and Reset is the game as it was.
+pub fn armour_catalog(paths: &skyplug_core::GamePaths) -> Result<ArmourCatalog> {
+    let mut enabled: Vec<_> = paths.plugin_status()?.into_iter().filter(|p| p.state == skyplug_core::plugins::State::Enabled).collect();
+    enabled.sort_by_key(|p| p.load_order);
+    let names: Vec<String> = enabled.into_iter().map(|p| p.name).filter(|n| !n.eq_ignore_ascii_case(PLUGIN)).collect();
+    Ok(ArmourCatalog::open(&paths.data_dir, &names))
+}
+
 /// Where the edited version of a game path goes.
 pub fn new_path(path: &str) -> String {
     let rest = path.strip_prefix("meshes/").unwrap_or(path);
@@ -211,6 +222,16 @@ pub fn write(data_dir: &Path, plugins_txt: &Path, dir: &Path, plan: &Plan) -> Re
     }
     let mut done = Written::default();
     let mut recorded = Vec::new();
+    // Meshes the last version of the mod made and this one does not (an edit was reset) are taken away, so none is left behind that
+    // [`restore`] would not know about.
+    if let Some(old) = read_record(dir) {
+        for f in old["files"].as_array().cloned().unwrap_or_default() {
+            let Some(path) = f["path"].as_str() else { continue };
+            if !plan.files.iter().any(|n| n.path == path) {
+                remove_file_and_empty_folders(data_dir, path);
+            }
+        }
+    }
     for file in &plan.files {
         let target = put(data_dir, &file.path, &file.bytes)?;
         recorded.push(serde_json::json!({ "path": file.path, "moved": file.moved }));
@@ -223,6 +244,20 @@ pub fn write(data_dir: &Path, plugins_txt: &Path, dir: &Path, plan: &Plan) -> Re
     let json = serde_json::json!({ "format": "arcanaeum-applied", "version": 2, "plugin": PLUGIN, "addons": plan.addons, "files": recorded });
     std::fs::write(record_file(dir), serde_json::to_string_pretty(&json)?).context("writing the record of what was put in the game")?;
     Ok(done)
+}
+
+/// Delete a game path's file under `data_dir` and the folders that leaves empty, from the deepest up (never `meshes` itself).
+fn remove_file_and_empty_folders(data_dir: &Path, path: &str) -> bool {
+    let target = data_target(data_dir, path);
+    let removed = std::fs::remove_file(&target).is_ok();
+    let mut at = target.parent().map(Path::to_path_buf);
+    while let Some(folder) = at {
+        if folder == data_dir.join("meshes") || folder == data_dir || std::fs::remove_dir(&folder).is_err() {
+            break;
+        }
+        at = folder.parent().map(Path::to_path_buf);
+    }
+    removed
 }
 
 fn read_record(dir: &Path) -> Option<serde_json::Value> {
@@ -249,17 +284,8 @@ pub fn restore(data_dir: &Path, plugins_txt: &Path, dir: &Path) -> Result<usize>
     }
     for f in record["files"].as_array().cloned().unwrap_or_default() {
         let Some(path) = f["path"].as_str() else { continue };
-        let target = data_target(data_dir, path);
-        if std::fs::remove_file(&target).is_ok() {
+        if remove_file_and_empty_folders(data_dir, path) {
             count += 1;
-        }
-        // The folders it made, from the deepest up, while they are empty (never `meshes` itself).
-        let mut at = target.parent().map(Path::to_path_buf);
-        while let Some(folder) = at {
-            if folder == data_dir.join("meshes") || folder == data_dir || std::fs::remove_dir(&folder).is_err() {
-                break;
-            }
-            at = folder.parent().map(Path::to_path_buf);
         }
     }
     let _ = std::fs::remove_file(record_file(dir));
@@ -285,6 +311,24 @@ mod tests {
         std::fs::write(root.join("Meshes/Clothes/CasualPirate/Belt_1.nif"), b"x").unwrap();
         assert_eq!(data_target(&root, "meshes/clothes/casualpirate/belt_1.nif"), root.join("Meshes/Clothes/CasualPirate/Belt_1.nif"));
         assert_eq!(data_target(&root, "meshes/arcanaeum/new/thing.nif"), root.join("Meshes/arcanaeum/new/thing.nif"), "under the existing Meshes folder");
+    }
+
+    #[test]
+    fn updating_the_mod_takes_away_the_meshes_it_no_longer_has() {
+        let paths = fixture_install("gameapply_update");
+        let (data, dir) = (paths.data_dir.clone(), crate::edits::dir(&paths.data_dir));
+        let file = |name: &str| PlannedFile { from: format!("meshes/{name}.nif"), path: format!("meshes/arcanaeum/{name}.nif"), model: format!("meshes/{name}.nif"), shapes: 1, moved: 1, bytes: vec![1, 2, 3] };
+        let plan = |names: &[&str]| Plan { files: names.iter().map(|n| file(n)).collect(), plugin: vec![9; 8], addons: 1, warnings: Vec::new() };
+        write(&data, &paths.plugins_txt, &dir, &plan(&["a/one", "b/two"])).unwrap();
+        assert!(data.join("meshes/arcanaeum/a/one.nif").is_file() && data.join("meshes/arcanaeum/b/two.nif").is_file());
+        // An edit was reset: the next version has only the second mesh.
+        write(&data, &paths.plugins_txt, &dir, &plan(&["b/two"])).unwrap();
+        assert!(!data.join("meshes/arcanaeum/a").exists(), "the first mesh and its folder are gone");
+        assert!(data.join("meshes/arcanaeum/b/two.nif").is_file());
+        assert_eq!(applied(&dir).0.len(), 1);
+        // Removing the mod leaves nothing of it.
+        restore(&data, &paths.plugins_txt, &dir).unwrap();
+        assert!(!data.join("meshes/arcanaeum").exists() && !data.join(PLUGIN).exists());
     }
 
     #[test]

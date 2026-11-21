@@ -101,6 +101,7 @@ flowchart TD
 - Survival warmth needs a number → [ADR-0018](0018-describe-an-item-by-what-the-game-says-about-it.md).
 - Edits should be kept somewhere else, shared, or built into a plugin, or a saved edit no longer fits its mesh → [ADR-0029](0029-edits-are-saved-as-made-and-come-back.md).
 - A fit should be checked at the lightest body weight too (the _0 meshes), or which weight a character uses → [ADR-0042](0042-draw-the-lightest-body-weight-to-check-a-fit-there-too.md).
+- The editor works on top of its own mod, or Reset does not go back to the game's mesh → [ADR-0048](0048-the-editor-ignores-its-own-mod.md).
 - A fit tears a mesh apart along its texture seams (a dagger handle came apart) → [ADR-0047](0047-the-fit-works-on-the-mesh-with-its-seams-closed.md).
 - Fitting one item over another (the fit only stops at items, or pulls to the body) → [ADR-0046](0046-fit-over-an-item.md).
 - An item should be made bigger or smaller by hand, or the fit cannot grow an item over another → [ADR-0045](0045-a-scale-tool-with-handles.md).
