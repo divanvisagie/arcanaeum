@@ -2474,6 +2474,7 @@ impl Preview {
             off: on,
             scene: std::sync::Arc::as_ptr(scene) as usize,
             hidden: hidden.clone(),
+            revision: self.sculpt.revision(),
         };
         if self.wrap_cache.as_ref().is_none_or(|c| c.key != key) {
             // Back to as it was before measuring, so the snapshot has the item and the others as they are.
@@ -4141,6 +4142,30 @@ pub(crate) mod tests {
         assert_eq!(preview.describe()["weight"], 0);
         preview.remote("view", &json!({"cmd": "view", "weight": 100}), &paths).unwrap();
         assert_eq!(preview.describe()["weight"], 100);
+    }
+
+    #[test]
+    fn the_fit_measures_again_from_where_an_item_is_after_it_was_scaled_while_the_fit_was_open() {
+        let mut model = render::Model::from_meshes(vec![(flat(6, 10.0, "Belt"), None)]);
+        model.merge_underlay(render::Model::from_meshes(vec![(flat(30, 0.0, "Body"), None)]));
+        let scene = std::sync::Arc::new(crate::gpu::Scene::from_model_clearance(&model, &[0], &[]));
+        let ctx = egui::Context::default();
+        let mut preview = Preview::start(&ctx);
+        preview.items = vec![Piece::file(Item::from("meshes/belt.nif"))];
+        preview.loaded = Some(Ok(Loaded { items: vec!["meshes/belt.nif".into()], covers: vec![0], defaults: vec![], meshes: 2, pose: None, textures: vec![], warnings: vec![], scene: Some(scene.clone()) }));
+        preview.selected = Some("meshes/belt.nif".into());
+        preview.wrap = true;
+        preview.wrap_set = WrapSettings { offset: 0.5, rigid: 1.0, refit: 0.0, ..WrapSettings::default() };
+        settle(&mut preview, &scene);
+        let first = preview.wrap_cache.as_ref().unwrap().id;
+        let key = |p: &Preview| p.wrap_cache.as_ref().map(|c| c.key.clone());
+        let before = key(&preview).unwrap();
+        // A kept change of the item (a scale, an undo) makes the next frame measure again, from where the item now is.
+        preview.sculpt.set_preview(&scene, &[(0, scene.positions(0).iter().map(|p| [p[0], p[1], p[2] + 1.0]).collect())]);
+        preview.sculpt.commit_preview();
+        settle(&mut preview, &scene);
+        assert_ne!(key(&preview).unwrap(), before, "the key changes with the edits");
+        assert!(preview.wrap_cache.as_ref().unwrap().id >= first);
     }
 
     #[test]

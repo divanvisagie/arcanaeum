@@ -84,6 +84,8 @@ pub struct WrapKey {
     pub off: Vec<String>,
     pub scene: usize,
     pub hidden: Vec<usize>,
+    /// Changes whenever the kept edits do (a move, a scale, an undo): the item is measured again from where it now is.
+    pub revision: u64,
 }
 
 /// One collider mesh: what the lookup grid is made from.
