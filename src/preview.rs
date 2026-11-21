@@ -2014,8 +2014,8 @@ impl Preview {
     }
 
     /// Blender's axis gizmo, in the picture's bottom-left corner above the camera readout: a ball at the end of each of the game's axes
-    /// as the camera sees them (X red, Y green, Z blue, each a ball with its letter), the nearer ones drawn over the farther. Clicking
-    /// a ball looks along that axis (ADR-0040).
+    /// as the camera sees them (X red, Y green, Z blue): a ball with its letter and a solid line at the positive end, a ring at the
+    /// negative end with a faint dotted line to it, the nearer ones drawn over the farther. Clicking a ball looks along that axis (ADR-0040).
     fn axis_gizmo(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         let (right, up) = Self::camera_axes(&self.camera);
         let (az, el) = (self.camera.azimuth.to_radians(), self.camera.elevation.to_radians());
@@ -2026,43 +2026,62 @@ impl Preview {
         // (axis, sign) with where it lands on screen and how near the camera it is.
         let mut ends: Vec<(usize, f32, egui::Pos2, f32)> = Vec::new();
         for k in 0..3 {
-            let mut d = [0.0; 3];
-            d[k] = 1.0;
-            ends.push((k, 1.0, centre + egui::vec2(dot(d, right), -dot(d, up)) * reach, dot(d, toward)));
+            for sign in [1.0f32, -1.0] {
+                let mut d = [0.0; 3];
+                d[k] = sign;
+                ends.push((k, sign, centre + egui::vec2(dot(d, right), -dot(d, up)) * reach, dot(d, toward)));
+            }
         }
         ends.sort_by(|a, b| a.3.total_cmp(&b.3));
         let painter = ui.painter().clone();
         painter.circle_filled(centre, reach + 16.0, egui::Color32::from_black_alpha(55));
         // The lines from the middle to the positive ends, under the balls.
-        for &(k, _, at, _) in &ends {
-            painter.line_segment([centre, at], egui::Stroke::new(2.5, GIZMO_COLOURS[k]));
+        for &(k, sign, at, _) in &ends {
+            if sign > 0.0 {
+                painter.line_segment([centre, at], egui::Stroke::new(2.5, GIZMO_COLOURS[k]));
+            } else {
+                // The same axis towards its other end: a faint dotted line.
+                let c = GIZMO_COLOURS[k];
+                let faint = egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 110);
+                painter.extend(egui::Shape::dashed_line(&[centre, at], egui::Stroke::new(1.5, faint), 3.0, 4.0));
+            }
         }
         let mut look: Option<(usize, f32)> = None;
         for &(k, sign, at, depth) in &ends {
-            let r = 9.5;
+            let r = if sign > 0.0 { 9.5 } else { 7.5 };
             let hit = ui.interact(egui::Rect::from_center_size(at, egui::Vec2::splat(r * 2.0)), ui.id().with(("axis gizmo", k, sign as i32)), egui::Sense::click());
             let colour = GIZMO_COLOURS[k];
             // Farther balls are dimmer, as the depth cue.
             let fade = 0.65 + 0.35 * (depth * 0.5 + 0.5);
             let shade = |c: egui::Color32| egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (255.0 * fade) as u8);
-            painter.circle_filled(at, r, shade(colour));
-            if hit.hovered() {
-                painter.circle_stroke(at, r + 1.5, egui::Stroke::new(1.5, egui::Color32::WHITE));
+            if sign > 0.0 {
+                painter.circle_filled(at, r, shade(colour));
+                if hit.hovered() {
+                    painter.circle_stroke(at, r + 1.5, egui::Stroke::new(1.5, egui::Color32::WHITE));
+                }
+                painter.text(at, egui::Align2::CENTER_CENTER, ["X", "Y", "Z"][k], egui::FontId::proportional(12.0), egui::Color32::from_black_alpha(220));
+            } else {
+                painter.circle_filled(at, r, egui::Color32::from_rgba_unmultiplied(colour.r(), colour.g(), colour.b(), if hit.hovered() { 120 } else { 55 }));
+                painter.circle_stroke(at, r, egui::Stroke::new(1.5, shade(colour)));
             }
-            painter.text(at, egui::Align2::CENTER_CENTER, ["X", "Y", "Z"][k], egui::FontId::proportional(12.0), egui::Color32::from_black_alpha(220));
             if hit.clicked() {
                 look = Some((k, sign));
             }
         }
         if let Some((k, sign)) = look {
             // Looking along the axis from its end: where the camera sits is the axis's direction.
-            let _ = sign;
-            match k {
-                0 => self.camera.azimuth = 90.0,
-                1 => self.camera.azimuth = 0.0,
+            match (k, sign > 0.0) {
+                (0, true) => self.camera.azimuth = 90.0,
+                (0, false) => self.camera.azimuth = 270.0,
+                (1, true) => self.camera.azimuth = 0.0,
+                (1, false) => self.camera.azimuth = 180.0,
                 _ => {}
             }
-            self.camera.elevation = if k == 2 { 85.0 } else { 0.0 };
+            self.camera.elevation = match (k, sign > 0.0) {
+                (2, true) => 85.0,
+                (2, false) => -85.0,
+                _ => 0.0,
+            };
         }
     }
 
