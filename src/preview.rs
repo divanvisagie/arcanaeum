@@ -875,6 +875,8 @@ pub struct Preview {
     wrap: bool,
     /// The Move tool is the active one: arrows on the selected item move it as a whole (ADR-0038).
     move_tool: bool,
+    /// The Scale tool is the active one: handles on the selected item grow and shrink it about its middle (ADR-0045).
+    scale_tool: bool,
     /// An arrow being dragged.
     gizmo_drag: Option<GizmoDrag>,
     wrap_set: WrapSettings,
@@ -923,7 +925,11 @@ pub struct Preview {
 /// An arrow of the Move tool being dragged: which axis, where every vertex of the item was when the drag began, where the pointer
 /// was, which way the arrow points on screen and how many points of screen one game unit along it is.
 struct GizmoDrag {
+    /// 0, 1, 2 for x, y, z; 3 (the Scale tool only) for all three together.
     axis: usize,
+    /// The Scale tool's drag: `amount` is a factor, and `pivot` is what it scales about.
+    scale: bool,
+    pivot: [f32; 3],
     start: Vec<(usize, Vec<[f32; 3]>)>,
     mouse0: egui::Pos2,
     dir: egui::Vec2,
@@ -936,6 +942,8 @@ const GIZMO_COLOURS: [egui::Color32; 3] = [egui::Color32::from_rgb(235, 70, 70),
 /// How long an arrow is on screen (points), and how near the pointer must be to grab it.
 const GIZMO_LENGTH: f32 = 90.0;
 const GIZMO_GRAB: f32 = 9.0;
+/// The radius (points) of the Scale tool's middle circle.
+const GIZMO_CENTRE: f32 = 13.0;
 
 /// The armour picker's state: plugins on the left, the chosen one's armours on the right.
 #[derive(Default)]
@@ -998,6 +1006,7 @@ impl Preview {
             wrap_set: WrapSettings::default(),
             collide: HashSet::new(),
             move_tool: false,
+            scale_tool: false,
             gizmo_drag: None,
             wrap_cache: None,
             fit_jobs,
@@ -1058,6 +1067,8 @@ impl Preview {
             .collect();
         let tool = if self.wrap {
             "fit"
+        } else if self.scale_tool {
+            "scale"
         } else if self.move_tool {
             "move"
         } else if self.brush {
@@ -2273,7 +2284,7 @@ impl Preview {
                             None => !self.brush,
                             Some(mode) => self.brush && self.sculpt.settings.mode == mode,
                         };
-                        let active = active && !self.wrap && !self.move_tool;
+                        let active = active && !self.wrap && !self.move_tool && !self.scale_tool;
                         if ui.add_sized([76.0, 24.0], egui::Button::new(name).selected(active)).on_hover_text(tip).clicked() {
                             if self.wrap {
                                 self.leave_wrap();
@@ -2295,8 +2306,18 @@ impl Preview {
                         if self.wrap {
                             self.leave_wrap();
                         }
+                        self.leave_move();
                         self.brush = false;
                         self.move_tool = true;
+                        self.clearance = true;
+                    }
+                    if ui.add_sized([76.0, 24.0], egui::Button::new("Scale").selected(self.scale_tool)).on_hover_text("Grow or shrink the selected item as a whole, about its middle: drag a handle (X red, Y green, Z blue) to scale along that axis, or the white circle in the middle to scale all three together. Hold Shift to step by 5%. One drag is one step to undo.").clicked() && !self.scale_tool {
+                        if self.wrap {
+                            self.leave_wrap();
+                        }
+                        self.leave_move();
+                        self.brush = false;
+                        self.scale_tool = true;
                         self.clearance = true;
                     }
                     if ui.add_sized([76.0, 24.0], egui::Button::new("Fit").selected(self.wrap)).on_hover_text(tip).clicked() && !self.wrap {
@@ -2409,6 +2430,7 @@ impl Preview {
             self.sculpt.commit_preview();
         }
         self.move_tool = false;
+        self.scale_tool = false;
     }
 
     fn leave_wrap(&mut self) {
@@ -2567,20 +2589,20 @@ impl Preview {
                 Ok(json!({ "ok": true, "selected": path }))
             }
             "tool" => {
-                let name = text("name").ok_or("tool needs name=orbit|move|push|pull|smooth|fit")?;
-                if name.to_lowercase() != "move" {
-                    self.leave_move();
-                }
+                let name = text("name").ok_or("tool needs name=orbit|move|scale|push|pull|smooth|fit")?;
+                self.leave_move();
                 let brush = match name.to_lowercase().as_str() {
                     "orbit" => None,
-                    "move" => {
+                    "move" | "scale" => {
                         if self.wrap {
                             self.leave_wrap();
                         }
                         self.brush = false;
-                        self.move_tool = true;
+                        let scale = name.eq_ignore_ascii_case("scale");
+                        self.move_tool = !scale;
+                        self.scale_tool = scale;
                         self.clearance = true;
-                        return Ok(json!({ "ok": true, "tool": "move" }));
+                        return Ok(json!({ "ok": true, "tool": if scale { "scale" } else { "move" } }));
                     }
                     "push" => Some(BrushMode::Push),
                     "pull" => Some(BrushMode::Pull),
@@ -2593,7 +2615,7 @@ impl Preview {
                         }
                         return Ok(json!({ "ok": true, "tool": "fit" }));
                     }
-                    other => return Err(format!("no tool {other:?}; the tools are orbit, move, push, pull, smooth, fit")),
+                    other => return Err(format!("no tool {other:?}; the tools are orbit, move, scale, push, pull, smooth, fit")),
                 };
                 if self.wrap {
                     self.leave_wrap();
@@ -2670,6 +2692,31 @@ impl Preview {
                 self.translate_preview(&scene, &start, delta);
                 self.sculpt.commit_preview();
                 Ok(json!({ "ok": true, "moved": delta, "meshes": parts.len() }))
+            }
+            "scale" => {
+                // The Scale tool's drag, as one step: the selected item grows or shrinks about the middle of its box (or about
+                // `px=, py=, pz=`) by `s` on all three axes, or `sx, sy, sz` on each.
+                let scene = match &self.loaded {
+                    Some(Ok(loaded)) => loaded.scene.clone(),
+                    _ => None,
+                }
+                .ok_or("nothing is loaded")?;
+                let parts = self.move_parts(&scene);
+                if parts.is_empty() {
+                    return Err("select a shown item to scale".into());
+                }
+                let all = num("s").unwrap_or(1.0) as f32;
+                let factors = [num("sx").map_or(all, |v| v as f32), num("sy").map_or(all, |v| v as f32), num("sz").map_or(all, |v| v as f32)];
+                if factors.iter().any(|f| !(*f > 0.0 && f.is_finite())) {
+                    return Err("a scale factor must be above 0".into());
+                }
+                self.sync_sculpt(&scene);
+                let start: Vec<(usize, Vec<[f32; 3]>)> = parts.iter().map(|&i| (i, scene.positions(i))).collect();
+                let middle = self.gizmo_origin(&scene, &parts).ok_or("nothing to scale")?;
+                let pivot = [num("px").map_or(middle[0], |v| v as f32), num("py").map_or(middle[1], |v| v as f32), num("pz").map_or(middle[2], |v| v as f32)];
+                self.scale_preview(&scene, &start, pivot, factors);
+                self.sculpt.commit_preview();
+                Ok(json!({ "ok": true, "scaled": factors, "about": pivot, "meshes": parts.len() }))
             }
             "install" => {
                 // Plan, and with stage=DIR write to a folder instead, or with confirm=true make the mod in the game (ADR-0044).
@@ -2799,7 +2846,7 @@ impl Preview {
                 }
                 Ok(json!({ "ok": true, "reloading": reload }))
             }
-            other => Err(format!("unknown command {other:?} (ping state snapshot wait characters open_outfit select tool fit apply cancel move install uninstall collide visibility camera focus reset undo redo brush view)")),
+            other => Err(format!("unknown command {other:?} (ping state snapshot wait characters open_outfit select tool fit apply cancel move scale install uninstall collide visibility camera focus reset undo redo brush view)")),
         }
     }
 
@@ -2838,6 +2885,15 @@ impl Preview {
         self.sculpt.set_preview(scene, &targets);
     }
 
+    /// Show the item scaled by `factors` (x, y, z) about `pivot`, from where `start` has it.
+    fn scale_preview(&mut self, scene: &crate::gpu::Scene, start: &[(usize, Vec<[f32; 3]>)], pivot: [f32; 3], factors: [f32; 3]) {
+        let targets: Vec<(usize, Vec<[f32; 3]>)> = start
+            .iter()
+            .map(|(part, pos)| (*part, pos.iter().map(|p| [0, 1, 2].map(|k| pivot[k] + factors[k] * (p[k] - pivot[k]))).collect()))
+            .collect();
+        self.sculpt.set_preview(scene, &targets);
+    }
+
     /// Each arrow as screen points: from the origin, its unit direction on screen and its points of screen per game unit; `None` for an
     /// arrow that points almost straight at the camera.
     fn gizmo_screen(&self, scene: &crate::gpu::Scene, rect: egui::Rect, ppp: f32, size: [f32; 2], origin: [f32; 3]) -> (egui::Pos2, [Option<(egui::Vec2, f32)>; 3]) {
@@ -2859,6 +2915,10 @@ impl Preview {
     fn gizmo_handle_at(&self, scene: &crate::gpu::Scene, rect: egui::Rect, ppp: f32, size: [f32; 2], at: egui::Pos2) -> Option<usize> {
         let origin = self.gizmo_origin(scene, &self.move_parts(scene))?;
         let (o, arrows) = self.gizmo_screen(scene, rect, ppp, size, origin);
+        // The Scale tool's middle circle, which scales all three axes together, wins where it overlaps an axis.
+        if self.scale_tool && (at - o).length() <= GIZMO_CENTRE {
+            return Some(3);
+        }
         let near = |a: egui::Pos2, b: egui::Pos2| {
             let ab = b - a;
             let t = ((at - a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
@@ -2877,7 +2937,8 @@ impl Preview {
         let parts = self.move_parts(scene);
         let Some(origin) = self.gizmo_origin(scene, &parts) else {
             self.gizmo_drag = None;
-            let hint = if self.selected.is_some() { "The selected item is hidden: show it to move it" } else { "Select an item in the list to move it" };
+            let verb = if self.scale_tool { "scale" } else { "move" };
+            let hint = if self.selected.is_some() { format!("The selected item is hidden: show it to {verb} it") } else { format!("Select an item in the list to {verb} it") };
             ui.painter().text(rect.center_top() + egui::vec2(0.0, 14.0), egui::Align2::CENTER_TOP, hint, egui::FontId::proportional(15.0), egui::Color32::from_rgb(255, 200, 90));
             return;
         };
@@ -2887,14 +2948,31 @@ impl Preview {
             if down {
                 let mut drag = drag;
                 if let Some(mouse) = pointer {
-                    let mut amount = (mouse - drag.mouse0).dot(drag.dir) / drag.per_unit;
-                    if ui.input(|i| i.modifiers.shift) {
-                        amount = (amount * 2.0).round() / 2.0;
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    if drag.scale {
+                        // A factor: 1 where it began, more as the pointer goes out along the handle, never below 5%.
+                        let mut factor = (1.0 + (mouse - drag.mouse0).dot(drag.dir) / drag.per_unit).max(0.05);
+                        if shift {
+                            factor = ((factor * 20.0).round() / 20.0).max(0.05);
+                        }
+                        drag.amount = factor;
+                        let mut factors = [1.0; 3];
+                        if drag.axis == 3 {
+                            factors = [factor; 3];
+                        } else {
+                            factors[drag.axis] = factor;
+                        }
+                        self.scale_preview(scene, &drag.start, drag.pivot, factors);
+                    } else {
+                        let mut amount = (mouse - drag.mouse0).dot(drag.dir) / drag.per_unit;
+                        if shift {
+                            amount = (amount * 2.0).round() / 2.0;
+                        }
+                        drag.amount = amount;
+                        let mut delta = [0.0; 3];
+                        delta[drag.axis] = amount;
+                        self.translate_preview(scene, &drag.start, delta);
                     }
-                    drag.amount = amount;
-                    let mut delta = [0.0; 3];
-                    delta[drag.axis] = amount;
-                    self.translate_preview(scene, &drag.start, delta);
                 }
                 self.gizmo_drag = Some(drag);
                 ui.ctx().request_repaint();
@@ -2918,13 +2996,26 @@ impl Preview {
             let side = egui::vec2(-u.y, u.x);
             painter.line_segment([o, tip], egui::Stroke::new(width + 2.0, egui::Color32::from_black_alpha(140)));
             painter.line_segment([o, tip], egui::Stroke::new(width, colour));
-            let head = vec![tip + *u * 14.0, tip + side * 6.0, tip - side * 6.0];
-            painter.add(egui::Shape::convex_polygon(head, colour, egui::Stroke::new(1.0, egui::Color32::from_black_alpha(160))));
+            if self.scale_tool {
+                // A square at the end of the line, as Blender's scale handles: and the line stretches with the factor while dragging.
+                let r = 7.0;
+                let square = vec![tip + *u * r + side * r, tip + *u * r - side * r, tip - *u * r - side * r, tip - *u * r + side * r];
+                painter.add(egui::Shape::convex_polygon(square, colour, egui::Stroke::new(1.0, egui::Color32::from_black_alpha(160))));
+            } else {
+                let head = vec![tip + *u * 14.0, tip + side * 6.0, tip - side * 6.0];
+                painter.add(egui::Shape::convex_polygon(head, colour, egui::Stroke::new(1.0, egui::Color32::from_black_alpha(160))));
+            }
             painter.text(tip + *u * 24.0, egui::Align2::CENTER_CENTER, ["X", "Y", "Z"][k], egui::FontId::proportional(13.0), colour);
+        }
+        if self.scale_tool {
+            let lit = hovered == Some(3);
+            painter.circle_stroke(o, GIZMO_CENTRE, egui::Stroke::new(if lit { 4.0 } else { 2.5 }, egui::Color32::from_black_alpha(140)));
+            painter.circle_stroke(o, GIZMO_CENTRE, egui::Stroke::new(if lit { 2.5 } else { 1.5 }, egui::Color32::WHITE));
         }
         painter.circle_filled(o, 4.0, egui::Color32::WHITE);
         if let Some(d) = &self.gizmo_drag {
-            let text = format!("{} {:+.2} units", ["x", "y", "z"][d.axis], d.amount);
+            let what = if d.axis == 3 { "xyz" } else { ["x", "y", "z"][d.axis] };
+            let text = if d.scale { format!("{what} ×{:.2}  ({:.0}%)", d.amount, d.amount * 100.0) } else { format!("{what} {:+.2} units", d.amount) };
             painter.text(o + egui::vec2(14.0, 14.0), egui::Align2::LEFT_TOP, text, egui::FontId::monospace(13.0), egui::Color32::WHITE);
         }
         let redo = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z));
@@ -3048,7 +3139,7 @@ impl Preview {
 
         let mut moving = false;
         // The Move tool's arrows take the left button when it goes down on one (ADR-0038); anywhere else it turns the view.
-        if self.move_tool && self.gizmo_drag.is_none() && response.drag_started_by(egui::PointerButton::Primary) {
+        if (self.move_tool || self.scale_tool) && self.gizmo_drag.is_none() && response.drag_started_by(egui::PointerButton::Primary) {
             let scene_now = match &self.loaded {
                 Some(Ok(loaded)) => loaded.scene.clone(),
                 _ => None,
@@ -3060,9 +3151,17 @@ impl Preview {
                     let parts = self.move_parts(&scene);
                     if let Some(origin) = self.gizmo_origin(&scene, &parts) {
                         let (_, arrows) = self.gizmo_screen(&scene, rect, ppp, size, origin);
-                        if let Some((dir, per_unit)) = arrows[axis] {
-                            let start = parts.iter().map(|&i| (i, scene.positions(i))).collect();
-                            self.gizmo_drag = Some(GizmoDrag { axis, start, mouse0: press, dir, per_unit, amount: 0.0 });
+                        let start = || parts.iter().map(|&i| (i, scene.positions(i))).collect();
+                        if self.scale_tool {
+                            // Scaling: a handle's length on screen is one unit of factor (drag out to double); the middle circle
+                            // grows the item as the pointer goes up and to the right.
+                            let (dir, per_unit) = match axis {
+                                3 => (egui::vec2(0.7071, -0.7071), GIZMO_LENGTH),
+                                k => (arrows[k].map_or(egui::vec2(1.0, 0.0), |(u, _)| u), GIZMO_LENGTH),
+                            };
+                            self.gizmo_drag = Some(GizmoDrag { axis, scale: true, pivot: origin, start: start(), mouse0: press, dir, per_unit, amount: 1.0 });
+                        } else if let Some((dir, per_unit)) = arrows[axis] {
+                            self.gizmo_drag = Some(GizmoDrag { axis, scale: false, pivot: origin, start: start(), mouse0: press, dir, per_unit, amount: 0.0 });
                         }
                     }
                 }
@@ -3120,7 +3219,7 @@ impl Preview {
             self.camera_readout(ui, rect, &scene);
             self.axis_gizmo(ui, rect);
             // After the picture, so the brush's dots and ring are drawn over it, not under.
-            if self.move_tool {
+            if self.move_tool || self.scale_tool {
                 self.move_ui(ui, rect, ppp, &scene, [size_px[0] as f32, size_px[1] as f32]);
             }
             if self.brush {
@@ -4042,6 +4141,87 @@ pub(crate) mod tests {
         assert_eq!(preview.describe()["weight"], 0);
         preview.remote("view", &json!({"cmd": "view", "weight": 100}), &paths).unwrap();
         assert_eq!(preview.describe()["weight"], 100);
+    }
+
+    #[test]
+    fn the_scale_tool_grows_and_shrinks_the_selected_item_about_its_middle_in_one_step_to_undo() {
+        use serde_json::json;
+        let mut model = render::Model::from_meshes(vec![(flat(6, 10.0, "Belt"), None), (flat(6, 1.0, "Pants"), None)]);
+        model.merge_underlay(render::Model::from_meshes(vec![(flat(30, 0.0, "Body"), None)]));
+        let scene = std::sync::Arc::new(crate::gpu::Scene::from_model_clearance(&model, &[0, 1], &[]));
+        let ctx = egui::Context::default();
+        let mut preview = Preview::start(&ctx);
+        preview.items = vec![Piece::file(Item::from("meshes/belt.nif")), Piece::file(Item::from("meshes/pants.nif"))];
+        preview.loaded = Some(Ok(Loaded {
+            items: vec!["meshes/belt.nif".into(), "meshes/pants.nif".into()],
+            covers: vec![0, 0],
+            defaults: vec![],
+            meshes: 3,
+            pose: None,
+            textures: vec![],
+            warnings: vec![],
+            scene: Some(scene.clone()),
+        }));
+        let paths = fixture_install("scale-tool");
+        let run = |p: &mut Preview, request: serde_json::Value| -> serde_json::Value {
+            let cmd = request["cmd"].as_str().unwrap().to_string();
+            match p.remote(&cmd, &request, &paths) {
+                Ok(v) => v,
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        };
+        assert_eq!(run(&mut preview, json!({"cmd": "scale", "s": 2.0}))["ok"], false, "nothing selected");
+        preview.selected = Some("meshes/belt.nif".into());
+        assert_eq!(run(&mut preview, json!({"cmd": "tool", "name": "scale"}))["tool"], "scale");
+        assert_eq!(preview.describe()["tool"], "scale");
+        assert!(preview.scale_tool && !preview.move_tool);
+        let before = scene.positions(0);
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for p in &before {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let middle = [0, 1, 2].map(|k| (lo[k] + hi[k]) / 2.0);
+        // All three by 2: every point is twice as far from the middle of the box.
+        assert_eq!(run(&mut preview, json!({"cmd": "scale", "s": 2.0}))["ok"], true);
+        let after = scene.positions(0);
+        for (a, b) in before.iter().zip(&after) {
+            for k in 0..3 {
+                assert!(((b[k] - middle[k]) - 2.0 * (a[k] - middle[k])).abs() < 1e-4, "{a:?} -> {b:?} about {middle:?}");
+            }
+        }
+        assert!((scene.positions(1)[10][2] - 1.0).abs() < 1e-6, "only the selected item changes");
+        assert!(preview.sculpt.can_undo() && !preview.sculpt.has_preview(), "kept, as one step");
+        // One axis only, from where it is now: x by 0.5 leaves y and z as they were.
+        let mid_now = preview.gizmo_origin(&scene, &preview.move_parts(&scene)).unwrap();
+        run(&mut preview, json!({"cmd": "scale", "sx": 0.5}));
+        let then = scene.positions(0);
+        for (a, b) in after.iter().zip(&then) {
+            assert!(((b[0] - mid_now[0]) - 0.5 * (a[0] - mid_now[0])).abs() < 1e-4);
+            assert!((b[1] - a[1]).abs() < 1e-4 && (b[2] - a[2]).abs() < 1e-4);
+        }
+        // A factor of zero or less is refused; a scale about another point works from that point.
+        assert_eq!(run(&mut preview, json!({"cmd": "scale", "s": 0.0}))["ok"], false);
+        preview.sculpt.undo(&scene);
+        preview.sculpt.undo(&scene);
+        assert_eq!(scene.positions(0), before, "two undos put it back");
+        run(&mut preview, json!({"cmd": "scale", "s": 3.0, "px": 0.0, "py": 0.0, "pz": 10.0}));
+        for (a, b) in before.iter().zip(&scene.positions(0)) {
+            assert!((b[0] - 3.0 * a[0]).abs() < 1e-3 && (b[1] - 3.0 * a[1]).abs() < 1e-3, "{a:?} -> {b:?}");
+        }
+        // The middle circle is a handle of its own in the Scale tool, and not in the Move tool.
+        preview.sculpt.undo(&scene);
+        preview.camera.azimuth = 0.0;
+        preview.camera.elevation = 0.0;
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 300.0));
+        let size = [400.0, 300.0];
+        let origin = preview.gizmo_origin(&scene, &preview.move_parts(&scene)).unwrap();
+        let (o, _) = preview.gizmo_screen(&scene, rect, 1.0, size, origin);
+        assert_eq!(preview.gizmo_handle_at(&scene, rect, 1.0, size, o + egui::vec2(5.0, 3.0)), Some(3));
+        run(&mut preview, json!({"cmd": "tool", "name": "move"}));
+        assert_ne!(preview.gizmo_handle_at(&scene, rect, 1.0, size, o + egui::vec2(5.0, 3.0)), Some(3));
     }
 
     #[test]
