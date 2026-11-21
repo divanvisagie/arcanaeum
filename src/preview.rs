@@ -2013,6 +2013,71 @@ impl Preview {
         [0, 1, 2].map(|k| centre[k] + right[k] * self.pan[0] + up[k] * self.pan[1])
     }
 
+    /// Blender's axis gizmo, in the picture's bottom-left corner above the camera readout: a ball at the end of each of the game's axes
+    /// as the camera sees them (X red, Y green, Z blue; a filled ball for the positive end with its letter, a ring for the negative),
+    /// the nearer ones drawn over the farther. Clicking a ball looks along that axis (ADR-0040).
+    fn axis_gizmo(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let (right, up) = Self::camera_axes(&self.camera);
+        let (az, el) = (self.camera.azimuth.to_radians(), self.camera.elevation.to_radians());
+        let toward = [az.sin() * el.cos(), az.cos() * el.cos(), el.sin()];
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let centre = egui::pos2(rect.min.x + 62.0, rect.max.y - 88.0);
+        let reach = 38.0;
+        // (axis, sign) with where it lands on screen and how near the camera it is.
+        let mut ends: Vec<(usize, f32, egui::Pos2, f32)> = Vec::new();
+        for k in 0..3 {
+            for sign in [1.0f32, -1.0] {
+                let mut d = [0.0; 3];
+                d[k] = sign;
+                ends.push((k, sign, centre + egui::vec2(dot(d, right), -dot(d, up)) * reach, dot(d, toward)));
+            }
+        }
+        ends.sort_by(|a, b| a.3.total_cmp(&b.3));
+        let painter = ui.painter().clone();
+        painter.circle_filled(centre, reach + 16.0, egui::Color32::from_black_alpha(55));
+        // The lines from the middle to the positive ends, under the balls.
+        for &(k, _, at, _) in ends.iter().filter(|e| e.1 > 0.0) {
+            painter.line_segment([centre, at], egui::Stroke::new(2.5, GIZMO_COLOURS[k]));
+        }
+        let mut look: Option<(usize, f32)> = None;
+        for &(k, sign, at, depth) in &ends {
+            let r = if sign > 0.0 { 9.5 } else { 7.5 };
+            let hit = ui.interact(egui::Rect::from_center_size(at, egui::Vec2::splat(r * 2.0)), ui.id().with(("axis gizmo", k, sign as i32)), egui::Sense::click());
+            let colour = GIZMO_COLOURS[k];
+            // Farther balls are dimmer, as the depth cue.
+            let fade = 0.65 + 0.35 * (depth * 0.5 + 0.5);
+            let shade = |c: egui::Color32| egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (255.0 * fade) as u8);
+            if sign > 0.0 {
+                painter.circle_filled(at, r, shade(colour));
+                if hit.hovered() {
+                    painter.circle_stroke(at, r + 1.5, egui::Stroke::new(1.5, egui::Color32::WHITE));
+                }
+                painter.text(at, egui::Align2::CENTER_CENTER, ["X", "Y", "Z"][k], egui::FontId::proportional(12.0), egui::Color32::from_black_alpha(220));
+            } else {
+                painter.circle_filled(at, r, egui::Color32::from_rgba_unmultiplied(colour.r(), colour.g(), colour.b(), if hit.hovered() { 120 } else { 55 }));
+                painter.circle_stroke(at, r, egui::Stroke::new(1.5, shade(colour)));
+            }
+            if hit.clicked() {
+                look = Some((k, sign));
+            }
+        }
+        if let Some((k, sign)) = look {
+            // Looking along the axis from its end: where the camera sits is the axis's direction.
+            match (k, sign > 0.0) {
+                (0, true) => self.camera.azimuth = 90.0,
+                (0, false) => self.camera.azimuth = 270.0,
+                (1, true) => self.camera.azimuth = 0.0,
+                (1, false) => self.camera.azimuth = 180.0,
+                _ => {}
+            }
+            self.camera.elevation = match (k, sign > 0.0) {
+                (2, true) => 85.0,
+                (2, false) => -85.0,
+                _ => 0.0,
+            };
+        }
+    }
+
     /// The camera's numbers along the bottom of the picture, in the names the control socket's `camera` command takes, so a
     /// screenshot says exactly where the view was.
     fn camera_readout(&self, ui: &egui::Ui, rect: egui::Rect, scene: &crate::gpu::Scene) {
@@ -2873,6 +2938,7 @@ impl Preview {
             }
             ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, crate::gpu::Paint { scene: scene.clone(), camera: self.camera, pan: self.pan, hidden: self.hidden_groups(), solo: self.solo_groups(), wire: self.wire_groups(), clearance: if self.clearance { self.clearance_margin.max(0.001) } else { 0.0 }, size_px }));
             self.camera_readout(ui, rect, &scene);
+            self.axis_gizmo(ui, rect);
             // After the picture, so the brush's dots and ring are drawn over it, not under.
             if self.move_tool {
                 self.move_ui(ui, rect, ppp, &scene, [size_px[0] as f32, size_px[1] as f32]);
