@@ -14,6 +14,8 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime};
 
 use skyplug_core::armour::{self, AltTexture, ArmourCatalog, BodySex};
+use crate::sculpt::{Mode as BrushMode, Sculpt};
+use crate::fitjob::{self, FitMethod, WrapKey, WrapSettings, WrapView};
 use skyplug_core::assets::{AssetResolver, Source};
 use skyplug_core::dds::Rgba;
 use skyplug_core::nif::Skeleton;
@@ -372,6 +374,11 @@ pub struct Loaded {
     /// The paths of the items the scene was made from, in order: the tags on its meshes are
     /// positions in this list.
     pub items: Vec<String>,
+    /// For each item of `items`, the biped slots it covers (bit 0 is slot 30): its armour addon's, or for a model that came from a
+    /// file the body parts of its own shapes. A covered slot is not drawn from the default body.
+    pub covers: Vec<u32>,
+    /// The default body, hands and feet put under the models: the group their meshes are tagged with, and the slot bit they are.
+    pub defaults: Vec<(usize, u32)>,
     pub meshes: usize,
     /// What posing on the skeleton did, or `None` if it was off or the install has no skeleton.
     pub pose: Option<PoseReport>,
@@ -381,6 +388,18 @@ pub struct Loaded {
     pub warnings: Vec<String>,
     /// The model flattened for the GPU renderer ([`crate::gpu`]); the picture draws from this.
     pub scene: Option<std::sync::Arc<crate::gpu::Scene>>,
+}
+
+impl Loaded {
+    /// The groups of the default body, hands and feet that the game would not draw: those whose slot a shown item covers
+    /// (`hidden` says which items are left out). Worn armour hides the body it covers; its own bundled body is what shows.
+    pub fn covered_defaults(&self, hidden: impl Fn(&str) -> bool) -> Vec<usize> {
+        self.defaults
+            .iter()
+            .filter(|(_, bit)| self.items.iter().zip(&self.covers).any(|(path, c)| !hidden(path) && c & bit != 0))
+            .map(|(g, _)| *g)
+            .collect()
+    }
 }
 
 pub enum Reply {
@@ -468,6 +487,8 @@ struct Worker {
     resolver: Option<(PathBuf, AssetResolver, [Option<Skeleton>; 2])>,
     current: Option<Current>,
     catalog: Option<ArmourCatalog>,
+    /// Folders laid over `Data` when looking files up (`arcanaeum shot --overlay`), first listed first.
+    overlays: Vec<PathBuf>,
 }
 
 /// A model from the game's files with an armour's texture swaps applied, textures resolved.
@@ -497,13 +518,13 @@ fn items_of(set: armour::ModelSet, name: Option<&str>, origin: &Origin) -> Vec<I
 
 impl Worker {
     fn new(poll: Duration) -> Self {
-        Worker { poll, cache: HashMap::new(), resolver: None, current: None, catalog: None }
+        Worker { poll, cache: HashMap::new(), resolver: None, current: None, catalog: None, overlays: Vec::new() }
     }
 
     fn resolver(&mut self, paths: &GamePaths, fresh: bool) -> Result<(&AssetResolver, &[Option<Skeleton>; 2]), String> {
         let stale = fresh || self.resolver.as_ref().is_none_or(|(data, _, _)| data != &paths.data_dir);
         if stale {
-            let resolver = AssetResolver::for_game(paths).map_err(|e| format!("{e:#}"))?;
+            let resolver = AssetResolver::for_game(paths).map_err(|e| format!("{e:#}"))?.with_overlays(self.overlays.clone());
             let skeletons = [render::load_skeleton_for(&resolver, BodySex::Female), render::load_skeleton_for(&resolver, BodySex::Male)];
             self.resolver = Some((paths.data_dir.clone(), resolver, skeletons));
         } else if let Some((_, r, _)) = &self.resolver {
@@ -540,6 +561,8 @@ impl Worker {
         let mut used = HashSet::new();
         // For each mesh, the index of the item it came from, so the picture can leave an item out.
         let mut groups: Vec<usize> = Vec::new();
+        let mut covers: Vec<u32> = vec![0; request.items.len()];
+        let mut defaults: Vec<(usize, u32)> = Vec::new();
         for (index, item) in request.items.iter().enumerate() {
             let on_disk = Path::new(&item.path).is_file();
             let watch = if on_disk { Watch::File(PathBuf::from(&item.path)) } else { Watch::Asset(item.path.clone()) };
@@ -554,6 +577,11 @@ impl Worker {
                             problems.push(format!("{}: the skeleton has no {node} to put it on, so it is drawn at the origin", item.path));
                         }
                     }
+                    covers[index] = if item.slots != 0 {
+                        item.slots
+                    } else {
+                        m.parts().iter().flat_map(|p| p.mesh.body_parts.iter()).filter(|b| (30..62).contains(*b)).fold(0, |acc, b| acc | 1 << (b - 30))
+                    };
                     model.merge(m);
                     groups.resize(model.mesh_count(), index);
                     add_watched(&mut watched, files);
@@ -569,12 +597,15 @@ impl Worker {
             }
         }
         if request.body {
-            for asset in request.sex.body() {
+            // Body, hands, feet: biped slots 32, 33, 37.
+            for (k, (asset, bit)) in request.sex.body().iter().zip([1u32 << 2, 1 << 3, 1 << 7]).enumerate() {
                 let key = format!("body|{asset}");
                 used.insert(key.clone());
                 let read = || Ok(Model::from_asset_shaded(resolver, asset, MAX_TEXTURE_SIDE).ok().flatten());
                 if let Ok(Some((body, files))) = cached(cache, resolver, key, &Watch::Asset(asset.to_string()), read) {
                     model.merge_underlay(body);
+                    groups.resize(model.mesh_count(), request.items.len() + k);
+                    defaults.push((request.items.len() + k, bit));
                     add_watched(&mut watched, files);
                 }
             }
@@ -587,13 +618,17 @@ impl Worker {
             return Err(if problems.is_empty() { "nothing to draw: no meshes it can read".into() } else { problems.join("\n") });
         }
         let pose = if request.pose { skeleton.map(|sk| model.pose(sk)) } else { None };
+        // The default body the worn armour covers isn't drawn, so it isn't what the clothes are measured against.
+        let covered_groups: Vec<usize> = defaults.iter().filter(|(_, bit)| covers.iter().any(|c| c & bit != 0)).map(|(g, _)| *g).collect();
         let loaded = Loaded {
             items: request.items.iter().map(|i| i.path.clone()).collect(),
+            covers,
+            defaults,
             meshes: model.mesh_count(),
             pose,
             textures: model.textures.clone(),
             warnings: problems.into_iter().chain(model.warnings.iter().cloned()).collect(),
-            scene: Some(std::sync::Arc::new(crate::gpu::Scene::from_model_grouped(&model, &groups))),
+            scene: Some(std::sync::Arc::new(crate::gpu::Scene::from_model_clearance(&model, &groups, &covered_groups))),
         };
         self.current = Some(Current { id, model, watched });
         Ok(loaded)
@@ -800,6 +835,39 @@ pub struct Preview {
     sex: BodySex,
     /// Pose skinned models on the game's skeleton (on unless turned off).
     pose: bool,
+    /// Tint garments where they are inside the body or nearer than [`CLEARANCE_MARGIN`] (ADR-0022).
+    clearance: bool,
+    /// The overlay's margin in game units.
+    clearance_margin: f32,
+    /// Draw only the selected item and the body; the others still count as colliders for the fit.
+    solo: bool,
+    /// Draw the edges of the selected item's meshes over it (the mesh view).
+    wire: bool,
+    /// The brush is on: dragging with the left button moves points of the garments instead of turning the camera (ADR-0023).
+    brush: bool,
+    sculpt: Sculpt,
+    /// The scene `sculpt`'s edits are on; a different scene (the models reloaded) starts a fresh `Sculpt`.
+    sculpt_for: Option<std::sync::Arc<crate::gpu::Scene>>,
+    stroking: bool,
+    /// The shrink wrap tool is the active one (ADR-0028); `brush` is off then.
+    wrap: bool,
+    wrap_set: WrapSettings,
+    /// The items the fit stops at (ticked "Collide"). The body always collides; a garment only when the user asks, because items
+    /// are often meant to overlap (a belt over a top, under a cape) and pushing the fit off them dents it.
+    collide: HashSet<String>,
+    wrap_cache: Option<WrapView>,
+    /// The thread that measures and fits (ADR-0031): jobs go to it, results come back, and `fit_id` numbers the measurings.
+    fit_jobs: Sender<fitjob::Job>,
+    fit_replies: Receiver<fitjob::Reply>,
+    fit_id: u64,
+    /// Where edits are kept (`arcanaeum-edits/` beside the game's Data), set when the models are loaded (ADR-0029).
+    edits_dir: Option<PathBuf>,
+    /// The sculpt's `revision` at the last save, so a change in the history is noticed.
+    saved_revision: u64,
+    /// Models whose saved edits did not fit the mesh as it is now: their files are left alone, never overwritten or deleted.
+    edit_conflicts: HashSet<String>,
+    /// Screenshot mode: where the pointer is taken to be, as fractions of the picture, when there is no real one.
+    brush_probe: Option<[f32; 2]>,
     /// The text being typed to add a model.
     input: String,
     /// Which load the worker's answers belong to.
@@ -807,6 +875,8 @@ pub struct Preview {
     loading: bool,
     loaded: Option<Result<Loaded, String>>,
     camera: Camera,
+    /// The view moved sideways and up, in game units (middle-button drag); the camera's turn and zoom stay in `camera`.
+    pan: [f32; 2],
     picture: Option<egui::TextureHandle>,
     drawn: Option<ViewParams>,
     in_flight: Option<ViewParams>,
@@ -857,6 +927,7 @@ impl Preview {
         let (outbox, replies) = channel();
         let ctx = ctx.clone();
         let hair = crate::hair::HairPicker::start(&ctx);
+        let (fit_jobs, fit_replies) = fitjob::start(&ctx);
         std::thread::spawn(move || run(inbox, outbox, ctx, poll));
         Preview {
             jobs,
@@ -867,11 +938,31 @@ impl Preview {
             body: false,
             sex: BodySex::Female,
             pose: true,
+            clearance: false,
+            clearance_margin: CLEARANCE_MARGIN,
+            solo: false,
+            wire: false,
+            brush: false,
+            sculpt: Sculpt::new(),
+            sculpt_for: None,
+            stroking: false,
+            wrap: false,
+            wrap_set: WrapSettings::default(),
+            collide: HashSet::new(),
+            wrap_cache: None,
+            fit_jobs,
+            fit_replies,
+            fit_id: 0,
+            edits_dir: None,
+            saved_revision: 0,
+            edit_conflicts: HashSet::new(),
+            brush_probe: None,
             input: String::new(),
             id: 0,
             loading: false,
             loaded: None,
             camera: Camera::default(),
+            pan: [0.0, 0.0],
             picture: None,
             drawn: None,
             in_flight: None,
@@ -893,6 +984,71 @@ impl Preview {
     }
 
     /// A picture of the current models is on screen.
+    /// What the preview is showing, for the control socket (ADR-0025): the list, the view switches, the tool, the camera.
+    pub fn describe(&self) -> serde_json::Value {
+        let edited = self.edited_items();
+        let mut colliding: Vec<&String> = self.collide.iter().collect();
+        colliding.sort();
+        let items: Vec<serde_json::Value> = self
+            .items
+            .iter()
+            .flat_map(|piece| piece.items(self.sex))
+            .map(|item| {
+                let slots: Vec<u32> = (0..32).filter(|b| item.slots >> b & 1 == 1).map(|b| b + 30).collect();
+                serde_json::json!({
+                    "name": item.name.clone().unwrap_or_else(|| item.path.rsplit(['/', '\\']).next().unwrap_or(&item.path).to_string()),
+                    "path": item.path,
+                    "slots": slots,
+                    "hidden": self.hidden.contains(&item.path),
+                    "edited": edited.get(&item.path).copied().unwrap_or(0),
+                })
+            })
+            .collect();
+        let tool = if self.wrap {
+            "fit"
+        } else if self.brush {
+            Self::tool_text(Some(self.sculpt.settings.mode)).0
+        } else {
+            Self::tool_text(None).0
+        };
+        serde_json::json!({
+            "sex": match self.sex { BodySex::Female => "female", BodySex::Male => "male" },
+            "body": self.body,
+            "pose": self.pose,
+            "clearance": self.clearance,
+            "clearance_margin": self.clearance_margin,
+            "solo": self.solo,
+            "wire": self.wire,
+            "tool": tool.to_lowercase(),
+            "camera": { "azimuth": self.camera.azimuth, "elevation": self.camera.elevation, "zoom": self.camera.zoom, "pan": self.pan, "looking_at": self.loaded.as_ref().and_then(|l| l.as_ref().ok()).and_then(|l| l.scene.as_ref()).map(|sc| self.view_centre(sc)) },
+            "selected": self.selected,
+            "fit": {
+                "method": match self.wrap_set.method { FitMethod::Fit => "move, scale, refit", FitMethod::Around => "around the body", FitMethod::Nearest => "nearest surface" },
+                "offset": self.wrap_set.offset,
+                "busy": self.fit_busy(),
+                "rigid": self.wrap_set.rigid,
+                "refit": self.wrap_set.refit,
+                "amount": self.wrap_set.amount,
+                "move": self.wrap_set.translate,
+                "scale": self.wrap_set.scale,
+                "uniform": self.wrap_set.uniform,
+                "stiffness": self.wrap_set.stiffness,
+                "smooth_radius": self.wrap_set.smooth,
+                "smooth_strength": self.wrap_set.smooth_strength,
+                "max_strain": self.wrap_set.max_strain,
+                "body": self.wrap_set.body,
+                "colliding": colliding,
+                "rigid_move": self.wrap_cache.as_ref().and_then(|c| c.rigid).map(|r| serde_json::json!({ "move": r.t, "scale": r.s, "centre": r.centre })),
+                "report": self.wrap_cache.as_ref().and_then(|c| c.report).map(|r| serde_json::json!({
+                    "inside_before": r.inside_before, "inside_after": r.inside_after, "least_gap": r.min_gap,
+                    "size": r.size, "bend_mean": r.bend_mean, "bend_p95": r.bend_p95, "bend_max": r.bend_max,
+                })),
+            },
+            "items": items,
+            "notices": self.notices,
+        })
+    }
+
     pub fn is_drawn(&self) -> bool {
         let on_gpu = matches!(&self.loaded, Some(Ok(l)) if l.scene.is_some()) && !self.loading;
         on_gpu || (self.picture.is_some() && self.drawn.is_some() && !self.busy())
@@ -926,9 +1082,17 @@ impl Preview {
         self.drawn = None;
         self.in_flight = None;
         self.camera = Camera::default();
+        self.pan = [0.0, 0.0];
         self.picker = None;
         self.dressing = None;
         self.notices.clear();
+    }
+
+    /// Start with the brush and the clearance overlay on, for screenshot mode.
+    pub fn show_brush(&mut self, probe: Option<[f32; 2]>) {
+        self.brush = true;
+        self.clearance = true;
+        self.brush_probe = probe;
     }
 
     /// Set what to show, for screenshot mode.
@@ -1049,10 +1213,19 @@ impl Preview {
             Some(Ok(loaded)) => loaded.items.clone(),
             _ => self.models().into_iter().map(|m| m.path).collect(),
         };
-        drawn.iter().enumerate().filter(|(_, path)| self.hidden.contains(*path)).map(|(i, _)| i).collect()
+        let mut groups: Vec<usize> = drawn.iter().enumerate().filter(|(_, path)| self.hidden.contains(*path)).map(|(i, _)| i).collect();
+        if let Some(Ok(loaded)) = &self.loaded {
+            groups.extend(loaded.covered_defaults(|p| self.hidden.contains(p)));
+        }
+        groups
     }
 
     fn load(&mut self, paths: &GamePaths, fresh: bool) {
+        let edits_dir = crate::edits::dir(&paths.data_dir);
+        if self.edits_dir.is_none() {
+            crate::edits::migrate(&edits_dir); // once: files from before edits were kept per model
+        }
+        self.edits_dir = Some(edits_dir);
         self.id += 1;
         self.loading = true;
         self.in_flight = None;
@@ -1167,7 +1340,7 @@ impl Preview {
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut self.input)
                     .hint_text("meshes/armor/iron/f/cuirass_1.nif")
-                    .desired_width((ui.available_width() - 580.0).max(120.0)),
+                    .desired_width((ui.available_width() - 420.0).max(120.0)),
             );
             let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.button("Add").clicked() || entered {
@@ -1191,11 +1364,23 @@ impl Preview {
             if ui.button("Hair…").on_hover_text("Choose which hairs the character creation screen offers").clicked() {
                 self.hair.open(paths);
             }
+        });
+        // The view switches on their own row, which wraps when the window is narrow.
+        ui.horizontal_wrapped(|ui| {
             changed_body = ui.checkbox(&mut self.body, "Body").on_hover_text("Draw the installed female body under the model, for scale").changed();
             changed_body |= ui
                 .checkbox(&mut self.pose, "Pose")
                 .on_hover_text("Pose skinned models on the game's skeleton, as the game does. Off draws them as stored in the file.")
                 .changed();
+            ui.checkbox(&mut self.clearance, "Clearance").on_hover_text(
+                "Tint the clothes where they are inside the body (red) or nearer to it than the margin (orange), measured to the body the game draws under them. Measured when the models load.",
+            );
+            if self.clearance {
+                ui.add(egui::DragValue::new(&mut self.clearance_margin).range(0.0..=2.0).speed(0.01).fixed_decimals(2).suffix(" units"))
+                    .on_hover_text("The margin: tinted orange where nearer than this. 0.15 is the install's rule for loose cloth; a tight jacket sits closer by design.");
+            }
+            ui.checkbox(&mut self.wire, "Mesh").on_hover_text("Draw the edges of the selected item's triangles over it, and only that item's, so you can see how its mesh moves.");
+            ui.checkbox(&mut self.solo, "Solo").on_hover_text("Draw only the selected item and the body. The other items are still there for the fit, the collisions and the clearance: they are just not drawn, so the selected one can be seen.");
             ui.separator();
             for (sex, name) in [(BodySex::Female, "Female"), (BodySex::Male, "Male")] {
                 let button = ui.selectable_label(self.sex == sex, name).on_hover_text("Draw armours and the body as this sex wears them");
@@ -1205,6 +1390,132 @@ impl Preview {
                 }
             }
         });
+        if self.brush {
+            ui.horizontal_wrapped(|ui| {
+                let (name, _) = Self::tool_text(Some(self.sculpt.settings.mode));
+                ui.strong(format!("{name} tool"));
+                match self.selected_label() {
+                    Some(label) => ui.label(format!("on {label}")),
+                    None => ui.colored_label(egui::Color32::from_rgb(255, 200, 90), "select an item in the list"),
+                };
+                ui.add(egui::DragValue::new(&mut self.sculpt.settings.radius).range(0.3..=15.0).speed(0.05).fixed_decimals(1).prefix("radius ").suffix(" units"))
+                    .on_hover_text("How far along the surface the brush reaches. The dots show the points it would move.");
+                ui.add(egui::DragValue::new(&mut self.sculpt.settings.strength).range(0.05..=10.0).speed(0.02).fixed_decimals(2).prefix("strength ").suffix(" /s"))
+                    .on_hover_text("Units per second a point at the centre moves while the button is down (Smooth: four times this is the share per second it closes towards its neighbours)");
+                ui.checkbox(&mut self.sculpt.settings.lock, "Keep clear")
+                    .on_hover_text("A moved point that would end inside the body or nearer than the margin is pushed back out. The margin is the Clearance one.");
+                let scene = self.sculpt_for.clone();
+                let (undo, redo) = (self.sculpt.can_undo(), self.sculpt.can_redo());
+                if ui.add_enabled(undo, egui::Button::new("Undo")).clicked() {
+                    if let Some(scene) = &scene {
+                        self.sculpt.undo(scene);
+                    }
+                }
+                if ui.add_enabled(redo, egui::Button::new("Redo")).clicked() {
+                    if let Some(scene) = &scene {
+                        self.sculpt.redo(scene);
+                    }
+                }
+                ui.weak("left drag: paint the selected item · right drag: turn · middle drag: pan · wheel: zoom. Dots: what would move. Edits are saved as you go; Reset takes them away");
+            });
+        }
+        if self.wrap {
+            let report = self.wrap_cache.as_ref().and_then(|c| c.report);
+            let preview = self.sculpt.has_preview();
+            let busy = self.fit_busy();
+            // Rows of a fixed layout, every control with an id of its own: while the fit thread works a spinner comes and goes, and with
+            // ids numbered by position every control after it would change id under the pointer, which made hovering and dragging
+            // the numbers misbehave. The spinner is last in its row, and each control is named.
+            let slider = |ui: &mut egui::Ui, id: &str, value: &mut f32, label: &str, tip: &str| {
+                ui.push_id(id, |ui| {
+                    let mut percent = *value * 100.0;
+                    if ui.add(egui::Slider::new(&mut percent, 0.0..=100.0).fixed_decimals(0).suffix(" %").text(label)).on_hover_text(tip).changed() {
+                        *value = percent / 100.0;
+                    }
+                });
+            };
+            ui.horizontal(|ui| {
+                ui.strong("Fit");
+                match self.selected_label() {
+                    Some(label) => ui.label(format!("on {label}")),
+                    None => ui.colored_label(egui::Color32::from_rgb(255, 200, 90), "select an item in the list"),
+                };
+                egui::ComboBox::from_id_salt("fit-method")
+                    .selected_text(match self.wrap_set.method {
+                        FitMethod::Fit => "Move, scale, refit",
+                        FitMethod::Around => "Around the body",
+                        FitMethod::Nearest => "Nearest surface",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.wrap_set.method, FitMethod::Fit, "Move, scale, refit")
+                            .on_hover_text("First the whole item is moved and scaled (about the body's axis) so nothing is inside and it sits as near as its shape allows; then the standoff that is left is taken away while its relief (ridges, layers, rims) and shape are kept. The way for belts, collars and anything stiff.");
+                        ui.selectable_value(&mut self.wrap_set.method, FitMethod::Around, "Around the body")
+                            .on_hover_text("Each point goes along the line out from the body's middle at its height, to just beyond the skin. It works from wherever the item starts and leaves nothing inside, but flattens the item's thickness. For skirts, coats and torso pieces.");
+                        ui.selectable_value(&mut self.wrap_set.method, FitMethod::Nearest, "Nearest surface")
+                            .on_hover_text("Each point goes to the nearest surface of the body and the items that collide. For pieces on a limb, and pieces that are already near.");
+                    });
+                ui.push_id("fit-offset", |ui| {
+                    ui.add(egui::DragValue::new(&mut self.wrap_set.offset).range(0.0..=5.0).speed(0.01).fixed_decimals(2).prefix("offset ").suffix(" units"))
+                        .on_hover_text("How far above the surface of the body and the other items the item ends up. 0.15 is the install's rule for loose cloth.");
+                });
+                ui.checkbox(&mut self.wrap_set.body, "Body").on_hover_text("The skin counts as something to stop at. Untick it to fit onto the other items only.");
+                if ui.add_enabled(preview, egui::Button::new("Apply")).on_hover_text("Keep it, as one step that Undo can take back").clicked() {
+                    self.fit_apply();
+                }
+                if ui.add_enabled(preview, egui::Button::new("Cancel")).on_hover_text("Drop it: the item goes back as it was").clicked() {
+                    self.fit_cancel();
+                }
+                if busy {
+                    ui.spinner();
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                match self.wrap_set.method {
+                    FitMethod::Fit => {
+                        slider(ui, "fit-rigid", &mut self.wrap_set.rigid, "move and scale", "How far the item is moved and scaled as a whole. 0 changes nothing. Nothing is kept until Apply.");
+                        slider(ui, "fit-refit", &mut self.wrap_set.refit, "refit", "How far the standoff left after that is taken away, keeping the item's relief. Edges are not stretched past the stretch limit, and nothing is left inside the body.");
+                        ui.push_id("fit-move", |ui| ui.checkbox(&mut self.wrap_set.translate, "Move").on_hover_text("The whole item may be moved."));
+                        ui.push_id("fit-scale", |ui| ui.checkbox(&mut self.wrap_set.scale, "Scale").on_hover_text("The whole item may be scaled (in width and depth, about the body's axis)."));
+                        ui.push_id("fit-uniform", |ui| ui.checkbox(&mut self.wrap_set.uniform, "Uniform").on_hover_text("One scale for width and depth, so the item keeps its proportions (a buckle is not made thinner front to back than across). Off: width and depth are scaled separately, which fits closer but can squash the item."));
+                    }
+                    FitMethod::Around | FitMethod::Nearest => {
+                        slider(ui, "fit-amount", &mut self.wrap_set.amount, "amount", "How far towards the wrapped position the points are taken. 0 changes nothing. Nothing is kept until Apply.");
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if self.wrap_set.method == FitMethod::Fit {
+                    ui.push_id("fit-stiffness", |ui| {
+                        ui.add(egui::DragValue::new(&mut self.wrap_set.stiffness).range(0.0..=100.0).speed(0.1).fixed_decimals(1).prefix("stiffness ").suffix(" units"))
+                            .on_hover_text("How stiff the item is, as the distance over which a pull on one point is felt by the others, like a piece of leather or a cloth. 0: every point goes to its own spot (a cloth that follows every dent of the body). Larger: points near each other move together and keep their place relative to each other, the item stays as round (or flat) as it is, and a dent in the body narrower than this is not followed. Very large: it moves as one piece. A thin fabric is a few units, leather around ten.");
+                    });
+                    ui.push_id("fit-stretch", |ui| {
+                        let mut stretch = self.wrap_set.max_strain * 100.0;
+                        if ui.add(egui::DragValue::new(&mut stretch).range(0.0..=200.0).speed(1.0).fixed_decimals(0).prefix("stretch ≤ ").suffix(" %")).on_hover_text("Where the refit would stretch or squash an edge by more than this, it gives way and the item keeps its own form. 0: no limit.").changed() {
+                            self.wrap_set.max_strain = stretch / 100.0;
+                        }
+                    });
+                } else {
+                    ui.push_id("fit-smooth-strength", |ui| {
+                        let mut percent = self.wrap_set.smooth_strength * 100.0;
+                        if ui.add(egui::DragValue::new(&mut percent).range(0.0..=100.0).speed(1.0).fixed_decimals(0).prefix("smooth ").suffix(" %")).on_hover_text("How much of the smoothing is taken. 0: none, every point goes exactly to its spot. 100: all of it.").changed() {
+                            self.wrap_set.smooth_strength = percent / 100.0;
+                        }
+                    });
+                    ui.push_id("fit-smooth", |ui| {
+                        ui.add(egui::DragValue::new(&mut self.wrap_set.smooth).range(0.0..=60.0).speed(0.1).fixed_decimals(1).prefix("radius ").suffix(" units"))
+                            .on_hover_text("How far the smoothing reaches. A point's neighbours count most and the rest fall off smoothly with distance.");
+                    });
+                }
+                if let Some(r) = report {
+                    ui.weak(format!(
+                        "inside {} → {} · least gap {:.2} · size {:.0}% · bent mean {:.2}, 95% {:.2}, max {:.2} units",
+                        r.inside_before, r.inside_after, r.min_gap, r.size * 100.0, r.bend_mean, r.bend_p95, r.bend_max
+                    ));
+                }
+                ui.weak("Only the body collides. Tick Collide on an item in the list to make the fit stop at it.");
+            });
+        }
         if let Some(text) = to_add {
             self.add(&text, paths);
         }
@@ -1378,10 +1689,18 @@ impl Preview {
     fn items_ui(&mut self, ui: &mut egui::Ui, paths: &GamePaths) {
         ui.add_space(4.0);
         let mut clear = false;
+        // Edited items (ADR-0027): marked in the list, each with a Reset button, and one for all of them beside Clear.
+        let edited = self.edited_items();
+        let mut reset_all = false;
+        let mut reset_one: Option<String> = None;
+        let mut collide_toggle: Option<String> = None;
         ui.horizontal(|ui| {
             ui.heading(format!("Items ({})", self.items.iter().map(|p| p.items(self.sex).len()).sum::<usize>()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 clear = ui.button("Clear").on_hover_text("Empty the list and start again by hand").clicked();
+                if ui.add_enabled(!edited.is_empty(), egui::Button::new("Reset edits")).on_hover_text("Put every edited item back as it was loaded. It can be undone.").clicked() {
+                    reset_all = true;
+                }
             });
         });
         let mut remove = None;
@@ -1422,6 +1741,18 @@ impl Preview {
                         }
                     } else {
                         ui.add_space(ui.spacing().interact_size.y);
+                    }
+                    if let Some(&moved) = edited.get(&item.path) {
+                        if n == 0 && ui.small_button("Reset").on_hover_text(format!("Put this item back as it was loaded ({moved} points moved). It can be undone.")).clicked() {
+                            reset_one = Some(item.path.clone());
+                        }
+                        ui.colored_label(egui::Color32::from_rgb(80, 200, 255), "●").on_hover_text(format!("Edited with the brush: {moved} points moved"));
+                    }
+                    if self.wrap && n == 0 && self.selected.as_deref() != Some(item.path.as_str()) {
+                        let mut collide = self.collide.contains(&item.path);
+                        if ui.checkbox(&mut collide, "Collide").on_hover_text("The fit stops at this item instead of going through it. Off by default: items are often meant to overlap.").changed() {
+                            collide_toggle = Some(item.path.clone());
+                        }
                     }
                     let slots = item.slot_numbers();
                     if item.is_weapon() {
@@ -1465,6 +1796,16 @@ impl Preview {
         if clear {
             self.clear(paths);
             return;
+        }
+        if let Some(path) = collide_toggle {
+            if !self.collide.remove(&path) {
+                self.collide.insert(path);
+            }
+        }
+        if reset_all {
+            self.reset_edits(None);
+        } else if let Some(path) = reset_one {
+            self.reset_edits(Some(&path));
         }
         if let Some(i) = remove {
             let gone = self.items.remove(i);
@@ -1616,6 +1957,612 @@ impl Preview {
         });
     }
 
+    /// The camera's screen axes in game space (right, up), as the GPU view lays them out.
+    fn camera_axes(camera: &Camera) -> ([f32; 3], [f32; 3]) {
+        let (az, el) = (camera.azimuth.to_radians(), camera.elevation.to_radians());
+        let toward = [az.sin() * el.cos(), az.cos() * el.cos(), el.sin()];
+        let f = [-toward[0], -toward[1], -toward[2]];
+        let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let norm = |a: [f32; 3]| {
+            let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-12);
+            [a[0] / l, a[1] / l, a[2] / l]
+        };
+        let right = norm(cross(f, [0.0, 0.0, 1.0]));
+        let up = cross(right, f);
+        (right, up)
+    }
+
+    /// Where the view is looking, in game units: the scene's middle moved by the pan along the screen's right and up.
+    fn view_centre(&self, scene: &crate::gpu::Scene) -> [f32; 3] {
+        let (centre, _) = scene.extent();
+        let (right, up) = Self::camera_axes(&self.camera);
+        [0, 1, 2].map(|k| centre[k] + right[k] * self.pan[0] + up[k] * self.pan[1])
+    }
+
+    /// The camera's numbers along the bottom of the picture, in the names the control socket's `camera` command takes, so a
+    /// screenshot says exactly where the view was.
+    fn camera_readout(&self, ui: &egui::Ui, rect: egui::Rect, scene: &crate::gpu::Scene) {
+        let c = self.view_centre(scene);
+        let text = format!(
+            "azimuth {:.1}°  elevation {:.1}°  zoom {:.2}  pan_x {:.2}  pan_y {:.2}  ·  looking at x {:.1}  y {:.1}  z {:.1}",
+            self.camera.azimuth, self.camera.elevation, self.camera.zoom, self.pan[0], self.pan[1], c[0], c[1], c[2]
+        );
+        let galley = ui.painter().layout_no_wrap(text, egui::FontId::monospace(11.0), egui::Color32::from_gray(225));
+        let pos = egui::pos2(rect.min.x + 8.0, rect.max.y - galley.size().y - 6.0);
+        let back = egui::Rect::from_min_size(pos - egui::vec2(4.0, 2.0), galley.size() + egui::vec2(8.0, 4.0));
+        ui.painter().rect_filled(back, 3.0, egui::Color32::from_black_alpha(150));
+        ui.painter().galley(pos, galley, egui::Color32::WHITE);
+    }
+
+    /// A tool's name and what it does: `None` is Orbit, the others are the brushes (ADR-0024).
+    fn tool_text(tool: Option<BrushMode>) -> (&'static str, &'static str) {
+        match tool {
+            None => ("Orbit", "Turn the camera with the left button. Nothing on the garments changes. With any tool: right drag turns the view, middle drag pans it, the wheel zooms."),
+            Some(BrushMode::Push) => ("Push", "Move points of the garment out along its normals. Left drag on a garment; the dots show what would move."),
+            Some(BrushMode::Pull) => ("Pull", "Move points of the garment in along its normals. Left drag on a garment; the dots show what would move."),
+            Some(BrushMode::Smooth) => ("Smooth", "Even out bumps: points move towards the average of their neighbours. Left drag on a garment."),
+        }
+    }
+
+    /// The tools, floating over the picture's left edge: Orbit, then the brushes. Exactly one is active; a brush also turns on the
+    /// Clearance overlay it works against (ADR-0024).
+    fn tool_palette(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        egui::Area::new(ui.id().with("tool palette"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.left_top() + egui::vec2(8.0, 8.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    for tool in [None, Some(BrushMode::Push), Some(BrushMode::Pull), Some(BrushMode::Smooth)] {
+                        let (name, tip) = Self::tool_text(tool);
+                        let active = match tool {
+                            None => !self.brush,
+                            Some(mode) => self.brush && self.sculpt.settings.mode == mode,
+                        };
+                        let active = active && !self.wrap;
+                        if ui.add_sized([76.0, 24.0], egui::Button::new(name).selected(active)).on_hover_text(tip).clicked() {
+                            if self.wrap {
+                                self.leave_wrap();
+                            }
+                            match tool {
+                                None => self.brush = false,
+                                Some(mode) => {
+                                    self.brush = true;
+                                    self.sculpt.settings.mode = mode;
+                                    self.clearance = true;
+                                }
+                            }
+                        }
+                    }
+                    ui.separator();
+                    let tip = "Fit the selected item to the body and the other items: move and scale it as a whole so nothing is inside the body, then take away the standoff that is left while keeping its relief and shape. Pick how far with the sliders; nothing is kept until Apply, and Undo takes it back. Only the body collides; tick Collide on an item in the list to make the fit stop at it too.";
+                    if ui.add_sized([76.0, 24.0], egui::Button::new("Fit").selected(self.wrap)).on_hover_text(tip).clicked() && !self.wrap {
+                        self.brush = false;
+                        self.wrap = true;
+                        self.clearance = true;
+                    }
+                });
+            });
+    }
+
+    /// The scene the sculpt's edits are on, if it is the one drawn now.
+    fn sculpt_scene(&self) -> Option<std::sync::Arc<crate::gpu::Scene>> {
+        let loaded = match &self.loaded {
+            Some(Ok(loaded)) => loaded,
+            _ => return None,
+        };
+        let scene = loaded.scene.clone()?;
+        self.sculpt_for.as_ref().is_some_and(|s| std::sync::Arc::ptr_eq(s, &scene)).then_some(scene)
+    }
+
+    /// Items that have been edited (path -> points moved), for the list's marks and the Reset buttons (ADR-0027).
+    fn edited_items(&self) -> HashMap<String, usize> {
+        let (Some(scene), Some(Ok(loaded))) = (self.sculpt_scene(), &self.loaded) else { return HashMap::new() };
+        let mut out: HashMap<String, usize> = HashMap::new();
+        for (group, moved) in self.sculpt.moved_by_group(&scene) {
+            if let Some(path) = loaded.items.get(group) {
+                *out.entry(path.clone()).or_default() += moved;
+            }
+        }
+        out
+    }
+
+    /// Put an item (every drawn mesh with that path) back as it was loaded, or all edited items when `path` is `None`.
+    fn reset_edits(&mut self, path: Option<&str>) {
+        let (Some(scene), Some(Ok(loaded))) = (self.sculpt_scene(), &self.loaded) else { return };
+        let groups: Option<Vec<usize>> = path.map(|path| loaded.items.iter().enumerate().filter(|(_, p)| p.as_str() == path).map(|(i, _)| i).collect());
+        self.sculpt.reset(&scene, groups.as_deref());
+    }
+
+    /// Edits belong to one scene: when the models are read again, a fresh `Sculpt` starts (edits to the old scene stay in the file
+    /// they were saved to, not here).
+    fn sync_sculpt(&mut self, scene: &std::sync::Arc<crate::gpu::Scene>) {
+        if self.sculpt_for.as_ref().is_some_and(|s| std::sync::Arc::ptr_eq(s, scene)) {
+            return;
+        }
+        self.sculpt = Sculpt::new();
+        self.sculpt_for = Some(scene.clone());
+        self.stroking = false;
+        self.wrap_cache = None;
+        self.saved_revision = 0;
+        self.edit_conflicts.clear();
+        // The edits made to these models before come back: they are the mesh now, and only Reset goes back to the game's own (ADR-0029).
+        let (Some(dir), Some(Ok(loaded))) = (self.edits_dir.clone(), &self.loaded) else { return };
+        let items = loaded.items.clone();
+        let mut seen = HashSet::new();
+        let mut problems = Vec::new();
+        for model in &items {
+            if !seen.insert(model.clone()) {
+                continue;
+            }
+            if let Some(json) = crate::edits::read(&dir, model) {
+                if let Err(e) = self.sculpt.load_saved(scene, &items, &json) {
+                    self.edit_conflicts.insert(model.clone());
+                    problems.push(e);
+                }
+            }
+        }
+        self.notices.retain(|n| !n.starts_with("Saved edits"));
+        if !problems.is_empty() {
+            self.notices.push(format!("Saved edits that no longer fit were left alone: {}", problems.join("; ")));
+        }
+    }
+
+    /// Save the edits whenever the history of kept edits has changed (ADR-0029): one file per model, removed when a model has none left.
+    fn persist_edits(&mut self, scene: &std::sync::Arc<crate::gpu::Scene>) {
+        let Some(dir) = self.edits_dir.clone() else { return };
+        let current = self.sculpt_for.as_ref().is_some_and(|s| std::sync::Arc::ptr_eq(s, scene));
+        let revision = self.sculpt.revision();
+        if !current || revision == self.saved_revision || self.sculpt.has_preview() {
+            return;
+        }
+        let Some(Ok(loaded)) = &self.loaded else { return };
+        let items = loaded.items.clone();
+        let mut seen = HashSet::new();
+        let mut failed = Vec::new();
+        for model in &items {
+            if !seen.insert(model.clone()) || self.edit_conflicts.contains(model) {
+                continue;
+            }
+            let json = self.sculpt.to_json_model(scene, &items, Some(model));
+            if json["garments"].as_array().is_none_or(|g| g.is_empty()) {
+                crate::edits::remove(&dir, model);
+            } else if let Err(e) = crate::edits::write(&dir, model, &json) {
+                failed.push(format!("{}: {e}", crate::edits::file_for(&dir, model).display()));
+            }
+        }
+        self.saved_revision = revision;
+        self.notices.retain(|n| !n.starts_with("Edits could not be saved"));
+        if !failed.is_empty() {
+            self.notices.push(format!("Edits could not be saved to {}", failed.join("; ")));
+        }
+    }
+
+    /// Leave the shrink wrap tool; a preview that was not applied is dropped.
+    fn leave_wrap(&mut self) {
+        if let Some(scene) = self.sculpt_scene() {
+            self.sculpt.cancel_preview(&scene);
+        }
+        self.wrap_cache = None;
+        self.wrap_set.amount = 0.0;
+        self.wrap = false;
+    }
+
+    /// The Fit tool, every frame it is the tool (ADR-0028, ADR-0030, ADR-0031): ask the fit thread to measure what the selected item
+    /// would move to when anything it depends on changed, ask it to put the sliders' amounts on that when they changed, and show what it
+    /// has sent back. The window never waits for it.
+    fn wrap_update(&mut self, scene: &std::sync::Arc<crate::gpu::Scene>) {
+        self.sync_sculpt(scene);
+        self.fit_poll(scene);
+        let items: Vec<String> = match &self.loaded {
+            Some(Ok(loaded)) => loaded.items.clone(),
+            _ => return,
+        };
+        let groups = self.editable_groups();
+        if groups.is_empty() {
+            self.sculpt.cancel_preview(scene);
+            self.wrap_cache = None;
+            return;
+        }
+        let hidden = self.hidden_groups();
+        let mut on: Vec<String> = self.collide.iter().cloned().collect();
+        on.sort();
+        let set = self.wrap_set;
+        let key = WrapKey {
+            groups: groups.clone(),
+            offset: set.offset.to_bits(),
+            method: set.method,
+            translate: set.translate,
+            scale: set.scale,
+            uniform: set.uniform,
+            body: set.body,
+            off: on,
+            scene: std::sync::Arc::as_ptr(scene) as usize,
+            hidden: hidden.clone(),
+        };
+        if self.wrap_cache.as_ref().is_none_or(|c| c.key != key) {
+            // Back to as it was before measuring, so the snapshot has the item and the others as they are.
+            self.sculpt.cancel_preview(scene);
+            let (mut skin, mut cloth, mut parts) = (Vec::new(), Vec::new(), Vec::new());
+            for i in 0..scene.part_count() {
+                let (garment, group, _) = scene.part_info(i);
+                if groups.contains(&group) {
+                    if garment {
+                        let neighbours = self.sculpt.neighbours_of(scene, i).clone();
+                        parts.push(fitjob::PartData { part: i, positions: scene.positions(i), neighbours });
+                    }
+                    continue; // the item itself is not a collider
+                }
+                if hidden.contains(&group) {
+                    continue; // hidden items, and the body parts a worn item covers, are not colliders
+                }
+                if garment {
+                    if items.get(group).is_some_and(|p| self.collide.contains(p)) {
+                        cloth.push(fitjob::mesh_data(scene, i));
+                    }
+                } else if set.body {
+                    skin.push(fitjob::mesh_data(scene, i));
+                }
+            }
+            self.fit_id += 1;
+            let _ = self.fit_jobs.send(fitjob::Job::Measure { id: self.fit_id, set, data: Box::new(fitjob::Measure { skin, cloth, parts }) });
+            self.wrap_cache = Some(WrapView { key, id: self.fit_id, gen: 0, shown: None, pending: None, report: None, rigid: None });
+        }
+        let want = set.amounts();
+        let Some(view) = self.wrap_cache.as_mut() else { return };
+        if view.shown != Some(want) && view.pending != Some(want) {
+            view.gen += 1;
+            view.pending = Some(want);
+            let _ = self.fit_jobs.send(fitjob::Job::Update { id: view.id, gen: view.gen, set });
+        }
+    }
+
+    /// Show what the fit thread has sent back (the newest answer for the measuring that is current; older ones are dropped).
+    fn fit_poll(&mut self, scene: &std::sync::Arc<crate::gpu::Scene>) {
+        while let Ok(reply) = self.fit_replies.try_recv() {
+            let Some(view) = self.wrap_cache.as_mut() else { continue };
+            if view.id == reply.id && view.gen == reply.gen {
+                self.sculpt.set_preview(scene, &reply.targets);
+                view.shown = view.pending.take();
+                view.report = reply.report;
+                view.rigid = reply.rigid;
+            }
+        }
+    }
+
+    /// Whether the fit thread still owes the window an answer.
+    fn fit_busy(&self) -> bool {
+        fitjob::busy(&self.wrap_cache)
+    }
+
+    /// Keep what the fit shows, as one step to undo (the Apply button).
+    fn fit_apply(&mut self) {
+        self.sculpt.commit_preview();
+        self.wrap_cache = None;
+        self.wrap_set.amount = 0.0;
+        self.wrap_set.rigid = 0.0;
+        self.wrap_set.refit = 0.0;
+    }
+
+    /// Drop what the fit shows: the item goes back as it was (the Cancel button).
+    fn fit_cancel(&mut self) {
+        self.wrap_set.amount = 0.0;
+        self.wrap_set.rigid = 0.0;
+        self.wrap_set.refit = 0.0;
+    }
+
+    /// Nothing is loading, being read from a save, or being fitted: what is on screen is the answer to what was asked.
+    pub fn idle(&self) -> bool {
+        !self.loading && self.dressing.is_none() && self.in_flight.is_none() && !self.fit_busy()
+    }
+
+    /// An item's name as the list shows it: its armour's name, else its file name.
+    fn label_of(item: &Item) -> String {
+        item.name.clone().unwrap_or_else(|| item.path.rsplit(['/', '\\']).next().unwrap_or(&item.path).to_string())
+    }
+
+    /// The path of the one item that `query` names (its name or part of its path, in any case).
+    fn find_item(&self, query: &str) -> Result<String, String> {
+        let q = query.to_lowercase();
+        let mut found: Vec<(String, String)> = Vec::new();
+        for item in self.items.iter().flat_map(|piece| piece.items(self.sex)) {
+            let label = Self::label_of(item);
+            if (label.to_lowercase().contains(&q) || item.path.to_lowercase().contains(&q)) && !found.iter().any(|(p, _)| p == &item.path) {
+                found.push((item.path.clone(), label));
+            }
+        }
+        match found.len() {
+            1 => Ok(found.remove(0).0),
+            0 => Err(format!("no item matches {query:?}; the items are {:?}", self.items.iter().flat_map(|p| p.items(self.sex)).map(Self::label_of).collect::<Vec<_>>())),
+            _ => match found.iter().find(|(_, l)| l.to_lowercase() == q) {
+                Some((p, _)) => Ok(p.clone()),
+                None => Err(format!("{query:?} matches several items: {:?}", found.iter().map(|(_, l)| l).collect::<Vec<_>>())),
+            },
+        }
+    }
+
+    /// What a client of the control socket asks the preview to do, as the user would (ADR-0033). `args` is the whole request object.
+    pub fn remote(&mut self, cmd: &str, args: &serde_json::Value, paths: &GamePaths) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+        let num = |k: &str| args[k].as_f64();
+        let flag = |k: &str| args[k].as_bool();
+        let text = |k: &str| args[k].as_str();
+        match cmd {
+            "select" => {
+                let path = self.find_item(text("item").ok_or("select needs item=NAME")?)?;
+                self.selected = Some(path.clone());
+                Ok(json!({ "ok": true, "selected": path }))
+            }
+            "tool" => {
+                let name = text("name").ok_or("tool needs name=orbit|push|pull|smooth|fit")?;
+                let brush = match name.to_lowercase().as_str() {
+                    "orbit" => None,
+                    "push" => Some(BrushMode::Push),
+                    "pull" => Some(BrushMode::Pull),
+                    "smooth" => Some(BrushMode::Smooth),
+                    "fit" => {
+                        if !self.wrap {
+                            self.brush = false;
+                            self.wrap = true;
+                            self.clearance = true;
+                        }
+                        return Ok(json!({ "ok": true, "tool": "fit" }));
+                    }
+                    other => return Err(format!("no tool {other:?}; the tools are orbit, push, pull, smooth, fit")),
+                };
+                if self.wrap {
+                    self.leave_wrap();
+                }
+                match brush {
+                    None => self.brush = false,
+                    Some(mode) => {
+                        self.brush = true;
+                        self.sculpt.settings.mode = mode;
+                        self.clearance = true;
+                    }
+                }
+                Ok(json!({ "ok": true, "tool": name.to_lowercase() }))
+            }
+            "fit" => {
+                let w = &mut self.wrap_set;
+                if let Some(m) = text("method") {
+                    w.method = match m.to_lowercase().as_str() {
+                        "fit" | "move" => FitMethod::Fit,
+                        "around" => FitMethod::Around,
+                        "nearest" => FitMethod::Nearest,
+                        other => return Err(format!("no method {other:?}; the methods are fit, around, nearest")),
+                    };
+                }
+                // Percentages are given as the window shows them (0 to 100), distances in game units.
+                if let Some(v) = num("offset") { w.offset = v.clamp(0.0, 5.0) as f32; }
+                if let Some(v) = num("rigid") { w.rigid = (v / 100.0).clamp(0.0, 1.0) as f32; }
+                if let Some(v) = num("refit") { w.refit = (v / 100.0).clamp(0.0, 1.0) as f32; }
+                if let Some(v) = num("amount") { w.amount = (v / 100.0).clamp(0.0, 1.0) as f32; }
+                if let Some(v) = num("smooth") { w.smooth_strength = (v / 100.0).clamp(0.0, 1.0) as f32; }
+                if let Some(v) = num("radius") { w.smooth = v.clamp(0.0, 60.0) as f32; }
+                if let Some(v) = num("stiffness") { w.stiffness = v.clamp(0.0, 100.0) as f32; }
+                if let Some(v) = num("stretch") { w.max_strain = (v / 100.0).clamp(0.0, 2.0) as f32; }
+                if let Some(v) = flag("move") { w.translate = v; }
+                if let Some(v) = flag("scale") { w.scale = v; }
+                if let Some(v) = flag("uniform") { w.uniform = v; }
+                if let Some(v) = flag("body") { w.body = v; }
+                if !self.wrap {
+                    self.brush = false;
+                    self.wrap = true;
+                    self.clearance = true;
+                }
+                Ok(json!({ "ok": true, "fit": self.describe()["fit"] }))
+            }
+            "apply" => {
+                if !self.sculpt.has_preview() {
+                    return Err("nothing to apply: the fit is not showing a change (is the item selected, and a slider above 0? `ctl wait` first)".into());
+                }
+                self.fit_apply();
+                Ok(json!({ "ok": true, "applied": true }))
+            }
+            "cancel" => {
+                self.fit_cancel();
+                Ok(json!({ "ok": true }))
+            }
+            "collide" => {
+                let path = self.find_item(text("item").ok_or("collide needs item=NAME on=true|false")?)?;
+                let on = flag("on").ok_or("collide needs on=true|false")?;
+                if on { self.collide.insert(path.clone()); } else { self.collide.remove(&path); }
+                Ok(json!({ "ok": true, "item": path, "collides": on }))
+            }
+            "visibility" => {
+                let path = self.find_item(text("item").ok_or("visibility needs item=NAME shown=true|false")?)?;
+                let shown = flag("shown").ok_or("visibility needs shown=true|false")?;
+                if shown { self.hidden.remove(&path); } else { self.hidden.insert(path.clone()); }
+                Ok(json!({ "ok": true, "item": path, "shown": shown }))
+            }
+            "camera" => {
+                if flag("reset") == Some(true) {
+                    self.camera = Camera::default();
+                    self.pan = [0.0, 0.0];
+                }
+                if let Some(v) = num("azimuth") { self.camera.azimuth = (v as f32).rem_euclid(360.0); }
+                if let Some(v) = num("elevation") { self.camera.elevation = (v as f32).clamp(-85.0, 85.0); }
+                if let Some(v) = num("zoom") { self.camera.zoom = (v as f32).clamp(0.3, 40.0); }
+                if let Some(v) = num("pan_x") { self.pan[0] = v as f32; }
+                if let Some(v) = num("pan_y") { self.pan[1] = v as f32; }
+                Ok(json!({ "ok": true, "camera": { "azimuth": self.camera.azimuth, "elevation": self.camera.elevation, "zoom": self.camera.zoom, "pan": self.pan } }))
+            }
+            "focus" => {
+                // Aim the camera at an item: centre it and zoom so it fills the picture, from the current angle.
+                let path = self.find_item(text("item").ok_or("focus needs item=NAME")?)?;
+                let (Some(Ok(loaded)), margin) = (&self.loaded, num("margin").unwrap_or(1.6) as f32) else { return Err("nothing is drawn yet".into()) };
+                let scene = loaded.scene.clone().ok_or("nothing is drawn yet")?;
+                let groups: Vec<usize> = loaded.items.iter().enumerate().filter(|(_, p)| **p == path).map(|(i, _)| i).collect();
+                let (centre, radius) = scene.extent();
+                let (az, el) = (self.camera.azimuth.to_radians(), self.camera.elevation.to_radians());
+                let toward = [az.sin() * el.cos(), az.cos() * el.cos(), el.sin()];
+                let f = [-toward[0], -toward[1], -toward[2]];
+                let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+                let norm = |a: [f32; 3]| {
+                    let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-12);
+                    [a[0] / l, a[1] / l, a[2] / l]
+                };
+                let right = norm(cross(f, [0.0, 0.0, 1.0]));
+                let up = cross(right, f);
+                let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+                for i in 0..scene.part_count() {
+                    let (garment, group, _) = scene.part_info(i);
+                    if !garment || !groups.contains(&group) {
+                        continue;
+                    }
+                    for p in scene.positions(i) {
+                        let q = [p[0] - centre[0], p[1] - centre[1], p[2] - centre[2]];
+                        let (x, y) = (q[0] * right[0] + q[1] * right[1] + q[2] * right[2], q[0] * up[0] + q[1] * up[1] + q[2] * up[2]);
+                        lo = [lo[0].min(x), lo[1].min(y)];
+                        hi = [hi[0].max(x), hi[1].max(y)];
+                    }
+                }
+                if lo[0] > hi[0] {
+                    return Err("that item has no drawn meshes".into());
+                }
+                let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(0.5);
+                self.pan = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+                self.camera.zoom = (radius / (0.96 * 0.5 * extent * margin)).clamp(0.3, 40.0);
+                Ok(json!({ "ok": true, "camera": { "azimuth": self.camera.azimuth, "elevation": self.camera.elevation, "zoom": self.camera.zoom, "pan": self.pan } }))
+            }
+            "reset" => {
+                match text("item") {
+                    Some(q) => {
+                        let path = self.find_item(q)?;
+                        self.reset_edits(Some(&path));
+                    }
+                    None => self.reset_edits(None),
+                }
+                Ok(json!({ "ok": true }))
+            }
+            "undo" | "redo" => {
+                let scene = self.sculpt_scene().ok_or("nothing is drawn yet")?;
+                if cmd == "undo" { self.sculpt.undo(&scene) } else { self.sculpt.redo(&scene) }
+                Ok(json!({ "ok": true }))
+            }
+            "brush" => {
+                let b = &mut self.sculpt.settings;
+                if let Some(v) = num("radius") { b.radius = (v as f32).clamp(0.3, 15.0); }
+                if let Some(v) = num("strength") { b.strength = (v as f32).clamp(0.05, 10.0); }
+                if let Some(v) = flag("keep_clear") { b.lock = v; }
+                Ok(json!({ "ok": true, "brush": { "radius": b.radius, "strength": b.strength, "keep_clear": b.lock } }))
+            }
+            "view" => {
+                let mut reload = false;
+                if let Some(v) = flag("body") { reload |= v != self.body; self.body = v; }
+                if let Some(v) = flag("pose") { reload |= v != self.pose; self.pose = v; }
+                if let Some(v) = flag("clearance") { self.clearance = v; }
+                if let Some(v) = flag("solo") { self.solo = v; }
+                if let Some(v) = flag("wire") { self.wire = v; }
+                if let Some(v) = num("margin") { self.clearance_margin = (v as f32).clamp(0.0, 2.0); }
+                if let Some(sex) = text("sex") {
+                    let want = match sex.to_lowercase().as_str() { "male" => BodySex::Male, _ => BodySex::Female };
+                    reload |= want != self.sex;
+                    self.sex = want;
+                }
+                if reload {
+                    self.load(paths, false);
+                }
+                Ok(json!({ "ok": true, "reloading": reload }))
+            }
+            other => Err(format!("unknown command {other:?} (ping state snapshot wait characters open_outfit select tool fit apply cancel collide visibility camera focus reset undo redo brush view)")),
+        }
+    }
+
+    /// The groups of the drawn scene that the brush may touch: the meshes of the selected item, if it is shown (ADR-0026).
+    fn editable_groups(&self) -> Vec<usize> {
+        let hidden = self.hidden_groups();
+        match (&self.selected, &self.loaded) {
+            (Some(sel), Some(Ok(loaded))) => loaded.items.iter().enumerate().filter(|(i, p)| *p == sel && !hidden.contains(i)).map(|(i, _)| i).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The groups of the selected item (shown or not), if there is one.
+    fn selected_groups(&self) -> Option<Vec<usize>> {
+        let sel = self.selected.as_ref()?;
+        match &self.loaded {
+            Some(Ok(loaded)) => Some(loaded.items.iter().enumerate().filter(|(_, p)| *p == sel).map(|(i, _)| i).collect()),
+            _ => None,
+        }
+    }
+
+    /// For the solo view: the groups of the selected item, if the solo view is on.
+    fn solo_groups(&self) -> Option<Vec<usize>> {
+        if self.solo { self.selected_groups() } else { None }
+    }
+
+    /// For the mesh view: the groups whose edges are drawn, the selected item's, if the mesh view is on.
+    fn wire_groups(&self) -> Option<Vec<usize>> {
+        if self.wire { self.selected_groups() } else { None }
+    }
+
+    /// The selected item as the list names it (its armour's name, else its file name).
+    fn selected_label(&self) -> Option<String> {
+        let sel = self.selected.as_ref()?;
+        let item = self.items.iter().flat_map(|piece| piece.items(self.sex)).find(|item| &item.path == sel)?;
+        Some(item.name.clone().unwrap_or_else(|| item.path.rsplit(['/', '\\']).next().unwrap_or(&item.path).to_string()))
+    }
+
+    /// The brush over the picture: a ring where it would act, a dab for every frame the left button is down on a garment, and Ctrl+Z.
+    fn brush_ui(&mut self, ui: &mut egui::Ui, response: &egui::Response, rect: egui::Rect, ppp: f32, scene: &std::sync::Arc<crate::gpu::Scene>, size: [f32; 2]) {
+        self.sync_sculpt(scene);
+        self.sculpt.settings.margin = self.clearance_margin;
+        let hidden = self.hidden_groups();
+        // Only the selected item is edited, and the ray looks through everything else (ADR-0026).
+        let editable = self.editable_groups();
+        if editable.is_empty() {
+            if self.stroking {
+                self.sculpt.end_stroke(scene);
+                self.stroking = false;
+            }
+            let hint = if self.selected.is_some() { "The selected item is hidden: show it to edit it" } else { "Select an item in the list to edit it" };
+            let pos = rect.center_top() + egui::vec2(0.0, 14.0);
+            ui.painter().text(pos, egui::Align2::CENTER_TOP, hint, egui::FontId::proportional(15.0), egui::Color32::from_rgb(255, 200, 90));
+            return;
+        }
+        let down = ui.input(|i| i.pointer.primary_down());
+        let probe = self.brush_probe.map(|f| egui::pos2(rect.min.x + rect.width() * f[0], rect.min.y + rect.height() * f[1]));
+        if let Some(pos) = response.hover_pos().or_else(|| if self.stroking { response.interact_pointer_pos() } else { None }).or(probe) {
+            let at = [(pos.x - rect.min.x) * ppp, (pos.y - rect.min.y) * ppp];
+            let (origin, dir) = scene.pick_ray(&self.camera, self.pan, size, at);
+            if let Some(hit) = scene.pick_only(origin, dir, &editable, &hidden).filter(|h| h.garment) {
+                // The surface the brush would act on: the vertices it would move, drawn as dots (bigger where it acts harder), and
+                // the picked point as a ring. Only what is visible is picked and only the connected, camera-facing surface is touched.
+                let toward = [-dir[0], -dir[1], -dir[2]];
+                let footprint = self.sculpt.footprint(scene, &hit, toward);
+                let positions = scene.positions(hit.part);
+                let to_screen = |p: [f32; 3]| {
+                    let q = scene.project(&self.camera, self.pan, size, p);
+                    egui::pos2(rect.min.x + q[0] / ppp, rect.min.y + q[1] / ppp)
+                };
+                for &(v, w) in &footprint {
+                    ui.painter().circle_filled(to_screen(positions[v]), 1.5 + 2.5 * w, egui::Color32::from_rgba_unmultiplied(80, 220, 255, (70.0 + 150.0 * w) as u8));
+                }
+                ui.painter().circle_stroke(to_screen(hit.point), 5.0, egui::Stroke::new(1.5, egui::Color32::WHITE));
+                if response.is_pointer_button_down_on() && down {
+                    let dt = ui.input(|i| i.stable_dt).clamp(1.0 / 240.0, 1.0 / 20.0);
+                    self.sculpt.dab(scene, &hit, toward, dt);
+                    self.stroking = true;
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        if self.stroking && !down {
+            self.sculpt.end_stroke(scene);
+            self.stroking = false;
+        }
+        // Redo first: Ctrl+Shift+Z would also match Ctrl+Z.
+        let redo = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z));
+        let undo = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z));
+        if redo {
+            self.sculpt.redo(scene);
+        } else if undo {
+            self.sculpt.undo(scene);
+        }
+    }
+
     fn picture_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             for (label, azimuth) in VIEWS {
@@ -1625,15 +2572,25 @@ impl Preview {
             }
             if ui.button("Reset").on_hover_text("Also: double-click the picture").clicked() {
                 self.camera = Camera::default();
+                self.pan = [0.0, 0.0];
             }
-            ui.weak("Drag to turn, scroll to zoom");
+            ui.weak("Right drag: turn · middle drag: pan · scroll: zoom");
         });
         let size = ui.available_size();
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
         let ppp = ui.pixels_per_point();
+        self.tool_palette(ui, rect);
 
         let mut moving = false;
-        if response.dragged() {
+        // Right drag turns the view with any tool, middle drag pans it, the wheel zooms. With Orbit the left button turns it too;
+        // with a brush tool the left button paints (ADR-0024).
+        let orbit = if self.brush {
+            response.dragged_by(egui::PointerButton::Secondary)
+        } else {
+            response.dragged_by(egui::PointerButton::Primary) || response.dragged_by(egui::PointerButton::Secondary)
+        };
+        let panning = response.dragged_by(egui::PointerButton::Middle);
+        if orbit {
             let d = response.drag_delta();
             self.camera.azimuth = (self.camera.azimuth + d.x * 0.5).rem_euclid(360.0);
             self.camera.elevation = (self.camera.elevation + d.y * 0.4).clamp(-85.0, 85.0);
@@ -1648,6 +2605,7 @@ impl Preview {
         }
         if response.double_clicked() {
             self.camera = Camera::default();
+            self.pan = [0.0, 0.0];
         }
 
         // Drawn live on the GPU: the scene, the camera and the size on screen go to a paint callback.
@@ -1658,7 +2616,29 @@ impl Preview {
         };
         if let Some(scene) = gpu_scene {
             let size_px = [(rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32];
-            ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, crate::gpu::Paint { scene, camera: self.camera, hidden: self.hidden_groups(), size_px }));
+            if panning {
+                // The picture follows the pointer: the view's centre moves the other way, by pixels over pixels per game unit.
+                let per_unit = scene.pixels_per_unit(&self.camera, [size_px[0] as f32, size_px[1] as f32]).max(1e-3);
+                let d = response.drag_delta() * ppp;
+                self.pan[0] -= d.x / per_unit;
+                self.pan[1] += d.y / per_unit;
+            }
+
+            self.sync_sculpt(&scene);
+            if self.wrap {
+                self.wrap_update(&scene);
+            } else if self.wrap_cache.is_some() {
+                self.wrap_cache = None;
+            }
+            ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, crate::gpu::Paint { scene: scene.clone(), camera: self.camera, pan: self.pan, hidden: self.hidden_groups(), solo: self.solo_groups(), wire: self.wire_groups(), clearance: if self.clearance { self.clearance_margin.max(0.001) } else { 0.0 }, size_px }));
+            self.camera_readout(ui, rect, &scene);
+            // After the picture, so the brush's dots and ring are drawn over it, not under.
+            if self.brush {
+                self.brush_ui(ui, &response, rect, ppp, &scene, [size_px[0] as f32, size_px[1] as f32]);
+            } else if self.stroking {
+                self.stroking = false;
+            }
+            self.persist_edits(&scene);
             return;
         }
 
@@ -1699,6 +2679,106 @@ impl Preview {
             }
         }
     }
+}
+
+/// What `arcanaeum shot` draws (the command line is in `shot.rs`).
+/// How near the body, in game units, a garment may come before the clearance overlay tints it: the margin the install's
+/// `tools/esp/verify_clearance.py` uses.
+pub const CLEARANCE_MARGIN: f32 = 0.15;
+
+pub struct ShotOptions {
+    pub paths: GamePaths,
+    /// A save whose character's outfit is drawn first: armour only, the weapons are left out.
+    pub save: Option<PathBuf>,
+    /// Models drawn after the outfit's, as game paths.
+    pub models: Vec<String>,
+    /// `(old, new)`: every drawn model with the path `old` is drawn from `new` instead, without the swaps
+    /// of the armour it came from. For seeing a change in the context of a whole outfit.
+    pub replace: Vec<(String, String)>,
+    /// Folders laid over `Data` when looking files up (`AssetResolver::with_overlays`): a build's staging folder.
+    pub overlays: Vec<PathBuf>,
+    pub body: bool,
+    /// The clearance overlay's margin in game units, or 0 for none.
+    pub clearance: f32,
+    /// Saved brush edits (`Sculpt::to_json`) to apply to the picture before drawing it.
+    pub edits: Vec<PathBuf>,
+    pub sex: BodySex,
+    /// Camera azimuths in degrees, one picture each, side by side.
+    pub views: Vec<f32>,
+    /// Pixels a side of each picture.
+    pub size: u32,
+    pub zoom: f32,
+    pub elevation: f32,
+    pub out: PathBuf,
+}
+
+/// A model's path for comparing two spellings of it: the game's normal form without the leading `meshes\`.
+fn model_key(path: &str) -> String {
+    let p = skyplug_core::assets::normalize(path);
+    p.strip_prefix("meshes\\").unwrap_or(&p).to_string()
+}
+
+/// Draws `options` on the GPU, offscreen, and writes the pictures side by side to `options.out`. Reads only.
+/// Returns what there is to tell: what an outfit leaves out, files that couldn't be read, a `replace` that
+/// matched nothing. Needs a GPU adapter (a software Vulkan will do).
+pub fn render_shot(o: &ShotOptions) -> Result<Vec<String>, String> {
+    let mut worker = Worker::new(Duration::from_secs(60));
+    worker.overlays = o.overlays.clone();
+    let mut notes = Vec::new();
+    let mut items: Vec<Item> = Vec::new();
+    if let Some(save) = &o.save {
+        let dressed = worker.outfit(save, &o.paths, o.sex)?;
+        notes.extend(dressed.notes.iter().cloned());
+        for piece in &dressed.pieces {
+            items.extend(piece.items(o.sex).iter().filter(|i| !i.is_weapon()).cloned());
+        }
+    }
+    items.extend(o.models.iter().map(|m| Item::from(m.as_str())));
+    for (old, new) in &o.replace {
+        let key = model_key(old);
+        let mut hit = 0;
+        for item in items.iter_mut().filter(|i| model_key(&i.path) == key) {
+            item.path = new.clone();
+            item.alts.clear();
+            hit += 1;
+        }
+        if hit == 0 {
+            let drawn: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+            notes.push(format!("--replace {old}: no drawn model has that path; the drawn ones are {}", drawn.join(", ")));
+        }
+    }
+    if items.is_empty() {
+        return Err("nothing to draw: give a save or a model".into());
+    }
+    let request = Request { items, body: o.body, pose: true, sex: o.sex };
+    let loaded = worker.load(1, &o.paths, &request, true)?;
+    notes.extend(loaded.warnings.iter().cloned());
+    let covered = loaded.covered_defaults(|_| false);
+    let items = loaded.items.clone();
+    let scene = loaded.scene.ok_or("nothing could be drawn")?;
+    for file in &o.edits {
+        let text = std::fs::read_to_string(file).map_err(|e| format!("reading {}: {e}", file.display()))?;
+        let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+        match crate::sculpt::apply_saved(&scene, &items, &json) {
+            Ok(n) => notes.push(format!("{}: {n} vertices moved", file.display())),
+            Err(e) => notes.push(format!("{}: {e}", file.display())),
+        }
+    }
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).map_err(|e| format!("no GPU adapter: {e}"))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).map_err(|e| format!("no GPU device: {e}"))?;
+    let mut offscreen = crate::gpu::Offscreen::new(&device, &queue);
+    offscreen.hidden = covered;
+    offscreen.clearance = o.clearance;
+    let mut sheet = image::RgbaImage::new(o.size * o.views.len().max(1) as u32, o.size);
+    for (i, az) in o.views.iter().enumerate() {
+        let camera = Camera { azimuth: *az, elevation: o.elevation, zoom: o.zoom };
+        let (w, h, pixels) = offscreen.image(&device, &queue, &scene, &camera, [o.size, o.size], [38, 41, 50]);
+        let img = image::RgbaImage::from_raw(w, h, pixels).ok_or("the picture has the wrong size")?;
+        image::imageops::replace(&mut sheet, &img, i as u32 * o.size, 0);
+    }
+    sheet.save(&o.out).map_err(|e| format!("writing {}: {e}", o.out.display()))?;
+    Ok(notes)
 }
 
 #[cfg(test)]
@@ -1765,6 +2845,19 @@ pub(crate) mod tests {
     /// How long it takes to change a character's outfit by one item, on a real install:
     /// `ARCANAEUM_SHOT_DATA`, `ARCANAEUM_SHOT_PLUGINS` and `ARCANAEUM_TIME_SAVE` (a save), then
     /// `cargo test reload_timing -- --ignored --nocapture`. Reads only.
+    /// Let the fit thread answer: call the tool's update until it has nothing out.
+    fn settle(preview: &mut Preview, scene: &std::sync::Arc<crate::gpu::Scene>) {
+        for _ in 0..4000 {
+            preview.wrap_update(scene);
+            if !preview.fit_busy() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the fit thread did not answer");
+    }
+
+
     #[test]
     #[ignore = "needs a real install and a save; see the doc comment"]
     fn reload_timing() {
@@ -2014,6 +3107,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn worn_armour_hides_the_default_body_it_covers_and_hiding_it_brings_the_body_back() {
+        // The game draws the default body, hands and feet (slots 32, 33, 37) only where nothing worn covers the slot.
+        let loaded = Loaded {
+            items: vec!["meshes/cuirass.nif".into(), "meshes/boots.nif".into()],
+            covers: vec![1 << 2, 1 << 7],
+            defaults: vec![(2, 1 << 2), (3, 1 << 3), (4, 1 << 7)],
+            meshes: 5,
+            pose: None,
+            textures: Vec::new(),
+            warnings: Vec::new(),
+            scene: None,
+        };
+        assert_eq!(loaded.covered_defaults(|_| false), [2, 4], "body and feet are covered, the hands are bare");
+        assert_eq!(loaded.covered_defaults(|p| p.ends_with("cuirass.nif")), [4], "with the cuirass hidden the body shows");
+        assert_eq!(loaded.covered_defaults(|_| true), Vec::<usize>::new());
+    }
+
+    #[test]
     fn the_armours_of_a_plugin_are_listed_with_their_models() {
         let paths = fixture_install("preview_armours");
         let (jobs, replies) = start(10_000);
@@ -2075,6 +3186,330 @@ pub(crate) mod tests {
             })
             .collect();
         assert_eq!(shape, ["load 2", "armours A.esp", "render 3", "load 3"]);
+    }
+
+    /// A flat grid of `n` x `n` quads at height `z`, centred on the origin, normals up.
+    fn flat(n: usize, z: f32, name: &str) -> skyplug_core::nif::Mesh {
+        let mut m = skyplug_core::nif::Mesh { name: name.into(), ..Default::default() };
+        for y in 0..=n {
+            for x in 0..=n {
+                m.positions.push([x as f32 - n as f32 / 2.0, y as f32 - n as f32 / 2.0, z]);
+                m.normals.push([0.0, 0.0, 1.0]);
+                m.uvs.push([0.0, 0.0]);
+            }
+        }
+        let w = n + 1;
+        for y in 0..n {
+            for x in 0..n {
+                let a = (y * w + x) as u16;
+                m.triangles.push([a, a + 1, a + w as u16]);
+                m.triangles.push([a + 1, a + 1 + w as u16, a + w as u16]);
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn the_wrap_takes_the_selected_item_onto_what_collides_and_apply_keeps_it() {
+        // A belt 10 units up, pants 1 unit up, a body plate at 0 (bigger than both), as one scene.
+        let mut model = render::Model::from_meshes(vec![(flat(6, 10.0, "Belt"), None), (flat(6, 1.0, "Pants"), None)]);
+        model.merge_underlay(render::Model::from_meshes(vec![(flat(30, 0.0, "Body"), None)]));
+        let scene = std::sync::Arc::new(crate::gpu::Scene::from_model_clearance(&model, &[0, 1], &[]));
+        let ctx = egui::Context::default();
+        let mut preview = Preview::start(&ctx);
+        preview.items = vec![Piece::file(Item::from("meshes/belt.nif")), Piece::file(Item::from("meshes/pants.nif"))];
+        preview.loaded = Some(Ok(Loaded {
+            items: vec!["meshes/belt.nif".into(), "meshes/pants.nif".into()],
+            covers: vec![0, 0],
+            defaults: vec![],
+            meshes: 3,
+            pose: None,
+            textures: vec![],
+            warnings: vec![],
+            scene: Some(scene.clone()),
+        }));
+        preview.selected = Some("meshes/belt.nif".into());
+        preview.wrap = true;
+        preview.collide.insert("meshes/pants.nif".into()); // collision is opt-in
+        preview.wrap_set = WrapSettings { offset: 0.5, method: FitMethod::Nearest, amount: 1.0, smooth: 0.0, ..WrapSettings::default() };
+        let belt_z = |scene: &crate::gpu::Scene| scene.positions(0)[10][2];
+
+        settle(&mut preview, &scene);
+        assert!((belt_z(&scene) - 1.5).abs() < 1e-3, "it stops at the pants (1.0) plus the offset: {}", belt_z(&scene));
+        assert!((scene.positions(1)[10][2] - 1.0).abs() < 1e-6, "only the selected item moves");
+        assert!(preview.sculpt.has_preview() && !preview.sculpt.can_undo(), "a preview is not kept yet");
+
+        // The pants no longer collide: it goes on to the body.
+        preview.collide.remove("meshes/pants.nif");
+        settle(&mut preview, &scene);
+        assert!((belt_z(&scene) - 0.5).abs() < 1e-3, "{}", belt_z(&scene));
+
+        // The amount scales it, from where the item was, not from the last preview.
+        preview.wrap_set.amount = 0.5;
+        settle(&mut preview, &scene);
+        assert!((belt_z(&scene) - 5.25).abs() < 1e-3, "halfway from 10 to 0.5: {}", belt_z(&scene));
+        preview.wrap_set.amount = 0.0;
+        settle(&mut preview, &scene);
+        assert!((belt_z(&scene) - 10.0).abs() < 1e-6, "an amount of 0 leaves it");
+
+        // Apply keeps it as one step; Reset puts it back.
+        preview.wrap_set.amount = 1.0;
+        settle(&mut preview, &scene);
+        preview.sculpt.commit_preview();
+        preview.wrap_cache = None;
+        assert!(preview.sculpt.can_undo() && (belt_z(&scene) - 0.5).abs() < 1e-3);
+        assert_eq!(preview.edited_items().get("meshes/belt.nif").copied().unwrap_or(0) > 0, true, "it is marked as edited");
+        preview.reset_edits(Some("meshes/belt.nif"));
+        assert!((belt_z(&scene) - 10.0).abs() < 1e-6, "reset: back as loaded");
+
+        // With nothing selected there is nothing to wrap.
+        preview.selected = None;
+        settle(&mut preview, &scene);
+        assert!(!preview.sculpt.has_preview());
+    }
+
+    #[test]
+    fn the_fit_moves_the_whole_item_then_refits_it_and_reports_what_it_did() {
+        // A belt 10 units up, pants 1 unit up, a body plate at 0; the belt is a 7 x 7 grid with a ridge row on it.
+        let mut belt = flat(6, 10.0, "Belt");
+        for (i, p) in belt.positions.iter_mut().enumerate() {
+            if (i / 7) == 3 {
+                p[2] += 0.6; // the ridge
+            }
+        }
+        let mut model = render::Model::from_meshes(vec![(belt, None), (flat(6, 1.0, "Pants"), None)]);
+        model.merge_underlay(render::Model::from_meshes(vec![(flat(30, 0.0, "Body"), None)]));
+        let scene = std::sync::Arc::new(crate::gpu::Scene::from_model_clearance(&model, &[0, 1], &[]));
+        let ctx = egui::Context::default();
+        let mut preview = Preview::start(&ctx);
+        preview.items = vec![Piece::file(Item::from("meshes/belt.nif")), Piece::file(Item::from("meshes/pants.nif"))];
+        preview.loaded = Some(Ok(Loaded {
+            items: vec!["meshes/belt.nif".into(), "meshes/pants.nif".into()],
+            covers: vec![0, 0],
+            defaults: vec![],
+            meshes: 3,
+            pose: None,
+            textures: vec![],
+            warnings: vec![],
+            scene: Some(scene.clone()),
+        }));
+        preview.selected = Some("meshes/belt.nif".into());
+        preview.wrap = true;
+        preview.collide.insert("meshes/pants.nif".into()); // collision is opt-in
+        preview.wrap_set = WrapSettings { offset: 0.5, ..WrapSettings::default() };
+        let before = scene.positions(0);
+        let row = |scene: &crate::gpu::Scene, r: usize| (0..7).map(|x| scene.positions(0)[r * 7 + x][2]).sum::<f32>() / 7.0;
+
+        // Choosing the tool changes nothing: both sliders are at 0.
+        settle(&mut preview, &scene);
+        assert_eq!(scene.positions(0), before);
+        assert!(!preview.sculpt.has_preview());
+
+        // The rigid fit alone: the whole belt comes down as one piece, ridge and all, and stays on the pants.
+        preview.wrap_set.rigid = 1.0;
+        settle(&mut preview, &scene);
+        let (ridge, flat_part) = (row(&scene, 3), row(&scene, 1));
+        assert!(flat_part > 1.4 && flat_part < 1.7, "it came down onto the pants (1.0) plus the offset: {flat_part}");
+        assert!((ridge - flat_part - 0.6).abs() < 0.05, "as one piece, so the ridge is as high above it as before: {}", ridge - flat_part);
+        let report = preview.wrap_cache.as_ref().and_then(|c| c.report).expect("a report");
+        assert_eq!(report.inside_after, 0);
+
+        // The refit as well: the standoff goes, the ridge stays.
+        preview.wrap_set.refit = 1.0;
+        settle(&mut preview, &scene);
+        let (ridge, flat_part) = (row(&scene, 3), row(&scene, 1));
+        assert!(flat_part < 1.7 && ridge - flat_part > 0.2, "flat {flat_part}, ridge {ridge}");
+        assert!(scene.positions(0).iter().all(|p| p[2] >= 1.5 - 1e-2), "never through the pants it was above");
+        assert!(preview.sculpt.has_preview() && !preview.sculpt.can_undo(), "still only a preview");
+
+        // The pants no longer collide: it goes on down to the body.
+        preview.collide.remove("meshes/pants.nif");
+        settle(&mut preview, &scene);
+        assert!(row(&scene, 1) < 0.7, "{}", row(&scene, 1));
+        // Apply keeps it as one step.
+        preview.sculpt.commit_preview();
+        preview.wrap_cache = None;
+        assert!(preview.sculpt.can_undo() && preview.sculpt.dirty(&scene));
+        preview.reset_edits(None);
+        assert_eq!(scene.positions(0), before, "reset: back as loaded");
+    }
+
+    #[test]
+    fn the_fit_can_be_driven_entirely_through_the_remote_commands() {
+        use serde_json::json;
+        let mut belt = flat(6, 10.0, "Belt");
+        for (i, p) in belt.positions.iter_mut().enumerate() {
+            if (i / 7) == 3 {
+                p[2] += 0.6;
+            }
+        }
+        let mut model = render::Model::from_meshes(vec![(belt, None), (flat(6, 1.0, "Pants"), None)]);
+        model.merge_underlay(render::Model::from_meshes(vec![(flat(30, 0.0, "Body"), None)]));
+        let scene = std::sync::Arc::new(crate::gpu::Scene::from_model_clearance(&model, &[0, 1], &[]));
+        let ctx = egui::Context::default();
+        let mut preview = Preview::start(&ctx);
+        let paths = fixture_install("remote-fit");
+        let mut belt_item = Item::from("meshes/belt.nif");
+        belt_item.name = Some("Casual Pirate Belt".into());
+        preview.items = vec![Piece::file(belt_item), Piece::file(Item::from("meshes/pants.nif"))];
+        preview.loaded = Some(Ok(Loaded {
+            items: vec!["meshes/belt.nif".into(), "meshes/pants.nif".into()],
+            covers: vec![0, 0],
+            defaults: vec![],
+            meshes: 3,
+            pose: None,
+            textures: vec![],
+            warnings: vec![],
+            scene: Some(scene.clone()),
+        }));
+        let mut run = |preview: &mut Preview, request: serde_json::Value| -> serde_json::Value {
+            let cmd = request["cmd"].as_str().unwrap().to_string();
+            match preview.remote(&cmd, &request, &paths) {
+                Ok(v) => v,
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        };
+        // Items are found by name or by part of the path, in any case; a bad name says what the names are.
+        assert_eq!(run(&mut preview, json!({"cmd": "select", "item": "pirate"}))["selected"], "meshes/belt.nif");
+        let bad = run(&mut preview, json!({"cmd": "select", "item": "zzz"}));
+        assert_eq!(bad["ok"], false);
+        assert!(bad["error"].as_str().unwrap().contains("Casual Pirate Belt"), "{bad}");
+        assert_eq!(run(&mut preview, json!({"cmd": "tool", "name": "fit"}))["ok"], true);
+        assert_eq!(run(&mut preview, json!({"cmd": "tool", "name": "chisel"}))["ok"], false);
+        // Settings as the window shows them: percentages 0 to 100, distances in units.
+        let set = run(&mut preview, json!({"cmd": "fit", "offset": 0.5, "rigid": 100, "refit": 100, "smooth": 80, "radius": 6, "stretch": 40, "scale": false}));
+        assert_eq!(set["ok"], true);
+        assert_eq!(preview.wrap_set.rigid, 1.0);
+        assert_eq!(preview.wrap_set.smooth_strength, 0.8);
+        assert_eq!(preview.wrap_set.smooth, 6.0);
+        assert_eq!(preview.wrap_set.max_strain, 0.4);
+        assert!(!preview.wrap_set.scale);
+        // The fit thread answers; "idle" says when.
+        assert!(!preview.idle() || preview.wrap_cache.is_none());
+        settle(&mut preview, &scene);
+        assert!(preview.idle());
+        let state = preview.describe();
+        assert_eq!(state["fit"]["busy"], false);
+        assert_eq!(state["fit"]["report"]["inside_after"], 0);
+        assert!(scene.positions(0).iter().all(|p| p[2] < 9.0), "the belt came down");
+        // Apply keeps it; the item is marked as edited; reset takes it away.
+        assert_eq!(run(&mut preview, json!({"cmd": "apply"}))["ok"], true);
+        assert!(preview.describe()["items"][0]["edited"].as_u64().unwrap() > 0);
+        assert_eq!(run(&mut preview, json!({"cmd": "apply"}))["ok"], false, "nothing left to apply");
+        assert_eq!(run(&mut preview, json!({"cmd": "reset", "item": "belt"}))["ok"], true);
+        assert!((scene.positions(0)[0][2] - 10.0).abs() < 1e-5, "back as loaded");
+        // The camera, and aiming it at an item.
+        let cam = run(&mut preview, json!({"cmd": "camera", "azimuth": 180, "elevation": 10, "zoom": 2}));
+        assert_eq!(cam["camera"]["azimuth"], 180.0);
+        let focus = run(&mut preview, json!({"cmd": "focus", "item": "belt"}));
+        assert_eq!(focus["ok"], true, "{focus}");
+        assert!(preview.camera.zoom > 2.0 && preview.camera.zoom <= 40.0, "zoomed in on the belt: {}", preview.camera.zoom);
+        // Other items: collide and visibility.
+        assert_eq!(run(&mut preview, json!({"cmd": "collide", "item": "pants", "on": false}))["collides"], false);
+        assert!(!preview.collide.contains("meshes/pants.nif"));
+        assert_eq!(run(&mut preview, json!({"cmd": "visibility", "item": "pants", "shown": false}))["shown"], false);
+        assert!(preview.hidden.contains("meshes/pants.nif"));
+        // The mesh and solo views: switches that only change what is drawn, for the selected item.
+        assert_eq!(run(&mut preview, json!({"cmd": "view", "wire": true, "solo": true}))["ok"], true);
+        assert_eq!(preview.describe()["wire"], true);
+        assert_eq!(preview.wire_groups(), Some(vec![0]), "the mesh view is for the selected item's groups only");
+        assert_eq!(preview.solo_groups(), Some(vec![0]));
+        preview.selected = None;
+        assert_eq!(preview.wire_groups(), None, "nothing selected, no edges");
+        assert_eq!(run(&mut preview, json!({"cmd": "view", "wire": false}))["ok"], true);
+        assert_eq!(run(&mut preview, json!({"cmd": "frobnicate"}))["ok"], false);
+    }
+
+    #[test]
+    fn the_camera_readout_says_where_the_view_is_looking() {
+        let mut model = render::Model::from_meshes(vec![(flat(6, 10.0, "Belt"), None)]);
+        model.merge_underlay(render::Model::from_meshes(vec![(flat(30, 0.0, "Body"), None)]));
+        let scene = crate::gpu::Scene::from_model_clearance(&model, &[0], &[]);
+        let ctx = egui::Context::default();
+        let mut preview = Preview::start(&ctx);
+        let (middle, _) = scene.extent();
+        assert_eq!(preview.view_centre(&scene), middle, "no pan: the middle of the scene");
+        // A pan moves the centre along the screen's right and up, by that much.
+        preview.camera.azimuth = 90.0;
+        preview.camera.elevation = 0.0;
+        preview.pan = [3.0, 2.0];
+        let c = preview.view_centre(&scene);
+        let moved = [c[0] - middle[0], c[1] - middle[1], c[2] - middle[2]];
+        assert!((moved[2] - 2.0).abs() < 1e-4, "up is up at elevation 0: {moved:?}");
+        assert!(((moved[0] * moved[0] + moved[1] * moved[1]).sqrt() - 3.0).abs() < 1e-4, "right is across: {moved:?}");
+    }
+
+    #[test]
+    fn edits_are_saved_as_they_are_made_and_come_back_when_the_models_load_again() {
+        let build = || {
+            let mut model = render::Model::from_meshes(vec![(flat(6, 4.0, "Belt"), None)]);
+            model.merge_underlay(render::Model::from_meshes(vec![(flat(30, 0.0, "Body"), None)]));
+            std::sync::Arc::new(crate::gpu::Scene::from_model_clearance(&model, &[0], &[]))
+        };
+        let loaded = |scene: &std::sync::Arc<crate::gpu::Scene>| {
+            Some(Ok(Loaded { items: vec!["meshes/belt.nif".into()], covers: vec![0], defaults: vec![], meshes: 2, pose: None, textures: vec![], warnings: vec![], scene: Some(scene.clone()) }))
+        };
+        let dir = std::env::temp_dir().join(format!("arcanaeum-persist-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = egui::Context::default();
+        let mut preview = Preview::start(&ctx);
+        preview.edits_dir = Some(dir.clone());
+        preview.items = vec![Piece::file(Item::from("meshes/belt.nif"))];
+
+        // The models are loaded, and an edit is made (here by an applied wrap).
+        let scene = build();
+        let original = scene.positions(0);
+        preview.loaded = loaded(&scene);
+        preview.sync_sculpt(&scene);
+        let lowered: Vec<[f32; 3]> = original.iter().map(|p| [p[0], p[1], p[2] - 3.0]).collect();
+        preview.sculpt.set_preview(&scene, &[(0, lowered.clone())]);
+        preview.persist_edits(&scene);
+        assert!(!crate::edits::file_for(&dir, "meshes/belt.nif").exists(), "a preview is not saved");
+        preview.sculpt.commit_preview();
+        preview.persist_edits(&scene);
+        assert!(crate::edits::file_for(&dir, "meshes/belt.nif").exists(), "a kept edit is saved at once");
+
+        // Exit, come back: the models are loaded again into a fresh scene and a fresh preview.
+        let again = build();
+        assert_eq!(again.positions(0), original);
+        let mut preview = Preview::start(&ctx);
+        preview.edits_dir = Some(dir.clone());
+        preview.items = vec![Piece::file(Item::from("meshes/belt.nif"))];
+        preview.loaded = loaded(&again);
+        preview.sync_sculpt(&again);
+        assert_eq!(again.positions(0), lowered, "the edits are on the mesh again");
+        assert!(preview.edited_items().get("meshes/belt.nif").copied().unwrap_or(0) > 0, "and it shows as edited");
+
+        // Only Reset goes back to the game's version, and it takes the saved edits away.
+        preview.reset_edits(Some("meshes/belt.nif"));
+        preview.persist_edits(&again);
+        assert_eq!(again.positions(0), original);
+        assert!(!crate::edits::file_for(&dir, "meshes/belt.nif").exists(), "reset removes the saved file");
+        let fresh = build();
+        let mut preview = Preview::start(&ctx);
+        preview.edits_dir = Some(dir.clone());
+        preview.items = vec![Piece::file(Item::from("meshes/belt.nif"))];
+        preview.loaded = loaded(&fresh);
+        preview.sync_sculpt(&fresh);
+        assert_eq!(fresh.positions(0), original, "after a reset it loads as the game's mesh");
+
+        // Edits that no longer fit the mesh are left alone, not applied and not deleted.
+        let path = crate::edits::file_for(&dir, "meshes/belt.nif");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, r#"{"format":"arcanaeum-edits","garments":[{"model":"meshes/belt.nif","shape":"Belt","vertices":3,"offsets":[[0,1,1,1]]}]}"#).unwrap();
+        let odd = build();
+        let mut preview = Preview::start(&ctx);
+        preview.edits_dir = Some(dir.clone());
+        preview.items = vec![Piece::file(Item::from("meshes/belt.nif"))];
+        preview.loaded = loaded(&odd);
+        preview.sync_sculpt(&odd);
+        assert_eq!(odd.positions(0), original, "not applied");
+        assert!(preview.notices.iter().any(|n| n.starts_with("Saved edits that no longer fit")));
+        preview.sculpt.set_preview(&odd, &[(0, lowered)]);
+        preview.sculpt.commit_preview();
+        preview.persist_edits(&odd);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("\"vertices\":3"), "the file that did not fit is not overwritten");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2170,6 +3605,8 @@ pub(crate) mod tests {
         // The picture on screen was made from a, b, c; a new load (without a) is still running.
         preview.loaded = Some(Ok(Loaded {
             items: ["meshes/a.nif", "meshes/b.nif", "meshes/c.nif"].map(String::from).to_vec(),
+            covers: vec![0; 3],
+            defaults: Vec::new(),
             meshes: 3,
             pose: None,
             textures: Vec::new(),

@@ -28,6 +28,7 @@ reqwest = { version = "0.11", features = ["json"] }
 tokio = { version = "1", features = ["full"] }
 skyplug-core = { version = "0.4.0", path = "../skyplug/crates/skyplug-core" }
 wgpu = "29"
+pollster = "0.4"
 egui-wgpu = "0.35"
 bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.23", default-features = false, features = [
@@ -36,9 +37,12 @@ image = { version = "0.23", default-features = false, features = [
 ] }
 dirs = "5.0.0"
 rust-ini = "0.19"
+rayon = "1"
 
 [profile.dev]
-opt-level = 0
+# Arcanaeum's own code is optimised a little even in a dev build: the fit, the clearance and the brush loop over tens of thousands of
+# points, and unoptimised that is many times slower. Debug info stays; dependencies stay unoptimised except where listed below.
+opt-level = 1
 debug = true
 
 # The model preview is a software renderer; unoptimised it takes about 5x as long per picture
@@ -48,5 +52,4 @@ debug = true
 opt-level = 3
 
 [dev-dependencies]
-pollster = "0.4"
 resvg = "0.48.1"

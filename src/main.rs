@@ -6,7 +6,11 @@
 
 mod analysis;
 mod app;
+mod clearance;
 mod config;
+mod control;
+mod edits;
+mod fitjob;
 mod features;
 mod game;
 mod gpu;
@@ -16,6 +20,9 @@ mod launch;
 mod loader;
 mod mod_search;
 mod preview;
+mod sculpt;
+mod shot;
+mod shrink;
 mod table;
 
 /// The app id, which Wayland matches to the installed launcher for the icon.
@@ -35,6 +42,15 @@ fn window_icon() -> egui::IconData {
 
 fn main() -> eframe::Result {
     tracing_subscriber::fmt::init();
+    // `arcanaeum shot ...`: draw models or an outfit to a PNG without a window (see shot.rs).
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "shot") {
+        std::process::exit(shot::run(&args[1..]));
+    }
+    // `arcanaeum ctl ...`: ask the running window what it shows, or for a picture of it (control.rs, ADR-0025).
+    if args.first().is_some_and(|a| a == "ctl") {
+        std::process::exit(control::client(&args[1..]));
+    }
     let config = config::Config::load();
     let options = eframe::NativeOptions {
         viewport: patina::frame::viewport(
@@ -57,7 +73,9 @@ fn main() -> eframe::Result {
             if let Some(render_state) = &cc.wgpu_render_state {
                 gpu::install(render_state);
             }
-            Ok(Box::new(app::App::new(cc, config)))
+            let mut app = app::App::new(cc, config);
+            app.start_control(&cc.egui_ctx);
+            Ok(Box::new(app))
         }),
     )
 }

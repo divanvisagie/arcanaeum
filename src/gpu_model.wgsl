@@ -16,6 +16,8 @@ struct Globals {
     scale: vec4<f32>,
     key: vec4<f32>,
     fill: vec4<f32>,
+    // x: the clearance overlay's margin in game units; 0 is off.
+    overlay: vec4<f32>,
 };
 
 struct Part {
@@ -30,6 +32,7 @@ const HAS_SPECULAR: u32 = 2u;
 const BROKEN: u32 = 4u;
 const NO_DIFFUSE: u32 = 8u;
 const BLEND: u32 = 16u;
+const MODEL_SPACE: u32 = 32u;
 
 const KEY_COLOUR: vec3<f32> = vec3<f32>(1.0, 0.88, 0.72);
 const FILL_COLOUR: vec3<f32> = vec3<f32>(0.62, 0.72, 0.95);
@@ -49,6 +52,7 @@ struct VIn {
     @location(0) pos: vec3<f32>,
     @location(1) nrm: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) clear: f32,
 };
 
 struct VOut {
@@ -56,6 +60,7 @@ struct VOut {
     @location(0) world: vec3<f32>,
     @location(1) nrm: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) clear: f32,
 };
 
 @vertex
@@ -68,7 +73,28 @@ fn vs(v: VIn) -> VOut {
     o.world = v.pos;
     o.nrm = v.nrm;
     o.uv = v.uv;
+    o.clear = v.clear;
     return o;
+}
+
+// The mesh view (an item's edges drawn over it): the same vertices, pulled a little towards the camera so a line does not fight the
+// surface it lies on, and one flat colour.
+@vertex
+fn vs_wire(v: VIn) -> VOut {
+    let q = v.pos - g.center.xyz;
+    var o: VOut;
+    let z = 0.5 - dot(q, g.toward.xyz) * g.scale.z + (part.misc.z - 0.04) * g.scale.z;
+    o.clip = vec4<f32>(dot(q, g.right.xyz) * g.scale.x, dot(q, g.up.xyz) * g.scale.y, z, 1.0);
+    o.world = v.pos;
+    o.nrm = v.nrm;
+    o.uv = v.uv;
+    o.clear = v.clear;
+    return o;
+}
+
+@fragment
+fn fs_wire(i: VOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.35, 0.95, 1.0, 1.0);
 }
 
 fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
@@ -98,6 +124,11 @@ fn fs(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if (flags & HAS_NORMAL_MAP) != 0u {
         let t = textureSample(normal_tex, samp, i.uv);
         spec_mask = t.a;
+        if (flags & MODEL_SPACE) != 0u {
+            // Model-space normals (the body's, shader flag 0x1000): red, blue, green are the model's x, y, z. Checked against the
+            // body mesh's own normals (median agreement 0.99; read as tangent space they agree 0.57).
+            n = normalize(vec3<f32>(t.r * 2.0 - 1.0, t.b * 2.0 - 1.0, t.g * 2.0 - 1.0));
+        } else {
         // Tangent frame from derivatives of position and UV (Schuler, "Normal Mapping Without Precomputed Tangents").
         let dp1 = dpdx(i.world);
         let dp2 = dpdy(i.world);
@@ -110,6 +141,7 @@ fn fs(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
         let inv = inverseSqrt(max(max(dot(tan, tan), dot(bit, bit)), 1e-20));
         let tn = normalize(vec3<f32>(t.r * 2.0 - 1.0, (t.g * 2.0 - 1.0) * BUMP_Y, t.b * 2.0 - 1.0));
         n = normalize(tan * inv * tn.x + bit * inv * tn.y + n * tn.z);
+        }
     }
 
     // Light colours as an overcast-to-sunny day gives them: a warm key, a cool fill, a sky-tinted ambient.
@@ -131,6 +163,16 @@ fn fs(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var alpha = 1.0;
     if (flags & BLEND) != 0u {
         alpha = base.a;
+    }
+    // Clearance overlay (ADR-0022): a garment (not the body under it) is tinted where it is inside the body (red) or nearer than the
+    // margin (orange, fading to nothing at the margin). The distance is measured at the vertices and interpolated.
+    if g.overlay.x > 0.0 && part.misc.z == 0.0 {
+        let margin = g.overlay.x;
+        if i.clear < 0.0 {
+            colour = mix(colour, vec3<f32>(1.0, 0.0, 0.0), 0.85);
+        } else if i.clear < margin {
+            colour = mix(colour, vec3<f32>(1.0, 0.55, 0.0), 0.75 * (1.0 - i.clear / margin));
+        }
     }
     return vec4<f32>(srgb_encode(colour), alpha);
 }

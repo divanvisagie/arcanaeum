@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::sync::Arc;
 
 use egui_wgpu::{CallbackTrait, ScreenDescriptor};
@@ -20,14 +21,16 @@ use wgpu::util::DeviceExt;
 const MSAA: u32 = 4;
 const COLOUR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-/// How far an underlay (the body) is pushed back, in game units, so a garment lying slightly inside it still shows.
-const GARMENT_PUSH: f32 = 4.0;
+/// How far an underlay (the body) is pushed back, in game units: only enough to stop it z-fighting with a garment that lies exactly on it.
+/// It was 4.0, which hid every garment that clipped the body by less than that, the clipping the game shows (2026-11-15).
+const GARMENT_PUSH: f32 = 0.02;
 
 const FLAG_NORMAL_MAP: f32 = 1.0;
 const FLAG_SPECULAR: f32 = 2.0;
 const FLAG_BROKEN: f32 = 4.0;
 const FLAG_NO_DIFFUSE: f32 = 8.0;
 const FLAG_BLEND: f32 = 16.0;
+const FLAG_MODEL_SPACE: f32 = 32.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -35,6 +38,8 @@ struct Vertex {
     pos: [f32; 3],
     nrm: [f32; 3],
     uv: [f32; 2],
+    /// Signed distance to the body under the garment (ADR-0022), `crate::clearance::FAR` where none was measured.
+    clear: f32,
 }
 
 #[repr(C)]
@@ -47,6 +52,8 @@ struct Globals {
     scale: [f32; 4],
     key: [f32; 4],
     fill: [f32; 4],
+    /// x: the clearance overlay's margin in game units; 0 turns the overlay off.
+    overlay: [f32; 4],
 }
 
 #[repr(C)]
@@ -59,7 +66,10 @@ struct PartUniform {
 // ------------------------------------------------------------------ the scene (CPU side)
 
 struct ScenePart {
-    vertices: Vec<Vertex>,
+    /// Behind a lock so the brush (ADR-0023) can move them while the scene is shared; a change bumps [`Scene::version`].
+    vertices: Mutex<Vec<Vertex>>,
+    /// The mesh's name in its file, which is what a saved edit is keyed by.
+    shape: String,
     indices: Vec<u32>,
     diffuse: Option<Arc<Texture>>,
     normal: Option<Arc<Texture>>,
@@ -68,6 +78,30 @@ struct ScenePart {
     double_sided: bool,
     centroid: [f32; 3],
     group: usize,
+    /// Drawn under the clothes (the body), not a garment.
+    underlay: bool,
+}
+
+impl ScenePart {
+    /// Whether the picture shows this part at barycentric weights (u of b, v of c) of a triangle with these vertex UVs: the same
+    /// alpha test as the shader (`part.misc.y`), and for an alpha-blended part, not nearly clear.
+    fn visible_at(&self, uvs: [[f32; 2]; 3], u: f32, v: f32) -> bool {
+        let test = self.uniform.misc[1];
+        let Some(tex) = &self.diffuse else { return true };
+        if test < 0.0 && !self.blend {
+            return true;
+        }
+        let w = 1.0 - u - v;
+        let uv = [w * uvs[0][0] + u * uvs[1][0] + v * uvs[2][0], w * uvs[0][1] + u * uvs[1][1] + v * uvs[2][1]];
+        let (tw, th) = (tex.width.max(1), tex.height.max(1));
+        let x = ((uv[0].rem_euclid(1.0) * tw as f32) as usize).min(tw - 1);
+        let y = ((uv[1].rem_euclid(1.0) * th as f32) as usize).min(th - 1);
+        let alpha = tex.pixels.get((y * tw + x) * 4 + 3).copied().unwrap_or(255) as f32;
+        if test >= 0.0 && alpha <= test {
+            return false;
+        }
+        !(self.blend && alpha < 25.0)
+    }
 }
 
 /// The group of a mesh that isn't in one: the body.
@@ -76,6 +110,9 @@ pub const NO_GROUP: usize = usize::MAX;
 /// A model flattened for drawing. Built off the UI thread; uploaded to the GPU on first draw.
 pub struct Scene {
     id: u64,
+    /// Bumped whenever a vertex moves: the GPU copy of the vertices is rewritten when it differs.
+    version: AtomicU64,
+    body: Option<Arc<crate::clearance::Body>>,
     parts: Vec<ScenePart>,
     center: [f32; 3],
     radius: f32,
@@ -124,6 +161,17 @@ impl Scene {
     /// As [`Self::from_model`], with each mesh of `model` tagged with the group it belongs to
     /// (`groups[i]` for mesh `i`; `NO_GROUP` where it gives none), so a draw can skip groups.
     pub fn from_model_grouped(model: &Model, groups: &[usize]) -> Scene {
+        Self::build(model, groups, None)
+    }
+
+    /// As [`Self::from_model_grouped`], and each garment vertex also gets its distance to the body (for the clearance overlay).
+    /// The body is every underlay mesh whose group isn't in `covered`: what the game draws under the clothes. Groups of the default
+    /// body that worn armour covers are left out, since the game doesn't draw them.
+    pub fn from_model_clearance(model: &Model, groups: &[usize], covered: &[usize]) -> Scene {
+        Self::build(model, groups, Some(covered))
+    }
+
+    fn build(model: &Model, groups: &[usize], covered: Option<&[usize]>) -> Scene {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let mut parts = Vec::new();
         for (index, p) in model.parts().into_iter().enumerate() {
@@ -134,7 +182,7 @@ impl Scene {
             let normals = if m.normals.len() == m.positions.len() { m.normals.clone() } else { smooth_normals(&m.positions, &m.triangles) };
             let has_uv = m.uvs.len() == m.positions.len();
             let vertices: Vec<Vertex> = (0..m.positions.len())
-                .map(|i| Vertex { pos: m.positions[i], nrm: normals[i], uv: if has_uv { m.uvs[i] } else { [0.5, 0.5] } })
+                .map(|i| Vertex { pos: m.positions[i], nrm: normals[i], uv: if has_uv { m.uvs[i] } else { [0.5, 0.5] }, clear: crate::clearance::FAR })
                 .collect();
             let indices = m.triangles.iter().flat_map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
             let (test, blend, threshold) = m.alpha.map_or((false, false, 0.0), |a| (a.test, a.blend, a.threshold as f32));
@@ -150,6 +198,9 @@ impl Scene {
             if blend {
                 flags += FLAG_BLEND;
             }
+            if m.model_space_normals {
+                flags += FLAG_MODEL_SPACE;
+            }
             let (spec, gloss) = match m.specular {
                 Some(s) => {
                     flags += FLAG_SPECULAR;
@@ -160,7 +211,8 @@ impl Scene {
             let n = m.positions.len() as f32;
             let centroid = m.positions.iter().fold([0f32; 3], |a, p| [a[0] + p[0] / n, a[1] + p[1] / n, a[2] + p[2] / n]);
             parts.push(ScenePart {
-                vertices,
+                vertices: Mutex::new(vertices),
+                shape: m.name.clone(),
                 indices,
                 diffuse: p.diffuse,
                 normal: p.normal_map,
@@ -169,14 +221,217 @@ impl Scene {
                 double_sided: m.double_sided,
                 centroid,
                 group: groups.get(index).copied().unwrap_or(NO_GROUP),
+                underlay: p.underlay,
             });
+        }
+        let mut body_out = None;
+        if let Some(covered) = covered {
+            let mut body = crate::clearance::Body::new();
+            for part in parts.iter().filter(|p| p.underlay && !covered.contains(&p.group)) {
+                let vs = part.vertices.lock().unwrap();
+                let pos: Vec<[f32; 3]> = vs.iter().map(|v| v.pos).collect();
+                let nrm: Vec<[f32; 3]> = vs.iter().map(|v| v.nrm).collect();
+                body.add(&pos, &nrm, &part.indices);
+            }
+            if !body.is_empty() {
+                for part in parts.iter_mut().filter(|p| !p.underlay) {
+                    for v in part.vertices.get_mut().unwrap().iter_mut() {
+                        v.clear = body.signed(v.pos);
+                    }
+                }
+                body_out = Some(Arc::new(body));
+            }
         }
         let (lo, hi) = model.bounds().unwrap_or(([-1.0; 3], [1.0; 3]));
         let center = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
         let d = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
         let radius = ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / 2.0).max(1e-3);
-        Scene { id: NEXT.fetch_add(1, Ordering::Relaxed), parts, center, radius }
+        Scene { id: NEXT.fetch_add(1, Ordering::Relaxed), version: AtomicU64::new(0), body: body_out, parts, center, radius }
     }
+    // ---------------------------------------------------------------- editing (ADR-0023)
+
+    /// The middle of the scene and the radius of the sphere round it that the camera frames (for aiming the camera at something).
+    pub fn extent(&self) -> ([f32; 3], f32) {
+        (self.center, self.radius)
+    }
+
+    pub fn part_count(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Whether mesh `i` is a garment (not the body drawn under the clothes), its group and its name in its file.
+    pub fn part_info(&self, i: usize) -> (bool, usize, &str) {
+        let p = &self.parts[i];
+        (!p.underlay, p.group, &p.shape)
+    }
+
+    pub fn positions(&self, i: usize) -> Vec<[f32; 3]> {
+        self.parts[i].vertices.lock().unwrap().iter().map(|v| v.pos).collect()
+    }
+
+    pub fn normals(&self, i: usize) -> Vec<[f32; 3]> {
+        self.parts[i].vertices.lock().unwrap().iter().map(|v| v.nrm).collect()
+    }
+
+    pub fn indices(&self, i: usize) -> &[u32] {
+        &self.parts[i].indices
+    }
+
+    /// The body the garments are measured against (see [`Self::from_model_clearance`]), if there is one.
+    pub fn body(&self) -> Option<&crate::clearance::Body> {
+        self.body.as_deref()
+    }
+
+    /// Move vertices of mesh `i` to new positions: `(vertex, position)`. Shading normals of the mesh are recomputed from its
+    /// triangles, the vertices' clearance is measured again, and the GPU copy is rewritten on the next draw.
+    pub fn set_positions(&self, i: usize, moves: &[(usize, [f32; 3])]) {
+        let part = &self.parts[i];
+        {
+            let mut vs = part.vertices.lock().unwrap();
+            for &(v, pos) in moves {
+                if let Some(vertex) = vs.get_mut(v) {
+                    vertex.pos = pos;
+                    if let Some(body) = &self.body {
+                        vertex.clear = body.signed(pos);
+                    }
+                }
+            }
+            let pos: Vec<[f32; 3]> = vs.iter().map(|v| v.pos).collect();
+            let nrm = smooth_normals_indexed(&pos, &part.indices);
+            for (v, n) in vs.iter_mut().zip(nrm) {
+                v.nrm = n;
+            }
+        }
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// The ray through pixel `at` (physical pixels from the picture's top-left) of a picture `size` pixels across, seen from `camera`:
+    /// its origin and direction. The preview is orthographic, as [`GpuResources::globals`] lays it out.
+    pub fn pick_ray(&self, camera: &Camera, pan: [f32; 2], size: [f32; 2], at: [f32; 2]) -> ([f32; 3], [f32; 3]) {
+        let g = GpuResources::globals(self, camera, pan, [size[0] as u32, size[1] as u32], 0.0);
+        let scale_px = g.scale[0] * size[0] / 2.0;
+        let (a, b) = ((at[0] - size[0] / 2.0) / scale_px, -(at[1] - size[1] / 2.0) / scale_px);
+        let far = self.radius * 4.0;
+        let o = [
+            g.center[0] + g.right[0] * a + g.up[0] * b + g.toward[0] * far,
+            g.center[1] + g.right[1] * a + g.up[1] * b + g.toward[1] * far,
+            g.center[2] + g.right[2] * a + g.up[2] * b + g.toward[2] * far,
+        ];
+        (o, [-g.toward[0], -g.toward[1], -g.toward[2]])
+    }
+
+    /// Where a point of the scene lands in a picture `size` pixels across (physical pixels from the top-left): the inverse of [`Self::pick_ray`].
+    pub fn project(&self, camera: &Camera, pan: [f32; 2], size: [f32; 2], p: [f32; 3]) -> [f32; 2] {
+        let g = GpuResources::globals(self, camera, pan, [size[0] as u32, size[1] as u32], 0.0);
+        let scale_px = g.scale[0] * size[0] / 2.0;
+        let q = [p[0] - g.center[0], p[1] - g.center[1], p[2] - g.center[2]];
+        let dot = |a: [f32; 4]| a[0] * q[0] + a[1] * q[1] + a[2] * q[2];
+        [size[0] / 2.0 + dot(g.right) * scale_px, size[1] / 2.0 - dot(g.up) * scale_px]
+    }
+
+    /// Pixels on screen per game unit, for a picture `size` pixels across (to draw a brush of a given radius).
+    pub fn pixels_per_unit(&self, camera: &Camera, size: [f32; 2]) -> f32 {
+        size[0].min(size[1]) / (2.0 * self.radius) * 0.96 * camera.zoom.max(0.01)
+    }
+
+    /// The first thing the ray hits among the meshes not in `hidden` groups: the body and garments alike, so a garment behind
+    /// the body is not reached. A triangle only counts where the picture shows it: the shader's alpha test (and a near-clear alpha
+    /// blend) is applied to the texture at the hit, so the transparent parts of a garment are looked through, as the eye does.
+    pub fn pick(&self, origin: [f32; 3], dir: [f32; 3], hidden: &[usize]) -> Option<Hit> {
+        self.pick_where(origin, dir, |part| !hidden.contains(&part.group))
+    }
+
+    /// Like [`Scene::pick`], but among the meshes of `groups` only (ADR-0026): everything else, the body and the other garments,
+    /// is looked through, so a garment lying under another can still be reached. `hidden` groups are skipped as usual.
+    pub fn pick_only(&self, origin: [f32; 3], dir: [f32; 3], groups: &[usize], hidden: &[usize]) -> Option<Hit> {
+        self.pick_where(origin, dir, |part| groups.contains(&part.group) && !hidden.contains(&part.group))
+    }
+
+    fn pick_where(&self, origin: [f32; 3], dir: [f32; 3], wanted: impl Fn(&ScenePart) -> bool) -> Option<Hit> {
+        let mut best: Option<Hit> = None;
+        for (i, part) in self.parts.iter().enumerate() {
+            if !wanted(part) {
+                continue;
+            }
+            let vs = part.vertices.lock().unwrap();
+            for (ti, t) in part.indices.chunks_exact(3).enumerate() {
+                let (a, b, c) = (vs[t[0] as usize].pos, vs[t[1] as usize].pos, vs[t[2] as usize].pos);
+                if let Some((d, u, v)) = ray_triangle(origin, dir, a, b, c) {
+                    if best.as_ref().is_none_or(|h| d < h.distance) && part.visible_at([vs[t[0] as usize].uv, vs[t[1] as usize].uv, vs[t[2] as usize].uv], u, v) {
+                        best = Some(Hit {
+                            part: i,
+                            tri: ti,
+                            distance: d,
+                            point: [origin[0] + dir[0] * d, origin[1] + dir[1] * d, origin[2] + dir[2] * d],
+                            garment: !part.underlay,
+                        });
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Where a pick ray hit.
+#[derive(Debug, Clone, Copy)]
+pub struct Hit {
+    /// The mesh, as [`Scene::part_info`] counts them.
+    pub part: usize,
+    /// The triangle of that mesh, as an index into [`Scene::indices`] divided by 3.
+    pub tri: usize,
+    pub distance: f32,
+    pub point: [f32; 3],
+    /// It is a garment, not the body.
+    pub garment: bool,
+}
+
+/// Möller–Trumbore: the distance along the ray to triangle `abc` and the barycentric weights of b and c at the hit, if it hits (either side).
+fn ray_triangle(o: [f32; 3], d: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Option<(f32, f32, f32)> {
+    let sub = |p: [f32; 3], q: [f32; 3]| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+    let cross = |p: [f32; 3], q: [f32; 3]| [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+    let dot = |p: [f32; 3], q: [f32; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let (e1, e2) = (sub(b, a), sub(c, a));
+    let h = cross(d, e2);
+    let det = dot(e1, h);
+    if det.abs() < 1e-9 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let sv = sub(o, a);
+    let u = dot(sv, h) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = cross(sv, e1);
+    let v = dot(d, q) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = dot(e2, q) * inv;
+    (t > 0.0).then_some((t, u, v))
+}
+
+/// As [`smooth_normals`], for triangles given as a flat list of indices.
+fn smooth_normals_indexed(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
+    let mut n = vec![[0f32; 3]; positions.len()];
+    for t in indices.chunks_exact(3) {
+        let [a, b, c] = [t[0] as usize, t[1] as usize, t[2] as usize];
+        let (pa, pb, pc) = (positions[a], positions[b], positions[c]);
+        let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+        let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+        let f = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+        for i in [a, b, c] {
+            for k in 0..3 {
+                n[i][k] += f[k];
+            }
+        }
+    }
+    for v in &mut n {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        *v = if l > 1e-12 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, 0.0, 1.0] };
+    }
+    n
 }
 
 // ------------------------------------------------------------------ on the GPU
@@ -190,10 +445,17 @@ struct GpuPart {
     double_sided: bool,
     centroid: [f32; 3],
     group: usize,
+    /// A skin shape (the body), not a garment.
+    underlay: bool,
+    /// The mesh's edges as pairs of vertex numbers, for the mesh view.
+    wire: wgpu::Buffer,
+    wire_count: u32,
 }
 
 struct Uploaded {
     id: u64,
+    /// The [`Scene::version`] of the vertices uploaded.
+    version: u64,
     parts: Vec<GpuPart>,
 }
 
@@ -216,6 +478,8 @@ pub struct GpuResources {
     blit_uniform: wgpu::Buffer,
     /// By `blend * 2 + double_sided`.
     pipelines: [wgpu::RenderPipeline; 4],
+    /// Lines: an item's edges over its surface (the mesh view).
+    wire_pipeline: wgpu::RenderPipeline,
     blit: wgpu::RenderPipeline,
     white: wgpu::TextureView,
     uploaded: Option<Uploaded>,
@@ -403,7 +667,7 @@ impl GpuResources {
             bind_group_layouts: &[Some(&globals_layout), Some(&part_layout)],
             immediate_size: 0,
         });
-        let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
+        let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32];
         let vertex_layout = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs };
         let make = |blend: bool, double_sided: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -439,6 +703,28 @@ impl GpuResources {
             })
         };
         let pipelines = [make(false, false), make(false, true), make(true, false), make(true, true)];
+        let wire_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("mesh view"),
+            layout: Some(&model_layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_wire"), compilation_options: Default::default(), buffers: &[vertex_layout.clone()] },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::LineList, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: MSAA, mask: !0, alpha_to_coverage_enabled: false },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_wire"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: COLOUR, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let blit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("blit"), bind_group_layouts: &[Some(&blit_layout)], immediate_size: 0 });
         let blit = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("blit"),
@@ -457,11 +743,19 @@ impl GpuResources {
             cache: None,
         });
         let white = upload_texture(device, queue, &Texture::solid([255, 255, 255, 255]), true);
-        GpuResources { globals_buf, globals_bind, part_layout, blit_layout, sampler, blit_sampler, blit_uniform, pipelines, blit, white, uploaded: None, target: None, textures: HashMap::new(), keep_textures: false }
+        GpuResources { globals_buf, globals_bind, part_layout, blit_layout, sampler, blit_sampler, blit_uniform, pipelines, wire_pipeline, blit, white, uploaded: None, target: None, textures: HashMap::new(), keep_textures: false }
     }
 
     fn ensure_scene(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) {
-        if self.uploaded.as_ref().is_some_and(|u| u.id == scene.id) {
+        if let Some(u) = self.uploaded.as_mut().filter(|u| u.id == scene.id) {
+            // The scene is the same; if the brush moved vertices, rewrite their buffers (not the textures).
+            let version = scene.version.load(Ordering::Acquire);
+            if u.version != version {
+                for (gpu, p) in u.parts.iter().zip(&scene.parts) {
+                    queue.write_buffer(&gpu.vbuf, 0, bytemuck::cast_slice(&p.vertices.lock().unwrap()));
+                }
+                u.version = version;
+            }
             return;
         }
         if !self.keep_textures || self.textures.len() > 800 {
@@ -494,8 +788,18 @@ impl GpuResources {
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 ],
             });
+            // Each edge once (a triangle mesh shares most of its edges between two triangles).
+            let mut seen = std::collections::HashSet::new();
+            let mut wire: Vec<u32> = Vec::new();
+            for t in p.indices.chunks_exact(3) {
+                for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                    if seen.insert((a.min(b), a.max(b))) {
+                        wire.extend([a, b]);
+                    }
+                }
+            }
             parts.push(GpuPart {
-                vbuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("vertices"), contents: bytemuck::cast_slice(&p.vertices), usage: wgpu::BufferUsages::VERTEX }),
+                vbuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("vertices"), contents: bytemuck::cast_slice(&p.vertices.lock().unwrap()), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST }),
                 ibuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("indices"), contents: bytemuck::cast_slice(&p.indices), usage: wgpu::BufferUsages::INDEX }),
                 count: p.indices.len() as u32,
                 bind,
@@ -503,9 +807,12 @@ impl GpuResources {
                 double_sided: p.double_sided,
                 centroid: p.centroid,
                 group: p.group,
+                underlay: p.underlay,
+                wire: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("edges"), contents: bytemuck::cast_slice(&wire), usage: wgpu::BufferUsages::INDEX }),
+                wire_count: wire.len() as u32,
             });
         }
-        self.uploaded = Some(Uploaded { id: scene.id, parts });
+        self.uploaded = Some(Uploaded { id: scene.id, version: scene.version.load(Ordering::Acquire), parts });
     }
 
     fn ensure_target(&mut self, device: &wgpu::Device, size: [u32; 2]) {
@@ -517,7 +824,7 @@ impl GpuResources {
     }
 
     /// The camera's frame for `scene` at `size`, as the CPU preview lays it out.
-    fn globals(scene: &Scene, camera: &Camera, size: [u32; 2]) -> Globals {
+    fn globals(scene: &Scene, camera: &Camera, pan: [f32; 2], size: [u32; 2], clearance: f32) -> Globals {
         let (az, el) = (camera.azimuth.to_radians(), camera.elevation.to_radians());
         let toward = [az.sin() * el.cos(), az.cos() * el.cos(), el.sin()];
         let f = [-toward[0], -toward[1], -toward[2]];
@@ -535,20 +842,26 @@ impl GpuResources {
         let fill = mix(right, 0.6, up, -0.15, toward, 0.35);
         let v4 = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
         Globals {
-            center: v4(scene.center),
+            // The view's centre, moved along the screen's right and up by the pan (in game units; the middle-button drag).
+            center: v4([
+                scene.center[0] + right[0] * pan[0] + up[0] * pan[1],
+                scene.center[1] + right[1] * pan[0] + up[1] * pan[1],
+                scene.center[2] + right[2] * pan[0] + up[2] * pan[1],
+            ]),
             right: v4(right),
             up: v4(up),
             toward: v4(toward),
             scale: [scale_px / (w / 2.0), scale_px / (h / 2.0), 1.0 / (8.0 * scene.radius), 0.0],
             key: v4(key),
             fill: v4(fill),
+            overlay: [clearance, 0.0, 0.0, 0.0],
         }
     }
 
     /// Draw the uploaded scene into the target (multisampled, resolved into the picture).
-    fn render(&self, encoder: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, scene: &Scene, camera: &Camera, hidden: &[usize]) {
+    fn render(&self, encoder: &mut wgpu::CommandEncoder, queue: &wgpu::Queue, scene: &Scene, camera: &Camera, pan: [f32; 2], hidden: &[usize], solo: Option<&[usize]>, wire: Option<&[usize]>, clearance: f32) {
         let (Some(up), Some(target)) = (&self.uploaded, &self.target) else { return };
-        queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&Self::globals(scene, camera, target.size)));
+        queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&Self::globals(scene, camera, pan, target.size, clearance)));
         let resolve_view = target.resolve.create_view(&wgpu::TextureViewDescriptor::default());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("model preview"),
@@ -568,9 +881,11 @@ impl GpuResources {
             multiview_mask: None,
         });
         pass.set_bind_group(0, &self.globals_bind, &[]);
-        let mut opaque: Vec<&GpuPart> = up.parts.iter().filter(|p| !p.blend && !hidden.contains(&p.group)).collect();
-        let mut blended: Vec<&GpuPart> = up.parts.iter().filter(|p| p.blend && !hidden.contains(&p.group)).collect();
-        let t = Self::globals(scene, camera, target.size).toward;
+        // `solo`: draw only these groups' garments, and every skin shape that is drawn at all (the others still count; they are just not shown).
+        let shown = |p: &&GpuPart| !hidden.contains(&p.group) && solo.is_none_or(|s| p.underlay || s.contains(&p.group));
+        let mut opaque: Vec<&GpuPart> = up.parts.iter().filter(|p| !p.blend).filter(shown).collect();
+        let mut blended: Vec<&GpuPart> = up.parts.iter().filter(|p| p.blend).filter(shown).collect();
+        let t = Self::globals(scene, camera, pan, target.size, clearance).toward;
         let depth = |p: &GpuPart| (p.centroid[0] - scene.center[0]) * t[0] + (p.centroid[1] - scene.center[1]) * t[1] + (p.centroid[2] - scene.center[2]) * t[2];
         blended.sort_by(|a, b| depth(a).total_cmp(&depth(b)));
         opaque.extend(blended);
@@ -580,6 +895,16 @@ impl GpuResources {
             pass.set_vertex_buffer(0, p.vbuf.slice(..));
             pass.set_index_buffer(p.ibuf.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..p.count, 0, 0..1);
+        }
+        // The mesh view: the edges of the chosen items' garment meshes, over what was drawn.
+        if let Some(groups) = wire {
+            pass.set_pipeline(&self.wire_pipeline);
+            for p in up.parts.iter().filter(|p| !p.underlay && !hidden.contains(&p.group) && groups.contains(&p.group)) {
+                pass.set_bind_group(1, &p.bind, &[]);
+                pass.set_vertex_buffer(0, p.vbuf.slice(..));
+                pass.set_index_buffer(p.wire.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..p.wire_count, 0, 0..1);
+            }
         }
     }
 }
@@ -594,8 +919,17 @@ pub fn install(render_state: &egui_wgpu::RenderState) {
 pub struct Paint {
     pub scene: Arc<Scene>,
     pub camera: Camera,
+    /// How far the view's centre is moved sideways and up, in game units (the middle-button drag).
+    pub pan: [f32; 2],
     /// Groups of meshes not to draw.
     pub hidden: Vec<usize>,
+    /// Draw only the garments of these groups (and the skin shapes that are drawn at all): the other garments are left out of the
+    /// picture only. `None` draws everything not hidden.
+    pub solo: Option<Vec<usize>>,
+    /// Draw the edges of the garment meshes of these groups over them (the mesh view). `None`: no edges.
+    pub wire: Option<Vec<usize>>,
+    /// The clearance overlay's margin in game units (garment vertices nearer the body than this are tinted); 0 is off.
+    pub clearance: f32,
     /// The size of the rect on screen, in physical pixels.
     pub size_px: [u32; 2],
 }
@@ -612,7 +946,7 @@ impl CallbackTrait for Paint {
         if let Some(res) = resources.get_mut::<GpuResources>() {
             res.ensure_scene(device, queue, &self.scene);
             res.ensure_target(device, self.size_px);
-            res.render(encoder, queue, &self.scene, &self.camera, &self.hidden);
+            res.render(encoder, queue, &self.scene, &self.camera, self.pan, &self.hidden, self.solo.as_deref(), self.wire.as_deref(), self.clearance);
         }
         Vec::new()
     }
@@ -633,11 +967,15 @@ impl CallbackTrait for Paint {
 /// For tests and for looking at the result without a window.
 pub struct Offscreen {
     res: GpuResources,
+    /// Groups left out of the picture (see [`Scene`]'s `group`).
+    pub hidden: Vec<usize>,
+    /// The clearance overlay's margin (0 is off).
+    pub clearance: f32,
 }
 
 impl Offscreen {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Offscreen {
-        Offscreen { res: GpuResources::new(device, queue, wgpu::TextureFormat::Rgba8Unorm) }
+        Offscreen { res: GpuResources::new(device, queue, wgpu::TextureFormat::Rgba8Unorm), hidden: Vec::new(), clearance: 0.0 }
     }
 
     /// Keep textures on the GPU from one scene to the next (for drawing many scenes that share them).
@@ -676,12 +1014,14 @@ impl Offscreen {
 
     /// Render and read back the picture as the target holds it: RGBA, colour already multiplied by alpha.
     fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene, camera: &Camera, size: [u32; 2]) -> (u32, u32, Vec<u8>) {
+        let hidden = self.hidden.clone();
+        let clearance = self.clearance;
         let res = &mut self.res;
         res.ensure_scene(device, queue, scene);
         res.ensure_target(device, size);
         let target_size = res.target.as_ref().expect("made above").size;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("offscreen preview") });
-        res.render(&mut encoder, queue, scene, camera, &[]);
+        res.render(&mut encoder, queue, scene, camera, [0.0, 0.0], &hidden, None, None, clearance);
         let (w, h) = (target_size[0], target_size[1]);
         let padded = (w * 4).div_ceil(256) * 256;
         let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("readback"), size: (padded * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });

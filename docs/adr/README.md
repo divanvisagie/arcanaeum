@@ -61,6 +61,7 @@ mechanics of adding one.
 | [0017](0017-an-outfit-from-a-save-is-where-the-list-starts.md) | An outfit read from a save is where the preview's list starts, not a lock | Accepted |
 | [0018](0018-describe-an-item-by-what-the-game-says-about-it.md) | Describe an item by what the game says about it, and list weapons without drawing them | Accepted (weapons not drawn: superseded by ADR-0019) |
 | [0019](0019-draw-a-weapon-sheathed-on-its-skeleton-node.md) | Draw a weapon sheathed on its skeleton node | Accepted |
+| [0020](0020-draw-an-outfit-from-the-command-line-over-a-staging-folder.md) | Draw models and outfits from the command line, over a staging folder | Accepted |
 
 ## Decision Relationship
 
@@ -98,7 +99,25 @@ flowchart TD
 - Argonian or Khajiit characters need drawing with their own bodies → [ADR-0011](0011-draw-either-body-and-let-a-save-choose-it.md).
 - Clear drops too much at once, or a character's body should be held to the save again → [ADR-0017](0017-an-outfit-from-a-save-is-where-the-list-starts.md).
 - Survival warmth needs a number → [ADR-0018](0018-describe-an-item-by-what-the-game-says-about-it.md).
+- Edits should be kept somewhere else, shared, or built into a plugin, or a saved edit no longer fits its mesh → [ADR-0029](0029-edits-are-saved-as-made-and-come-back.md).
+- The fit pushes an item off things it should not stop at, or items should (not) collide by default → [ADR-0037](0037-only-the-body-collides-until-an-item-is-ticked.md).
+- The mesh of an item needs showing differently, or the mesh view should be in the headless pictures → [ADR-0036](0036-a-mesh-view-for-the-selected-item.md).
+- Items should move more or less in relation to each other when fitted, or a material (leather, cloth) should behave differently → [ADR-0035](0035-stiffness-is-how-far-a-pull-spreads.md).
+- The fit follows the body's curves too much or too little, or its smoothing needs another meaning, or the options row's controls misbehave → [ADR-0032](0032-smooth-is-a-distance-and-controls-the-fits-roundness.md).
+- The window freezes while something is measured or computed, a computation needs more cores, or the dev profile's optimisation changes → [ADR-0031](0031-the-fit-runs-on-its-own-thread-and-several-cores.md).
+- A fit needs another step, a different way to keep the item's form, or its numbers need to show something else → [ADR-0030](0030-fit-moves-the-whole-item-then-refits-it.md).
+- An item needs fitting onto the body or other items as a whole, or the wrap's colliders, offset or smoothing need to change → [ADR-0028](0028-shrink-wrap-an-item-onto-what-it-collides-with.md).
+- Edits need marking, resetting, saving or applying, or an item's edit state needs showing somewhere else → [ADR-0027](0027-edited-items-are-marked-and-can-be-reset.md).
+- A brush should reach, or be limited to, other items than the selected one, or clicking the picture should select → [ADR-0026](0026-a-brush-edits-only-the-selected-item.md).
+- The brush needs another tool beside it, a shortcut, or the palette moves → [ADR-0024](0024-the-brush-is-a-tool-you-pick.md).
+- A piece cannot be seen for what covers it, or the fit's stretch numbers look wrong → [ADR-0034](0034-a-solo-view-and-stretch-that-ignores-seams.md).
+- A control command is missing, or a command should do more than the window's controls do → [ADR-0033](0033-the-control-socket-drives-the-window-like-the-user.md).
+- Something outside the app needs to see or drive the running window, or the socket needs more commands → [ADR-0025](0025-a-control-socket-on-the-running-window.md).
 - A weapon should be drawn in the hand, or two of a kind need telling apart → [ADR-0019](0019-draw-a-weapon-sheathed-on-its-skeleton-node.md).
+- The preview shows clipping the game doesn't, or hides clipping it does, or a body is shaded wrongly → [ADR-0021](0021-draw-only-the-body-the-game-draws.md).
+- Clothes need to be judged against the body, or points of a garment need adjusting by hand → [ADR-0022](0022-show-how-far-clothes-stand-from-the-body.md).
+- A garment's points need moving by hand, the brush needs a mirror or selection, or the edits file's format changes → [ADR-0023](0023-move-points-of-a-garment-by-hand-with-a-brush.md).
+- The command's pictures need more than a contact sheet of angles, or the overlay needs a second use → [ADR-0020](0020-draw-an-outfit-from-the-command-line-over-a-staging-folder.md).
 - A hair texture set (`TNAM`) or tint needs drawing, or a second kind of patch is wanted → [ADR-0012](0012-hide-hairs-with-a-patch-plugin.md).
 - Steam's copy or Windows needs a Play menu, or the launch command's arguments need to change → [ADR-0013](0013-start-the-game-through-the-installs-launch-command.md).
 - Plugins need reordering, not just switching, or one backup proves too few → [ADR-0006](0006-switch-plugins-then-apply.md).

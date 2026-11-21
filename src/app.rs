@@ -212,6 +212,11 @@ pub struct App {
     /// Screenshot mode: where to save, whether it was asked for, and when
     /// the window was ready.
     screenshot: Option<(PathBuf, bool, Option<f64>)>,
+    /// The control socket (ADR-0025); `None` in screenshot mode, in tests, when turned off, or when another copy has it.
+    control: Option<crate::control::Control>,
+    /// Pictures of the window a client asked for and the window hasn't handed back yet: id, file, who waits, when asked.
+    snapshots: Vec<(u64, PathBuf, std::sync::mpsc::Sender<serde_json::Value>, f64)>,
+    next_snapshot: u64,
 }
 
 fn load_skins() -> (Vec<Skin>, Vec<String>) {
@@ -254,10 +259,144 @@ impl App {
             notice: None,
             screenshot: std::env::var_os("ARCANAEUM_SCREENSHOT")
                 .map(|p| (PathBuf::from(p), false, None)),
+            control: None,
+            snapshots: Vec::new(),
+            next_snapshot: 0,
         };
         app.apply_skin(ctx);
         app.loader.send(app.find_game_command());
         app
+    }
+
+    /// Start listening on the control socket (ADR-0025). Not in screenshot mode: that copy is a scratch one.
+    pub fn start_control(&mut self, ctx: &egui::Context) {
+        if self.screenshot.is_none() {
+            self.control = crate::control::Control::start(ctx);
+        }
+    }
+
+    /// What a client of the control socket is told about the window.
+    fn describe(&self) -> serde_json::Value {
+        let view = match &self.selection {
+            Selection::LoadOrder => "load order".to_string(),
+            Selection::Preview => "model preview".to_string(),
+            Selection::Save(path) => format!("save {}", path.display()),
+        };
+        serde_json::json!({ "ok": true, "view": view, "idle": self.preview.idle() && !self.loader.busy(), "preview": self.preview.describe() })
+    }
+
+    /// What a client of the control socket asks the window to do, as the user would (ADR-0033): list the characters, open one's outfit,
+    /// and everything the model preview does (`Preview::remote`).
+    fn remote(&mut self, ctx: &egui::Context, cmd: &str, args: &serde_json::Value) -> serde_json::Value {
+        use crate::control::failure;
+        match cmd {
+            "characters" => {
+                let list: Vec<serde_json::Value> = self
+                    .characters
+                    .iter()
+                    .map(|(name, saves)| serde_json::json!({ "name": name, "saves": saves.len(), "newest": saves.first().map(|s| s.file_name.clone()) }))
+                    .collect();
+                serde_json::json!({ "ok": true, "characters": list })
+            }
+            "open_outfit" => {
+                let Some(name) = args["character"].as_str() else { return failure("open_outfit needs character=NAME") };
+                let Some(saves) = self.characters.get(name) else {
+                    let names: Vec<&String> = self.characters.keys().collect();
+                    return failure(format!("no character {name:?} (the saves may not be read yet); there are {names:?}"));
+                };
+                let pick = match &args["save"] {
+                    serde_json::Value::Number(n) => n.as_u64().and_then(|i| saves.get(i as usize)),
+                    serde_json::Value::String(t) => saves.iter().find(|s| s.file_name.contains(t.as_str())),
+                    _ => saves.first(),
+                };
+                let Some(save) = pick else { return failure(format!("{name} has no such save ({} saves)", saves.len())) };
+                let (path, file) = (save.path.clone(), save.file_name.clone());
+                let outfit = Do::PreviewOutfit(path.clone(), save.header.player_sex.into(), is_beast(&save.header));
+                self.act(ctx, Do::Select(Selection::Save(path)));
+                self.act(ctx, outfit);
+                serde_json::json!({ "ok": true, "character": name, "save": file })
+            }
+            _ => {
+                let Some(paths) = self.paths().cloned() else { return failure("the game wasn't found; the preview reads its files") };
+                self.selection = Selection::Preview;
+                match self.preview.remote(cmd, args, &paths) {
+                    Ok(v) => v,
+                    Err(e) => failure(e),
+                }
+            }
+        }
+    }
+
+    /// Answer what came in on the control socket, and hand back the pictures of the window that were asked for.
+    fn control_tick(&mut self, ctx: &egui::Context) {
+        use crate::control::{failure, Request};
+        let calls = match &self.control {
+            Some(control) => control.poll(),
+            None => return,
+        };
+        let now = ctx.input(|i| i.time);
+        for call in calls {
+            match call.request {
+                Request::Ping => {
+                    let _ = call.reply.send(serde_json::json!({ "ok": true, "app": "arcanaeum", "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id() }));
+                }
+                Request::State => {
+                    let _ = call.reply.send(self.describe());
+                }
+                Request::Remote { cmd, args } => {
+                    let answer = self.remote(ctx, &cmd, &args);
+                    let _ = call.reply.send(answer);
+                }
+                Request::Snapshot { out } => {
+                    let id = self.next_snapshot;
+                    self.next_snapshot += 1;
+                    self.snapshots.push((id, out, call.reply, now));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(id)));
+                }
+            }
+        }
+        if self.snapshots.is_empty() {
+            return;
+        }
+        let arrived: Vec<(u64, std::sync::Arc<egui::ColorImage>)> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Screenshot { image, user_data, .. } => {
+                        let id = *user_data.data.as_ref()?.downcast_ref::<u64>()?;
+                        Some((id, image.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+        for (id, image) in arrived {
+            if let Some(at) = self.snapshots.iter().position(|(sid, ..)| *sid == id) {
+                let (_, out, reply, _) = self.snapshots.remove(at);
+                let [w, h] = image.size;
+                let rgba: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
+                let saved = out
+                    .parent()
+                    .map_or(Ok(()), |d| if d.as_os_str().is_empty() { Ok(()) } else { std::fs::create_dir_all(d) })
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| image::save_buffer(&out, &rgba, w as u32, h as u32, image::ColorType::Rgba8).map_err(|e| e.to_string()));
+                let _ = reply.send(match saved {
+                    Ok(()) => serde_json::json!({ "ok": true, "path": out, "size": [w, h] }),
+                    Err(e) => failure(format!("could not write {}: {e}", out.display())),
+                });
+            }
+        }
+        // A picture that never came back: say so rather than leave the client waiting.
+        let mut i = 0;
+        while i < self.snapshots.len() {
+            if now - self.snapshots[i].3 > 10.0 {
+                let (_, _, reply, _) = self.snapshots.remove(i);
+                let _ = reply.send(failure("the window gave no picture in 10 s"));
+            } else {
+                i += 1;
+            }
+        }
+        ctx.request_repaint_after_secs(0.05);
     }
 
     /// The chosen skin, falling back to `HOME_SKIN` (a saved name may no
@@ -340,6 +479,11 @@ impl App {
                                 let items = models.to_string_lossy().split(';').map(str::to_string).collect();
                                 self.selection = Selection::Preview;
                                 self.preview.show(items, std::env::var_os("ARCANAEUM_PREVIEW_BODY").is_some(), paths);
+                                // `ARCANAEUM_PREVIEW_BRUSH`: the brush on; its value `x,y` (fractions of the picture) puts the pointer there.
+                                if let Some(v) = std::env::var_os("ARCANAEUM_PREVIEW_BRUSH") {
+                                    let at = v.to_string_lossy().split_once(',').and_then(|(x, y)| Some([x.trim().parse().ok()?, y.trim().parse().ok()?]));
+                                    self.preview.show_brush(at);
+                                }
                             }
                             // `ARCANAEUM_PICKER`: a plugin whose armours the picker shows.
                             if let Some(plugin) = std::env::var_os("ARCANAEUM_PICKER") {
@@ -1474,6 +1618,7 @@ impl App {
             frame::edges(&ctx, radius, style.border);
         }
         self.take_screenshot(&ctx);
+        self.control_tick(&ctx);
     }
 }
 
