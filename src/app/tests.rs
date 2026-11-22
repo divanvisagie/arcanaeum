@@ -130,12 +130,17 @@ fn an_empty_folder_says_so_under_word_menus() {
         "Skins",
         "Skyrim",
         "Apply",
-        "Copy Report",
         "Load Order",
-        "No saves in this folder.",
+        "Model Preview",
+        "Characters",
     ] {
         assert!(screen.contains(text), "{text:?} not on screen:\n{screen}");
     }
+    // The characters and their sidebar belong to the Characters tab alone.
+    assert!(!screen.contains("No saves in this folder."), "{screen}");
+    click_text(&mut app, &ctx, "Characters");
+    let screen = frame(&mut app, &ctx);
+    assert!(screen.contains("No saves in this folder."), "{screen}");
 }
 
 /// A Steam library in a temp folder, with Skyrim's Proton prefix: Data
@@ -197,7 +202,7 @@ fn switching_a_plugin_waits_for_apply() {
     for text in [
         "Apply (1)",
         "1 change not applied",
-        "Load Order  (1 not applied)",
+        "Load Order (1)",
         "· not applied",
     ] {
         assert!(screen.contains(text), "{text:?} not on screen:\n{screen}");
@@ -414,20 +419,23 @@ fn tabs_switch_between_copies_of_the_game() {
     let ctx = egui::Context::default();
     let mut app = App::with_context(&ctx, config);
     let screen = settle(&mut app, &ctx);
-    assert!(screen.contains("Steam") && screen.contains("GOG"), "{screen}");
+    assert!(screen.contains("Steam"), "{screen}");
     assert_eq!(app.paths().map(|p| p.plugins_txt.clone()), Some(steam_plugins_txt.clone()));
 
     app.act(&ctx, Do::Switch("Mod.esp".into(), true));
+    // The drop-down lists both; choosing one is a click on its name.
+    click_text(&mut app, &ctx, "Steam");
     click_text(&mut app, &ctx, "GOG");
-    assert_eq!(app.config.shown, 0, "changes not applied keep the tab");
+    assert_eq!(app.config.shown, 0, "changes not applied keep the install");
 
     app.act(&ctx, Do::Revert);
+    click_text(&mut app, &ctx, "Steam");
     click_text(&mut app, &ctx, "GOG");
     settle(&mut app, &ctx);
     assert_eq!(app.config.shown, 1);
     assert_eq!(app.paths().map(|p| p.plugins_txt.clone()), Some(gog_plugins_txt));
 
-    let _ = frame_with(&mut app, &ctx, key(egui::Key::PageUp, egui::Modifiers::CTRL));
+    app.act(&ctx, Do::Install(TabAction::Show(0)));
     settle(&mut app, &ctx);
     assert_eq!(app.paths().map(|p| p.plugins_txt.clone()), Some(steam_plugins_txt));
 }

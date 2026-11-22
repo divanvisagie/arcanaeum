@@ -49,7 +49,7 @@ mechanics of adding one.
 | [0005](0005-read-the-game-through-skyplug-core.md) | Read and write the game's files through skyplug-core | Accepted |
 | [0006](0006-switch-plugins-then-apply.md) | Switch plugins in memory, write Plugins.txt on Apply | Proposed |
 | [0007](0007-find-a-game-outside-steam-through-settings.md) | Find a game outside Steam through a game folder and Wine prefix set in Settings | Accepted |
-| [0008](0008-a-tab-for-each-copy-of-the-game.md) | A tab for each copy of the game | Accepted |
+| [0008](0008-a-tab-for-each-copy-of-the-game.md) | A tab for each copy of the game | Superseded by [0049](0049-views-are-the-tabs-and-installs-a-drop-down.md) |
 | [0009](0009-preview-models-with-the-renderer-in-skyplug-core.md) | Preview models with the renderer in skyplug-core, on a worker of their own | Proposed |
 | [0010](0010-preview-a-characters-outfit-from-the-save.md) | Preview a character's outfit by reading what the save says is worn | Proposed |
 | [0011](0011-draw-either-body-and-let-a-save-choose-it.md) | Draw either body, and let a save's character choose it | Proposed |
@@ -62,6 +62,7 @@ mechanics of adding one.
 | [0018](0018-describe-an-item-by-what-the-game-says-about-it.md) | Describe an item by what the game says about it, and list weapons without drawing them | Accepted (weapons not drawn: superseded by ADR-0019) |
 | [0019](0019-draw-a-weapon-sheathed-on-its-skeleton-node.md) | Draw a weapon sheathed on its skeleton node | Accepted |
 | [0020](0020-draw-an-outfit-from-the-command-line-over-a-staging-folder.md) | Draw models and outfits from the command line, over a staging folder | Accepted |
+| [0049](0049-views-are-the-tabs-and-installs-a-drop-down.md) | The views are the tabs, and the installs are a drop-down | Accepted |
 
 ## Decision Relationship
 

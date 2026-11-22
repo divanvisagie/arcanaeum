@@ -1,6 +1,7 @@
-//! The window: Patina's frame and title bar, with a tab for each copy of the
-//! game (ADR-0008); a sidebar with the game's load order and the characters
-//! and their saves; the chosen one in the middle; a status bar. Plugins
+//! The window: Patina's frame and title bar, with a tab for each view (Characters, Model
+//! Preview, Load Order) and a drop-down for the copy of the game
+//! shown (ADR-0008, ADR-0049); the characters and their saves in a sidebar on
+//! the Characters tab only; the chosen view in the middle; a status bar. Plugins
 //! switched on or off wait for Apply (ADR-0006).
 
 use std::path::PathBuf;
@@ -37,6 +38,8 @@ const NOTICE_FOR: f64 = 3.0;
 #[derive(Debug, Clone, PartialEq)]
 enum Selection {
     LoadOrder,
+    /// The Characters tab with no save open yet.
+    Characters,
     /// The model preview (ADR-0009).
     Preview,
     Save(PathBuf),
@@ -53,10 +56,11 @@ enum Do {
     /// Fill Settings' folders in with Steam's copy of the game.
     FillFromSteam,
     SaveSettings,
-    Tab(TabAction),
-    /// Ask for a new name for this tab, from its right-click menu.
+    /// Show, add or remove an install, from the title bar's drop-down.
+    Install(TabAction),
+    /// Ask for a new name for this install, from the drop-down.
     Rename(usize),
-    /// Give the tab being renamed this name.
+    /// Give the install being renamed this name.
     RenameTo(String),
     CancelRename,
     Reload,
@@ -195,6 +199,8 @@ pub struct App {
     characters: Characters,
     unreadable: usize,
     selection: Selection,
+    /// The save the Characters tab last had open, which the tab comes back to.
+    last_save: Option<PathBuf>,
     analysis: Option<Analysis>,
     /// The open save's screenshot, shown top right of its details.
     save_image: Option<egui::TextureHandle>,
@@ -247,6 +253,7 @@ impl App {
             characters: Characters::new(),
             unreadable: 0,
             selection: Selection::LoadOrder,
+            last_save: None,
             analysis: None,
             save_image: None,
             pending: Pending::default(),
@@ -279,6 +286,7 @@ impl App {
     fn describe(&self) -> serde_json::Value {
         let view = match &self.selection {
             Selection::LoadOrder => "load order".to_string(),
+            Selection::Characters => "characters".to_string(),
             Selection::Preview => "model preview".to_string(),
             Selection::Save(path) => format!("save {}", path.display()),
         };
@@ -672,12 +680,40 @@ impl App {
         if apply.clicked() {
             actions.push(Do::Apply);
         }
-        let copy = ui
-            .add_enabled(self.report().is_some(), egui::Button::new("Copy Report"))
-            .on_hover_text("Copy the plugins shown and where to get them (Ctrl+Shift+C)");
-        if copy.clicked() {
-            actions.push(Do::CopyReport);
-        }
+        self.install_menu(ui, actions);
+    }
+
+    /// The drop-down that switches between the installs (a Steam copy, a GOG
+    /// copy), and adds, renames and removes them (ADR-0049).
+    fn install_menu(&self, ui: &mut egui::Ui, actions: &mut Vec<Do>) {
+        let shown = self.config.shown;
+        egui::ComboBox::from_id_salt("install")
+            .selected_text(self.config.install().name.as_str())
+            .show_ui(ui, |ui| {
+                for (i, install) in self.config.installs.iter().enumerate() {
+                    if ui.selectable_label(i == shown, install.name.as_str()).clicked() {
+                        actions.push(Do::Install(TabAction::Show(i)));
+                    }
+                }
+                ui.separator();
+                if ui.button("Rename…").clicked() {
+                    actions.push(Do::Rename(shown));
+                    ui.close();
+                }
+                if ui.button("New Install…").clicked() {
+                    actions.push(Do::Install(TabAction::New));
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(self.config.installs.len() > 1, egui::Button::new("Remove Install"))
+                    .clicked()
+                {
+                    actions.push(Do::Install(TabAction::Close(shown)));
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text("The copy of the game shown");
     }
 
     /// The report for what's shown: the load order, or the open save.
@@ -687,6 +723,7 @@ impl App {
                 .order_rows()
                 .map(|rows| analysis::report("Load order", &rows)),
             Selection::Preview => self.preview.report(),
+            Selection::Characters => None,
             Selection::Save(_) => {
                 let save = self.open_save()?;
                 let h = &save.save.header;
@@ -726,6 +763,7 @@ impl App {
         self.characters.clear();
         self.unreadable = 0;
         self.selection = Selection::LoadOrder;
+        self.last_save = None;
         self.analysis = None;
         self.save_image = None;
         self.preview.reset();
@@ -753,7 +791,7 @@ impl App {
                 self.settings = Some(Draft::of(self.config.install()));
             }
             TabAction::Close(_) if self.config.installs.len() == 1 => {
-                self.notify(ctx, "The last tab stays");
+                self.notify(ctx, "The last install stays");
             }
             TabAction::Close(i) => {
                 self.config.installs.remove(i);
@@ -856,7 +894,7 @@ impl App {
                     }
                 }
             }
-            Do::Tab(action) => self.tab(ctx, action),
+            Do::Install(action) => self.tab(ctx, action),
             Do::Rename(i) => {
                 if let Some(install) = self.config.installs.get(i) {
                     self.renaming = Some((i, install.name.clone()));
@@ -889,6 +927,9 @@ impl App {
             Do::Select(selection) => {
                 if let Selection::Save(path) = &selection {
                     self.loader.send(Command::OpenSave(path.clone()));
+                }
+                if let Selection::Save(path) = &selection {
+                    self.last_save = Some(path.clone());
                 }
                 self.selection = selection;
             }
@@ -966,33 +1007,6 @@ impl App {
 
     fn sidebar(&self, ui: &mut egui::Ui, actions: &mut Vec<Do>) {
         ui.add_space(6.0);
-        ui.heading("Game");
-        ui.add_space(4.0);
-        let label = match self.pending.len() {
-            0 => "Load Order".to_string(),
-            n => format!("Load Order  ({n} not applied)"),
-        };
-        let selected = self.selection == Selection::LoadOrder;
-        let width = ui.available_width();
-        let row = ui.add(
-            egui::Button::selectable(selected, label)
-                .min_size(egui::vec2(width, 0.0))
-                .truncate(),
-        );
-        if row.clicked() && !selected {
-            actions.push(Do::Select(Selection::LoadOrder));
-        }
-        let selected = self.selection == Selection::Preview;
-        let row = ui.add(
-            egui::Button::selectable(selected, "Model Preview")
-                .min_size(egui::vec2(width, 0.0))
-                .truncate(),
-        );
-        if row.clicked() && !selected {
-            actions.push(Do::Select(Selection::Preview));
-        }
-
-        ui.add_space(10.0);
         ui.heading("Characters");
         ui.add_space(4.0);
         if self.characters.is_empty() {
@@ -1011,7 +1025,7 @@ impl App {
         }
         let current = match &self.selection {
             Selection::Save(path) => Some(path),
-            Selection::LoadOrder | Selection::Preview => None,
+            Selection::LoadOrder | Selection::Characters | Selection::Preview => None,
         };
         egui::ScrollArea::vertical()
             .auto_shrink(false)
@@ -1456,7 +1470,7 @@ impl App {
         };
         let modal = egui::Modal::new(egui::Id::new("rename")).show(ctx, |ui| {
             ui.set_width(320.0);
-            ui.heading("Rename Tab");
+            ui.heading("Rename Install");
             ui.add_space(8.0);
             let edit = ui.add_sized(
                 egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
@@ -1549,16 +1563,20 @@ impl App {
             self.shortcuts(&ctx, &mut actions);
         }
         let mut output = Vec::new();
-        let titles: Vec<&str> = self.config.installs.iter().map(|i| i.name.as_str()).collect();
-        let shown = self.config.shown;
-        let mut tab = None;
-        let mut rename = None;
-        let mut tab_menu = |ui: &mut egui::Ui, i: usize| {
-            if ui.button("Rename…").clicked() {
-                rename = Some(i);
-                ui.close();
-            }
+        let titles = [
+            "Characters".to_string(),
+            "Model Preview".to_string(),
+            match self.pending.len() {
+                0 => "Load Order".to_string(),
+                n => format!("Load Order ({n})"),
+            },
+        ];
+        let shown = match self.selection {
+            Selection::Characters | Selection::Save(_) => 0,
+            Selection::Preview => 1,
+            Selection::LoadOrder => 2,
         };
+        let mut tab = None;
         if self.closing == Closing::No && self.settings.is_none() && self.renaming.is_none() {
             tab = tabs::keys(&ctx, titles.len(), shown);
         }
@@ -1577,16 +1595,26 @@ impl App {
                         actions.extend(menus.show(ui));
                         let strip = TabStrip::new(&titles, shown, &style)
                             .span(span)
-                            .new_hint("New Install (Ctrl+Shift+T)")
-                            .tab_menu(&mut tab_menu)
+                            .closable(false)
+                            .new_tab(false)
                             .show(ui);
                         tab = tab.or(strip);
                     },
                     |ui| self.output(ui, &mut output),
                 );
         });
-        actions.extend(tab.map(Do::Tab));
-        actions.extend(rename.map(Do::Rename));
+        match tab {
+            Some(TabAction::Show(i)) if i != shown => actions.push(Do::Select(match i {
+                0 => match &self.last_save {
+                    Some(path) => Selection::Save(path.clone()),
+                    None => Selection::Characters,
+                },
+                1 => Selection::Preview,
+                _ => Selection::LoadOrder,
+            })),
+            Some(TabAction::New) => actions.push(Do::Install(TabAction::New)),
+            _ => {}
+        }
         actions.append(&mut output);
 
         // The status bar holds both bottom corners.
@@ -1600,14 +1628,20 @@ impl App {
             )
             .show(ui, |ui| self.status_bar(ui));
 
-        egui::Panel::left("sidebar")
-            .default_size(280.0)
-            .resizable(true)
-            .show(ui, |ui| self.sidebar(ui, &mut actions));
+        // The characters and their saves belong to the Characters tab alone.
+        if matches!(self.selection, Selection::Characters | Selection::Save(_)) {
+            egui::Panel::left("sidebar")
+                .default_size(280.0)
+                .resizable(true)
+                .show(ui, |ui| self.sidebar(ui, &mut actions));
+        }
 
         egui::CentralPanel::default().show(ui, |ui| match self.selection {
             Selection::LoadOrder => self.load_order_view(ui, &mut actions),
             Selection::Preview => self.preview_view(ui),
+            Selection::Characters => {
+                ui.centered_and_justified(|ui| ui.weak("Pick a save from the list."));
+            }
             Selection::Save(_) => self.save_view(ui, &mut actions),
         });
 

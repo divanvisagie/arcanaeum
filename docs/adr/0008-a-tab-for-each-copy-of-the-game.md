@@ -4,7 +4,7 @@ Date: 2026-10-24
 
 ## Status
 
-Accepted
+Superseded by [ADR-0049](0049-views-are-the-tabs-and-installs-a-drop-down.md)
 
 ## Context
 
