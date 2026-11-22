@@ -63,6 +63,7 @@ mechanics of adding one.
 | [0019](0019-draw-a-weapon-sheathed-on-its-skeleton-node.md) | Draw a weapon sheathed on its skeleton node | Accepted |
 | [0020](0020-draw-an-outfit-from-the-command-line-over-a-staging-folder.md) | Draw models and outfits from the command line, over a staging folder | Accepted |
 | [0049](0049-views-are-the-tabs-and-installs-a-drop-down.md) | The views are the tabs, and the installs are a drop-down | Accepted |
+| [0050](0050-put-the-edited-meshes-in-an-archive.md) | Put the edited meshes in an archive named like the plugin | Accepted |
 
 ## Decision Relationship
 

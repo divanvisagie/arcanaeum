@@ -1884,7 +1884,7 @@ impl Preview {
         let mut write = false;
         let mut restore = false;
         egui::Window::new("Put the edits in the game").collapsible(false).resizable(true).default_width(580.0).show(ctx, |ui| {
-            ui.label(format!("Makes a mod, {}: the edited meshes as new files under meshes/Arcanaeum, and a plugin that points the armour addons using the originals at them. It loads last. Nothing the game has is changed; untick the plugin in the Load Order and the originals are used again.", crate::gameapply::PLUGIN));
+            ui.label(format!("Makes a mod, {}: the edited meshes as new files in one archive, {}, and a plugin that points the armour addons using the originals at them. It loads last. Nothing the game has is changed; untick the plugin in the Load Order and the originals are used again.", crate::gameapply::PLUGIN, crate::gameapply::ARCHIVE));
             ui.label("The editor always shows the game's own meshes, as if this mod were off, so your edits are against the originals and Reset goes back to them. After you change or reset edits, Update the mod.");
             ui.colored_label(egui::Color32::from_rgb(255, 200, 90), "It adds files to the game's Data folder: take a snapshot of the game first (make snapshot).");
             ui.separator();
@@ -1911,7 +1911,7 @@ impl Preview {
         });
         if write {
             match crate::gameapply::write(&paths.data_dir, &paths.plugins_txt, &dir, &plan) {
-                Ok(done) => self.notices.push(format!("Made {} with {} mesh file{}; it is switched on", crate::gameapply::PLUGIN, done.files.len(), if done.files.len() == 1 { "" } else { "s" })),
+                Ok(done) => self.notices.push(format!("Made {} and {} with {} mesh file{}; it is switched on", crate::gameapply::PLUGIN, crate::gameapply::ARCHIVE, done.meshes, if done.meshes == 1 { "" } else { "s" })),
                 Err(e) => self.notices.push(format!("Couldn't put the edits in the game: {e:#}")),
             }
             close = true;
@@ -2833,7 +2833,7 @@ impl Preview {
                     Some(w.files.len() + usize::from(w.plugin.is_some()))
                 } else if flag("confirm").unwrap_or(false) {
                     let w = crate::gameapply::write(&paths.data_dir, &paths.plugins_txt, &dir, &plan).map_err(|e| format!("{e:#}"))?;
-                    Some(w.files.len() + usize::from(w.plugin.is_some()))
+                    Some(usize::from(w.archive.is_some()) + usize::from(w.plugin.is_some()))
                 } else {
                     None
                 };
@@ -4205,19 +4205,21 @@ pub(crate) mod tests {
         let shape = skyplug_core::nif::parse(&original).unwrap().meshes[0].name.clone();
         crate::edits::write(&dir, "meshes/fixture/quad.nif", &json!({ "format": "arcanaeum-edits", "version": 1, "garments": [{ "model": "meshes/fixture/quad.nif", "shape": shape, "vertices": 4, "offsets": [[0, 0.0, 0.0, 3.0]] }] })).unwrap();
         let new_mesh = paths.data_dir.join("meshes/arcanaeum/fixture/quad.nif");
+        let archive = paths.data_dir.join(crate::gameapply::ARCHIVE);
+        let in_archive = |path: &str| skyplug_core::bsa::Archive::open(&archive).unwrap().read_path(path).unwrap();
         let plugin = paths.data_dir.join(crate::gameapply::PLUGIN);
         // Asking changes nothing.
         let r = preview.remote("install", &json!({"cmd": "install"}), &paths).unwrap();
         let addons = r["addons"].as_u64().unwrap();
         assert!(addons >= 1, "{r}");
         assert_eq!(r["files"][0]["path"], "meshes/arcanaeum/fixture/quad.nif");
-        assert!(!new_mesh.exists() && !plugin.exists());
-        // Confirming makes the mod: the new mesh, the plugin, and the plugin switched on last.
+        assert!(!archive.exists() && !plugin.exists());
+        // Confirming makes the mod: the archive with the new mesh, the plugin, and the plugin switched on last.
         let r = preview.remote("install", &json!({"cmd": "install", "confirm": true}), &paths).unwrap();
         assert_eq!(r["wrote"], 2, "{r}");
-        assert!(new_mesh.is_file() && plugin.is_file());
+        assert!(archive.is_file() && plugin.is_file() && !new_mesh.exists(), "the mesh is in the archive, not loose");
         assert_eq!(std::fs::read(&quad).unwrap(), original, "the game's own mesh is not touched");
-        let moved = skyplug_core::nif::parse(&std::fs::read(&new_mesh).unwrap()).unwrap().meshes[0].positions[0];
+        let moved = skyplug_core::nif::parse(&in_archive("meshes/arcanaeum/fixture/quad.nif").expect("the mesh is in the archive")).unwrap().meshes[0].positions[0];
         let was = skyplug_core::nif::parse(&original).unwrap().meshes[0].positions[0];
         assert!((moved[2] - was[2] - 3.0).abs() < 1e-4, "the edited copy has the point moved: {moved:?} from {was:?}");
         let order = std::fs::read_to_string(&paths.plugins_txt).unwrap();
@@ -4238,10 +4240,10 @@ pub(crate) mod tests {
         let off = ArmourCatalog::for_game(&paths).unwrap();
         let models: Vec<String> = off.armours_in("Fixture.esp", None).unwrap().iter().flat_map(|a| a.female.models.clone()).collect();
         assert!(!models.iter().any(|m| m.contains("arcanaeum")), "{models:?}");
-        // Removing the mod deletes the plugin, the mesh and the folders it made.
+        // Removing the mod deletes the plugin and the archive.
         let r = preview.remote("uninstall", &json!({"cmd": "uninstall"}), &paths).unwrap();
         assert_eq!(r["removed"], 2);
-        assert!(!new_mesh.exists() && !plugin.exists() && !paths.data_dir.join("meshes/arcanaeum").exists());
+        assert!(!archive.exists() && !plugin.exists() && !paths.data_dir.join("meshes/arcanaeum").exists());
         assert!(paths.data_dir.join("meshes").is_dir() && quad.is_file());
     }
 

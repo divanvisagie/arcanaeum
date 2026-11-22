@@ -1,7 +1,8 @@
-//! Putting saved edits in the game as a mod (ADR-0044, which replaces ADR-0043's way of overwriting files).
+//! Putting saved edits in the game as a mod (ADR-0044, which replaces ADR-0043's way of overwriting files; the meshes go in an archive,
+//! ADR-0050).
 //!
-//! Nothing the game already has is touched. The edited meshes are written as new files under `Data/meshes/Arcanaeum/…` (the original
-//! path, with that folder in front), and a small plugin, [`PLUGIN`], overrides the armour addons that use the original models so they
+//! Nothing the game already has is touched. The edited meshes are written as new files at `meshes/Arcanaeum/…` (the original
+//! path, with that folder in front) inside one archive, [`ARCHIVE`], beside the plugin so the game loads it with the plugin, and a small plugin, [`PLUGIN`], overrides the armour addons that use the original models so they
 //! use the new ones. It loads last, so it wins. Untick it in the Load Order and the game uses the originals again; the new meshes are
 //! never used without it, so they can stay where they are. [`restore`] takes it all away.
 //!
@@ -20,6 +21,9 @@ use skyplug_core::nif::{self, Skeleton};
 
 /// The plugin that points the armour addons at the edited meshes.
 pub const PLUGIN: &str = "Arcanaeum Edits.esp";
+
+/// The archive the edited meshes are in: named like [`PLUGIN`], so the game loads it when the plugin is on and not otherwise.
+pub const ARCHIVE: &str = "Arcanaeum Edits.bsa";
 
 /// The folder (under `meshes/`) the edited meshes go in.
 const FOLDER: &str = "arcanaeum";
@@ -197,7 +201,11 @@ fn put(root: &Path, path: &str, bytes: &[u8]) -> Result<PathBuf> {
 /// What [`write`] did.
 #[derive(Debug, Clone, Default)]
 pub struct Written {
+    /// Loose files (when staged).
     pub files: Vec<PathBuf>,
+    /// The archive of the meshes (when made in the game) and how many meshes are in it.
+    pub archive: Option<PathBuf>,
+    pub meshes: usize,
     pub plugin: Option<PathBuf>,
 }
 
@@ -207,6 +215,7 @@ pub fn stage(stage: &Path, plan: &Plan) -> Result<Written> {
     let mut done = Written::default();
     for file in &plan.files {
         done.files.push(put(stage, &file.path, &file.bytes)?);
+        done.meshes += 1;
     }
     if !plan.plugin.is_empty() {
         done.plugin = Some(put(stage, PLUGIN, &plan.plugin)?);
@@ -214,36 +223,39 @@ pub fn stage(stage: &Path, plan: &Plan) -> Result<Written> {
     Ok(done)
 }
 
-/// Make the mod in the game: the meshes under `meshes/Arcanaeum`, the plugin in `Data`, the plugin switched on last in `Plugins.txt`, and a
-/// record of it all so [`restore`] can take it away. Nothing the game had is changed.
+/// Make the mod in the game: the meshes in one archive in `Data`, the plugin beside it, the plugin switched on last in `Plugins.txt`, and a
+/// record of it all so [`restore`] can take it away. Nothing the game had is changed. The archive is written whole each time, so a mesh
+/// of an edit that was reset is gone from it; the loose meshes of the first version of the mod (ADR-0044) are taken away.
 pub fn write(data_dir: &Path, plugins_txt: &Path, dir: &Path, plan: &Plan) -> Result<Written> {
     if plan.plugin.is_empty() {
         bail!("no armour addon uses an edited model: there is nothing to put in the game");
     }
     let mut done = Written::default();
-    let mut recorded = Vec::new();
-    // Meshes the last version of the mod made and this one does not (an edit was reset) are taken away, so none is left behind that
-    // [`restore`] would not know about.
     if let Some(old) = read_record(dir) {
-        for f in old["files"].as_array().cloned().unwrap_or_default() {
-            let Some(path) = f["path"].as_str() else { continue };
-            if !plan.files.iter().any(|n| n.path == path) {
-                remove_file_and_empty_folders(data_dir, path);
-            }
-        }
+        remove_loose_meshes(data_dir, &old);
     }
-    for file in &plan.files {
-        let target = put(data_dir, &file.path, &file.bytes)?;
-        recorded.push(serde_json::json!({ "path": file.path, "moved": file.moved }));
-        done.files.push(target);
-    }
+    let files: Vec<(String, Vec<u8>)> = plan.files.iter().map(|f| (f.path.clone(), f.bytes.clone())).collect();
+    let archive = data_dir.join(ARCHIVE);
+    skyplug_core::bsa::write_archive(&archive, &files)?;
+    done.meshes = files.len();
+    done.archive = Some(archive);
     done.plugin = Some(put(data_dir, PLUGIN, &plan.plugin)?);
     // The plugin is enabled where it is added (last) or, if the user already has it in the list, where they put it.
     skyplug_core::plugins::set_plugin_enabled(plugins_txt, PLUGIN, true)?;
+    let recorded: Vec<_> = plan.files.iter().map(|f| serde_json::json!({ "path": f.path, "moved": f.moved })).collect();
     std::fs::create_dir_all(dir)?;
-    let json = serde_json::json!({ "format": "arcanaeum-applied", "version": 2, "plugin": PLUGIN, "addons": plan.addons, "files": recorded });
+    let json = serde_json::json!({ "format": "arcanaeum-applied", "version": 3, "plugin": PLUGIN, "archive": ARCHIVE, "addons": plan.addons, "files": recorded });
     std::fs::write(record_file(dir), serde_json::to_string_pretty(&json)?).context("writing the record of what was put in the game")?;
     Ok(done)
+}
+
+/// The loose meshes a version 2 record says were written (before the archive), deleted with the folders that leaves empty.
+fn remove_loose_meshes(data_dir: &Path, record: &serde_json::Value) -> usize {
+    if record["version"] != 2 {
+        return 0;
+    }
+    let paths = record["files"].as_array().cloned().unwrap_or_default();
+    paths.iter().filter_map(|f| f["path"].as_str()).filter(|p| remove_file_and_empty_folders(data_dir, p)).count()
 }
 
 /// Delete a game path's file under `data_dir` and the folders that leaves empty, from the deepest up (never `meshes` itself).
@@ -262,7 +274,8 @@ fn remove_file_and_empty_folders(data_dir: &Path, path: &str) -> bool {
 
 fn read_record(dir: &Path) -> Option<serde_json::Value> {
     let json: serde_json::Value = std::fs::read_to_string(record_file(dir)).ok().and_then(|t| serde_json::from_str(&t).ok())?;
-    (json["format"] == "arcanaeum-applied" && json["version"] == 2).then_some(json)
+    // Version 2 wrote loose meshes; version 3 writes an archive. Both can be taken away.
+    (json["format"] == "arcanaeum-applied" && (json["version"] == 2 || json["version"] == 3)).then_some(json)
 }
 
 /// What the mod holds now: `(game path, moved points)` of each mesh it wrote, and the addons it overrides.
@@ -272,22 +285,18 @@ pub fn applied(dir: &Path) -> (Vec<(String, usize)>, usize) {
     (files, r["addons"].as_u64().unwrap_or(0) as usize)
 }
 
-/// Take the mod away: the plugin is switched off in `Plugins.txt` and deleted, and the meshes it wrote and the folders left empty by that are
-/// deleted. Returns how many files were deleted.
+/// Take the mod away: the plugin is switched off in `Plugins.txt` and deleted, and so are the archive and, for a mod made by version 2, its
+/// loose meshes and the folders left empty by that. Returns how many files were deleted.
 pub fn restore(data_dir: &Path, plugins_txt: &Path, dir: &Path) -> Result<usize> {
     let Some(record) = read_record(dir) else { return Ok(0) };
     let mut count = 0;
     skyplug_core::plugins::set_plugin_enabled(plugins_txt, PLUGIN, false)?;
-    let plugin = data_target(data_dir, PLUGIN);
-    if std::fs::remove_file(&plugin).is_ok() {
-        count += 1;
-    }
-    for f in record["files"].as_array().cloned().unwrap_or_default() {
-        let Some(path) = f["path"].as_str() else { continue };
-        if remove_file_and_empty_folders(data_dir, path) {
+    for name in [PLUGIN, ARCHIVE] {
+        if std::fs::remove_file(data_target(data_dir, name)).is_ok() {
             count += 1;
         }
     }
+    count += remove_loose_meshes(data_dir, &record);
     let _ = std::fs::remove_file(record_file(dir));
     Ok(count)
 }
@@ -314,21 +323,35 @@ mod tests {
     }
 
     #[test]
-    fn updating_the_mod_takes_away_the_meshes_it_no_longer_has() {
+    fn updating_the_mod_rewrites_the_archive_and_takes_away_what_version_two_wrote_loose() {
         let paths = fixture_install("gameapply_update");
         let (data, dir) = (paths.data_dir.clone(), crate::edits::dir(&paths.data_dir));
-        let file = |name: &str| PlannedFile { from: format!("meshes/{name}.nif"), path: format!("meshes/arcanaeum/{name}.nif"), model: format!("meshes/{name}.nif"), shapes: 1, moved: 1, bytes: vec![1, 2, 3] };
+        let file = |name: &str| PlannedFile { from: format!("meshes/{name}.nif"), path: format!("meshes/arcanaeum/{name}.nif"), model: format!("meshes/{name}.nif"), shapes: 1, moved: 1, bytes: name.as_bytes().to_vec() };
         let plan = |names: &[&str]| Plan { files: names.iter().map(|n| file(n)).collect(), plugin: vec![9; 8], addons: 1, warnings: Vec::new() };
+        let listed = || {
+            let a = skyplug_core::bsa::Archive::open(data.join(ARCHIVE)).unwrap();
+            let mut names: Vec<String> = a.entries().iter().map(|e| e.path.clone()).collect();
+            names.sort();
+            names
+        };
+        // A mod made by the first version: loose meshes and a version 2 record.
+        for name in ["old/loose"] {
+            let loose = data.join(format!("meshes/arcanaeum/{name}.nif"));
+            std::fs::create_dir_all(loose.parent().unwrap()).unwrap();
+            std::fs::write(&loose, b"x").unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(record_file(&dir), r#"{"format":"arcanaeum-applied","version":2,"files":[{"path":"meshes/arcanaeum/old/loose.nif","moved":1}]}"#).unwrap();
         write(&data, &paths.plugins_txt, &dir, &plan(&["a/one", "b/two"])).unwrap();
-        assert!(data.join("meshes/arcanaeum/a/one.nif").is_file() && data.join("meshes/arcanaeum/b/two.nif").is_file());
+        assert!(!data.join("meshes/arcanaeum").exists(), "the loose meshes of version 2 are gone");
+        assert_eq!(listed().len(), 2);
         // An edit was reset: the next version has only the second mesh.
         write(&data, &paths.plugins_txt, &dir, &plan(&["b/two"])).unwrap();
-        assert!(!data.join("meshes/arcanaeum/a").exists(), "the first mesh and its folder are gone");
-        assert!(data.join("meshes/arcanaeum/b/two.nif").is_file());
+        assert_eq!(listed(), vec!["meshes\\arcanaeum\\b\\two.nif".to_string()]);
         assert_eq!(applied(&dir).0.len(), 1);
         // Removing the mod leaves nothing of it.
         restore(&data, &paths.plugins_txt, &dir).unwrap();
-        assert!(!data.join("meshes/arcanaeum").exists() && !data.join(PLUGIN).exists());
+        assert!(!data.join(ARCHIVE).exists() && !data.join(PLUGIN).exists());
     }
 
     #[test]

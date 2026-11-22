@@ -4,7 +4,7 @@ Date: 2026-11-21
 
 ## Status
 
-Accepted and built. It replaces ADR-0043's way of overwriting the game's mesh files; the conversion of an edit into a mesh file (ADR-0043) is unchanged.
+Accepted. The loose meshes are replaced by an archive in [ADR-0050](0050-put-the-edited-meshes-in-an-archive.md); the plugin and the rest stand. Built; it replaces ADR-0043's way of overwriting the game's mesh files; the conversion of an edit into a mesh file (ADR-0043) is unchanged.
 
 ## Context
 
