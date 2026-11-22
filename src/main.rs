@@ -15,6 +15,7 @@ mod gameapply;
 mod features;
 mod game;
 mod gpu;
+mod groups;
 mod hair;
 #[cfg(target_os = "linux")]
 mod launch;

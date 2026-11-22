@@ -912,6 +912,11 @@ pub struct Preview {
     /// How the item list is ordered, and the text its names are filtered by (the list only; nothing is removed).
     item_sort: ItemSort,
     item_filter: String,
+    /// Items ticked with Ctrl-click besides the selected one, to make a group of (ADR-0051).
+    multi: HashSet<String>,
+    /// The saved groups, and the window that makes or changes one.
+    groups: Vec<crate::groups::Group>,
+    group_draft: Option<crate::groups::Draft>,
     wrap_cache: Option<WrapView>,
     /// The thread that measures and fits (ADR-0031): jobs go to it, results come back, and `fit_id` numbers the measurings.
     fit_jobs: Sender<fitjob::Job>,
@@ -1037,6 +1042,9 @@ impl Preview {
             over: HashSet::new(),
             item_sort: ItemSort::Slot,
             item_filter: String::new(),
+            multi: HashSet::new(),
+            groups: Vec::new(),
+            group_draft: None,
             move_tool: false,
             scale_tool: false,
             gizmo_drag: None,
@@ -1327,6 +1335,7 @@ impl Preview {
         if self.edits_dir.is_none() {
             crate::edits::migrate(&edits_dir); // once: files from before edits were kept per model
         }
+        self.groups = crate::groups::read(&edits_dir);
         self.edits_dir = Some(edits_dir);
         self.id += 1;
         self.loading = true;
@@ -1429,6 +1438,7 @@ impl Preview {
 
         self.picker_ui(ui.ctx(), paths, colours);
         self.install_ui(ui.ctx(), paths);
+        self.group_ui(ui.ctx());
         self.hair.ui(ui.ctx(), paths, colours);
         ui.add_space(6.0);
         ui.heading("Model Preview");
@@ -1667,7 +1677,7 @@ impl Preview {
         }
 
         egui::Panel::right("preview-report")
-            .default_size(380.0)
+            .default_size(460.0)
             .resizable(true)
             .show(ui, |ui| {
                 // Nothing here is for selecting text (Copy Report has it): labels that took clicks
@@ -1935,6 +1945,7 @@ impl Preview {
         let edited = self.edited_items();
         let mut reset_all = false;
         let mut open_install = false;
+        let mut open_group = false;
         let mut reset_one: Option<String> = None;
         let mut collide_toggle: Option<String> = None;
         let mut over_toggle: Option<String> = None;
@@ -1945,6 +1956,10 @@ impl Preview {
                 if ui.add_enabled(!edited.is_empty(), egui::Button::new("Reset edits")).on_hover_text("Put every edited item back as it was loaded. It can be undone.").clicked() {
                     reset_all = true;
                 }
+                let pieces = self.group_candidates();
+                if ui.add_enabled(pieces.len() > 1, egui::Button::new("Group…")).on_hover_text("Make one new armour of the armours ticked with Ctrl-click (and the selected one): worn as all of them together. Needs two or more armours.").clicked() {
+                    open_group = true;
+                }
                 if ui.button("Put in game…").on_hover_text("Make a mod of the saved edits: new meshes and a plugin you can untick in the Load Order. Asks first.").clicked() {
                     open_install = true;
                 }
@@ -1952,6 +1967,9 @@ impl Preview {
         });
         if open_install {
             self.start_install_plan(paths, ui.ctx());
+        }
+        if open_group {
+            self.open_group();
         }
         let mut remove = None;
         let mut toggled = false;
@@ -1987,9 +2005,29 @@ impl Preview {
         });
         let (error, warn) = (ui.visuals().error_fg_color, ui.visuals().warn_fg_color);
         let mut select = None;
+        let mut tick: Option<String> = None;
+        let mut edit_group: Option<usize> = None;
         egui::ScrollArea::vertical().id_salt("preview-items").auto_shrink([false, false]).show(ui, |ui| {
             // Rows touch, so the stripes read as a table.
             ui.spacing_mut().item_spacing.y = 0.0;
+            // The groups made so far (ADR-0051), above the items, so they are not lost below a long list.
+            if !self.groups.is_empty() {
+                ui.strong(format!("Groups ({})", self.groups.len()));
+                for (gi, g) in self.groups.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(&g.name);
+                        ui.weak(format!("{} pieces, slot {}", g.pieces.len(), crate::groups::slot_text(g.slots())));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Change").on_hover_text("Change this group or remove it").clicked() {
+                                edit_group = Some(gi);
+                            }
+                        });
+                    });
+                }
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(2.0);
+            }
             if order.is_empty() && !rows.is_empty() {
                 ui.weak("No item matches the filter.");
             }
@@ -2001,9 +2039,14 @@ impl Preview {
                 // Registered before the row's own widgets, so their clicks win over the row's.
                 let response = ui.interact(rect, ui.id().with(("item", i, n)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                 if response.clicked() {
-                    select = Some(item.path.clone());
+                    // Ctrl-click ticks an item for a group; a plain click selects it alone.
+                    if ui.input(|i| i.modifiers.command) && self.selected.is_some() {
+                        tick = Some(item.path.clone());
+                    } else {
+                        select = Some(item.path.clone());
+                    }
                 }
-                let selected = self.selected.as_deref() == Some(item.path.as_str());
+                let selected = self.selected.as_deref() == Some(item.path.as_str()) || self.multi.contains(&item.path);
                 let fill = if selected {
                     ui.visuals().selection.bg_fill
                 } else if response.hovered() {
@@ -2075,8 +2118,17 @@ impl Preview {
                 });
             }
         });
+        if let Some(gi) = edit_group {
+            self.group_draft = Some(crate::groups::Draft::of(gi, &self.groups[gi]));
+        }
         if select.is_some() {
             self.selected = select;
+            self.multi.clear();
+        }
+        if let Some(path) = tick {
+            if !self.multi.remove(&path) && self.selected.as_deref() != Some(path.as_str()) {
+                self.multi.insert(path);
+            }
         }
         if clear {
             self.clear(paths);
@@ -2113,6 +2165,78 @@ impl Preview {
         } else if toggled {
             // Nothing to read again: the next frame leaves the item out.
             ui.ctx().request_repaint();
+        }
+    }
+
+    /// The armours the list has picked for a group: the selected item's and the ticked ones', each once, the selected one first (the
+    /// group's record is copied from the first). Weapons and models added as files are not armours.
+    fn group_candidates(&self) -> Vec<crate::groups::Piece> {
+        let mut picked: HashSet<&str> = self.multi.iter().map(String::as_str).collect();
+        picked.extend(self.selected.as_deref());
+        let mut out: Vec<(crate::groups::Piece, bool)> = Vec::new();
+        for item in self.items.iter().flat_map(|p| p.items(self.sex)) {
+            let Some(origin) = item.origin.as_ref().filter(|o| o.weapon.is_none() && picked.contains(item.path.as_str())) else { continue };
+            let first = self.selected.as_deref() == Some(item.path.as_str());
+            match out.iter_mut().find(|(p, _)| p.plugin.eq_ignore_ascii_case(&origin.defined_in) && p.id == origin.form_id) {
+                Some((p, f)) => {
+                    p.slots |= item.slots;
+                    *f |= first;
+                }
+                None => out.push((
+                    crate::groups::Piece {
+                        plugin: origin.defined_in.clone(),
+                        id: origin.form_id,
+                        name: item.name.clone().unwrap_or_else(|| origin.editor_id.clone()),
+                        slots: item.slots,
+                        value: origin.stats.value,
+                        weight: origin.stats.weight,
+                        rating: origin.stats.rating,
+                    },
+                    first,
+                )),
+            }
+        }
+        out.sort_by_key(|(_, first)| !*first);
+        out.into_iter().map(|(p, _)| p).collect()
+    }
+
+    /// Open the window for a group of the armours picked.
+    fn open_group(&mut self) {
+        match crate::groups::Draft::new(self.group_candidates(), &self.groups) {
+            Ok(draft) => self.group_draft = Some(draft),
+            Err(e) => self.notices.push(e),
+        }
+    }
+
+    /// The group window, while it is open.
+    fn group_ui(&mut self, ctx: &egui::Context) {
+        let Some(draft) = &mut self.group_draft else { return };
+        if let Some(outcome) = crate::groups::window(ctx, draft, &self.groups) {
+            self.apply_group_outcome(outcome);
+        }
+    }
+
+    /// What the group window asked for: save the group (new or changed), remove one, or nothing.
+    fn apply_group_outcome(&mut self, outcome: crate::groups::Outcome) {
+        use crate::groups::Outcome;
+        let index = self.group_draft.as_ref().and_then(|d| d.index);
+        self.group_draft = None;
+        match outcome {
+            Outcome::Cancel => return,
+            Outcome::Save(group) => match index {
+                Some(i) if i < self.groups.len() => self.groups[i] = group,
+                _ => self.groups.push(group),
+            },
+            Outcome::Remove(i) => {
+                if i < self.groups.len() {
+                    self.groups.remove(i);
+                }
+            }
+        }
+        if let Some(dir) = &self.edits_dir {
+            if let Err(e) = crate::groups::write(dir, &self.groups) {
+                self.notices.push(format!("The groups could not be saved: {e}"));
+            }
         }
     }
 
@@ -2687,6 +2811,45 @@ impl Preview {
         let flag = |k: &str| args[k].as_bool();
         let text = |k: &str| args[k].as_str();
         match cmd {
+            "groups" => {
+                let list: Vec<serde_json::Value> = self.groups.iter().map(|g| json!({
+                    "name": g.name, "editor_id": g.editor_id, "id": format!("{:X}", g.object_id), "slots": crate::groups::slot_text(g.slots()),
+                    "pieces": g.pieces.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), "value": g.value(), "weight": g.weight(), "rating": g.rating(),
+                })).collect();
+                Ok(json!({ "ok": true, "groups": list, "window": self.group_draft.is_some() }))
+            }
+            "group" => {
+                // items=a,b,c picks them as the list would (the first selected, the others ticked) and opens the window; name= names it;
+                // save=true saves it as it stands, as the Save button would.
+                let query = text("items").ok_or("group needs items=A,B,...")?;
+                let mut paths = Vec::new();
+                for q in query.split(',').map(str::trim).filter(|q| !q.is_empty()) {
+                    paths.push(self.find_item(q)?);
+                }
+                let (first, rest) = paths.split_first().ok_or("group needs items=A,B,...")?;
+                self.selected = Some(first.clone());
+                self.multi = rest.iter().cloned().collect();
+                self.open_group();
+                let draft = self.group_draft.as_mut().ok_or("the group window did not open (are the pieces armours?)")?;
+                if let Some(name) = text("name") {
+                    draft.group.name = name.to_string();
+                    if !draft.editor_id_by_hand {
+                        draft.group.editor_id = crate::groups::editor_id_for(name);
+                    }
+                }
+                if flag("save").unwrap_or(false) {
+                    let group = draft.finish(&self.groups)?;
+                    self.apply_group_outcome(crate::groups::Outcome::Save(group));
+                }
+                Ok(json!({ "ok": true, "window": self.group_draft.is_some(), "groups": self.groups.len() }))
+            }
+            "ungroup" => {
+                let name = text("name").ok_or("ungroup needs name=NAME")?;
+                let i = self.groups.iter().position(|g| g.name.eq_ignore_ascii_case(name) || g.editor_id.eq_ignore_ascii_case(name)).ok_or_else(|| format!("no group {name:?}"))?;
+                self.group_draft = None;
+                self.apply_group_outcome(crate::groups::Outcome::Remove(i));
+                Ok(json!({ "ok": true, "groups": self.groups.len() }))
+            }
             "select" => {
                 let path = self.find_item(text("item").ok_or("select needs item=NAME")?)?;
                 self.selected = Some(path.clone());
