@@ -1844,7 +1844,8 @@ impl Preview {
         let skeleton = if pose { render::load_skeleton_for(&resolver, sex) } else { None };
         // The armours as the other plugins leave them: without the plugin this makes, which overrides them (the editor's own view too).
         let catalog = crate::gameapply::armour_catalog(paths).map_err(|e| format!("{e:#}"))?;
-        Ok(crate::gameapply::plan(&crate::edits::dir(&paths.data_dir), &resolver, skeleton.as_ref(), &catalog))
+        let dir = crate::edits::dir(&paths.data_dir);
+        Ok(crate::gameapply::plan(&dir, &resolver, skeleton.as_ref(), &catalog, &crate::groups::read(&dir)))
     }
 
     /// Start working out what to write, on another thread; the window opens when it is done.
@@ -1890,38 +1891,58 @@ impl Preview {
         let Some(plan) = self.install.clone() else { return };
         let dir = crate::edits::dir(&paths.data_dir);
         let (applied, applied_addons) = crate::gameapply::applied(&dir);
+        let applied_groups = crate::gameapply::applied_groups(&dir);
+        let in_game = !applied.is_empty() || applied_groups > 0;
+        let something = !plan.files.is_empty() || plan.groups > 0;
+        let group_names: Vec<String> = self.groups.iter().map(|g| g.name.clone()).collect();
         let mut close = false;
         let mut write = false;
         let mut restore = false;
         egui::Window::new("Put the edits in the game").collapsible(false).resizable(true).default_width(580.0).show(ctx, |ui| {
             ui.label(format!("Makes a mod, {}: the edited meshes as new files in one archive, {}, and a plugin that points the armour addons using the originals at them. It loads last. Nothing the game has is changed; untick the plugin in the Load Order and the originals are used again.", crate::gameapply::PLUGIN, crate::gameapply::ARCHIVE));
+            ui.label(format!("The groups you made are written to a second plugin, {}: each is a new armour in the game, worn as all its pieces.", crate::groups::PLUGIN));
             ui.label("The editor always shows the game's own meshes, as if this mod were off, so your edits are against the originals and Reset goes back to them. After you change or reset edits, Update the mod.");
             ui.colored_label(egui::Color32::from_rgb(255, 200, 90), "It adds files to the game's Data folder: snapshot the game first: in the install's folder (/tank/games/gog for GOG), make snapshot before-<what>.");
             ui.separator();
-            if plan.files.is_empty() {
-                ui.label("Nothing to put in the game: no saved edit has an armour addon that uses its model.");
+            if !something {
+                ui.label("Nothing to put in the game: no saved edit has an armour addon that uses its model, and there are no groups.");
+            } else if plan.files.is_empty() {
+                ui.label("No saved edit has an armour addon that uses its model.");
             } else {
                 ui.label(format!("{} armour addon{} will use the edited meshes. Every item that uses one of these models changes, at both body weights where a _0 file exists.", plan.addons, if plan.addons == 1 { "" } else { "s" }));
             }
             for file in &plan.files {
                 ui.label(format!("{}  ({} points of {} shape{})", file.path, file.moved, file.shapes, if file.shapes == 1 { "" } else { "s" }));
             }
+            if plan.groups > 0 {
+                ui.label(format!("{} group{} will be new armours: {}.", plan.groups, if plan.groups == 1 { "" } else { "s" }, group_names.join(", ")));
+                ui.weak("A save that holds one of these items needs the plugin: with it unticked or removed, the item is missing from that save.");
+            }
             for w in &plan.warnings {
                 ui.colored_label(ui.visuals().warn_fg_color, w);
             }
-            if !applied.is_empty() {
+            if in_game {
                 ui.separator();
-                ui.label(format!("The mod is in the game now: {} mesh file{}, {applied_addons} armour addons.", applied.len(), if applied.len() == 1 { "" } else { "s" }));
+                ui.label(format!("The mod is in the game now: {} mesh file{}, {applied_addons} armour addons, {applied_groups} group{}.", applied.len(), if applied.len() == 1 { "" } else { "s" }, if applied_groups == 1 { "" } else { "s" }));
             }
             ui.horizontal(|ui| {
-                write = ui.add_enabled(!plan.files.is_empty(), egui::Button::new(if applied.is_empty() { "Make the mod" } else { "Update the mod" })).clicked();
-                restore = ui.add_enabled(!applied.is_empty(), egui::Button::new("Remove the mod")).on_hover_text("Delete the plugin and the meshes it made, and switch it off. To only switch it off, untick it in the Load Order.").clicked();
+                write = ui.add_enabled(something, egui::Button::new(if !in_game { "Make the mod" } else { "Update the mod" })).clicked();
+                restore = ui.add_enabled(in_game, egui::Button::new("Remove the mod")).on_hover_text("Delete the plugin and the meshes it made, and switch it off. To only switch it off, untick it in the Load Order.").clicked();
                 close = ui.button("Close").clicked();
             });
         });
         if write {
             match crate::gameapply::write(&paths.data_dir, &paths.plugins_txt, &dir, &plan) {
-                Ok(done) => self.notices.push(format!("Made {} and {} with {} mesh file{}; it is switched on", crate::gameapply::PLUGIN, crate::gameapply::ARCHIVE, done.meshes, if done.meshes == 1 { "" } else { "s" })),
+                Ok(done) => {
+                    let mut made = Vec::new();
+                    if done.plugin.is_some() {
+                        made.push(format!("{} and {} with {} mesh file{}", crate::gameapply::PLUGIN, crate::gameapply::ARCHIVE, done.meshes, if done.meshes == 1 { "" } else { "s" }));
+                    }
+                    if done.groups_plugin.is_some() {
+                        made.push(format!("{} with {} group{}", crate::groups::PLUGIN, plan.groups, if plan.groups == 1 { "" } else { "s" }));
+                    }
+                    self.notices.push(format!("Made {}; switched on", made.join(" and ")));
+                }
                 Err(e) => self.notices.push(format!("Couldn't put the edits in the game: {e:#}")),
             }
             close = true;
@@ -2993,14 +3014,14 @@ impl Preview {
                 let files: Vec<serde_json::Value> = plan.files.iter().map(|f| json!({ "path": f.path, "from": f.from, "moved": f.moved, "shapes": f.shapes })).collect();
                 let wrote = if let Some(folder) = text("stage") {
                     let w = crate::gameapply::stage(Path::new(folder), &plan).map_err(|e| format!("{e:#}"))?;
-                    Some(w.files.len() + usize::from(w.plugin.is_some()))
+                    Some(w.files.len() + usize::from(w.plugin.is_some()) + usize::from(w.groups_plugin.is_some()))
                 } else if flag("confirm").unwrap_or(false) {
                     let w = crate::gameapply::write(&paths.data_dir, &paths.plugins_txt, &dir, &plan).map_err(|e| format!("{e:#}"))?;
-                    Some(usize::from(w.archive.is_some()) + usize::from(w.plugin.is_some()))
+                    Some(usize::from(w.archive.is_some()) + usize::from(w.plugin.is_some()) + usize::from(w.groups_plugin.is_some()))
                 } else {
                     None
                 };
-                Ok(json!({ "ok": true, "plugin": crate::gameapply::PLUGIN, "addons": plan.addons, "files": files, "warnings": plan.warnings, "wrote": wrote }))
+                Ok(json!({ "ok": true, "plugin": crate::gameapply::PLUGIN, "addons": plan.addons, "groups": plan.groups, "files": files, "warnings": plan.warnings, "wrote": wrote }))
             }
             "uninstall" => {
                 let n = crate::gameapply::restore(&paths.data_dir, &paths.plugins_txt, &crate::edits::dir(&paths.data_dir)).map_err(|e| format!("{e:#}"))?;

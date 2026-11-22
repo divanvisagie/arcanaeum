@@ -50,17 +50,21 @@ pub struct Plan {
     plugin: Vec<u8>,
     /// How many armour addons the plugin overrides.
     pub addons: usize,
+    /// The plugin of groups (ADR-0051), and how many there are in it; empty when there are none (or none could be made).
+    groups_plugin: Vec<u8>,
+    pub groups: usize,
     pub warnings: Vec<String>,
 }
 
-/// The armours of the game as the editor sees them: the enabled plugins in load order **without** [`PLUGIN`] (ADR-0048). The mod's
+/// The armours of the game as the editor sees them: the enabled plugins in load order **without** [`PLUGIN`] (ADR-0048) and without the
+/// plugin of groups (its armours are made from the game's, not part of it). The mod's
 /// own plugin points the armours at the edited copies, so with it in, the editor would show an edit's result as if it were the game's
 /// mesh and every new edit would sit on top of the last one (and Reset would go back to the copy, not the game). Without it, items are
 /// the game's own meshes, edits are always against those, and Reset is the game as it was.
 pub fn armour_catalog(paths: &skyplug_core::GamePaths) -> Result<ArmourCatalog> {
     let mut enabled: Vec<_> = paths.plugin_status()?.into_iter().filter(|p| p.state == skyplug_core::plugins::State::Enabled).collect();
     enabled.sort_by_key(|p| p.load_order);
-    let names: Vec<String> = enabled.into_iter().map(|p| p.name).filter(|n| !n.eq_ignore_ascii_case(PLUGIN)).collect();
+    let names: Vec<String> = enabled.into_iter().map(|p| p.name).filter(|n| !n.eq_ignore_ascii_case(PLUGIN) && !n.eq_ignore_ascii_case(crate::groups::PLUGIN)).collect();
     Ok(ArmourCatalog::open(&paths.data_dir, &names))
 }
 
@@ -106,7 +110,7 @@ fn saved_edits(dir: &Path) -> Vec<(String, Vec<(String, Vec<(usize, [f32; 3])>)>
 /// Work out what to write for every saved edit in `dir`. `skeleton` is the one the preview posed skinned shapes on (`None`: as stored).
 /// `catalog` is the armours of the load order *without* [`PLUGIN`] (the addons it would override must be read as the others leave them).
 /// Nothing is written.
-pub fn plan(dir: &Path, resolver: &AssetResolver, skeleton: Option<&Skeleton>, catalog: &ArmourCatalog) -> Plan {
+pub fn plan(dir: &Path, resolver: &AssetResolver, skeleton: Option<&Skeleton>, catalog: &ArmourCatalog, groups: &[crate::groups::Group]) -> Plan {
     let mut plan = Plan::default();
     let mut swaps: Vec<(String, String)> = Vec::new();
     for (model, shapes) in saved_edits(dir) {
@@ -146,7 +150,38 @@ pub fn plan(dir: &Path, resolver: &AssetResolver, skeleton: Option<&Skeleton>, c
             plan.files.clear();
         }
     }
+    plan_groups(&mut plan, catalog, groups);
     plan
+}
+
+/// The plugin of groups (ADR-0051). A group that can't be made (a piece's plugin is off, a piece has a script) is left out with a warning,
+/// and the others are still written.
+fn plan_groups(plan: &mut Plan, catalog: &ArmourCatalog, groups: &[crate::groups::Group]) {
+    use skyplug_core::armour::{FormKey, GroupSpec};
+    let mut specs = Vec::new();
+    for g in groups {
+        let spec = GroupSpec {
+            object_id: g.object_id,
+            editor_id: g.editor_id.clone(),
+            name: g.name.clone(),
+            pieces: g.pieces.iter().map(|p| FormKey { plugin: p.plugin.clone(), id: p.id }).collect(),
+            value: g.value,
+            weight: g.weight,
+            armour_rating: g.rating,
+        };
+        match catalog.group_plugin(std::slice::from_ref(&spec), "") {
+            Ok(_) => specs.push(spec),
+            Err(e) => plan.warnings.push(format!("the group {} is left out: {e:#}", g.name)),
+        }
+    }
+    let description = "Groups from Arcanaeum: new armours worn as several others together. Untick this plugin to take them away.";
+    match catalog.group_plugin(&specs, description) {
+        Ok(made) => {
+            plan.groups = specs.len();
+            plan.groups_plugin = made.bytes;
+        }
+        Err(e) => plan.warnings.push(format!("the groups plugin could not be made: {e:#}")),
+    }
 }
 
 fn plan_file(resolver: &AssetResolver, skeleton: Option<&Skeleton>, model: &str, from: &str, shapes: &[(String, Vec<(usize, [f32; 3])>)]) -> Result<Option<PlannedFile>> {
@@ -207,6 +242,8 @@ pub struct Written {
     pub archive: Option<PathBuf>,
     pub meshes: usize,
     pub plugin: Option<PathBuf>,
+    /// The plugin of groups, when there are any.
+    pub groups_plugin: Option<PathBuf>,
 }
 
 /// Write the plan into the folder `stage` instead of the game, laid out like `Data` (the plugin at its top), and enable nothing: to look at
@@ -220,33 +257,61 @@ pub fn stage(stage: &Path, plan: &Plan) -> Result<Written> {
     if !plan.plugin.is_empty() {
         done.plugin = Some(put(stage, PLUGIN, &plan.plugin)?);
     }
+    if !plan.groups_plugin.is_empty() {
+        done.groups_plugin = Some(put(stage, crate::groups::PLUGIN, &plan.groups_plugin)?);
+    }
     Ok(done)
 }
 
-/// Make the mod in the game: the meshes in one archive in `Data`, the plugin beside it, the plugin switched on last in `Plugins.txt`, and a
-/// record of it all so [`restore`] can take it away. Nothing the game had is changed. The archive is written whole each time, so a mesh
-/// of an edit that was reset is gone from it; the loose meshes of the first version of the mod (ADR-0044) are taken away.
+/// Make the mod in the game: the meshes in one archive in `Data`, the plugin beside it, the plugin of groups (ADR-0051), each switched on last
+/// in `Plugins.txt`, and a record of it all so [`restore`] can take it away. Nothing the game had is changed. The archive is written whole
+/// each time, so a mesh of an edit that was reset is gone from it; the loose meshes of the first version of the mod (ADR-0044) are taken
+/// away. With no edits to put in, an earlier edits plugin and archive are taken away; with no groups, an earlier groups plugin is.
 pub fn write(data_dir: &Path, plugins_txt: &Path, dir: &Path, plan: &Plan) -> Result<Written> {
-    if plan.plugin.is_empty() {
-        bail!("no armour addon uses an edited model: there is nothing to put in the game");
+    if plan.plugin.is_empty() && plan.groups_plugin.is_empty() {
+        bail!("no armour addon uses an edited model and there are no groups: there is nothing to put in the game");
     }
     let mut done = Written::default();
-    if let Some(old) = read_record(dir) {
-        remove_loose_meshes(data_dir, &old);
+    let old = read_record(dir);
+    if let Some(old) = &old {
+        remove_loose_meshes(data_dir, old);
     }
-    let files: Vec<(String, Vec<u8>)> = plan.files.iter().map(|f| (f.path.clone(), f.bytes.clone())).collect();
-    let archive = data_dir.join(ARCHIVE);
-    skyplug_core::bsa::write_archive(&archive, &files)?;
-    done.meshes = files.len();
-    done.archive = Some(archive);
-    done.plugin = Some(put(data_dir, PLUGIN, &plan.plugin)?);
-    // The plugin is enabled where it is added (last) or, if the user already has it in the list, where they put it.
-    skyplug_core::plugins::set_plugin_enabled(plugins_txt, PLUGIN, true)?;
+    if plan.plugin.is_empty() {
+        for name in [PLUGIN, ARCHIVE] {
+            drop_file(data_dir, name);
+        }
+        skyplug_core::plugins::set_plugin_enabled(plugins_txt, PLUGIN, false)?;
+    } else {
+        let files: Vec<(String, Vec<u8>)> = plan.files.iter().map(|f| (f.path.clone(), f.bytes.clone())).collect();
+        let archive = data_dir.join(ARCHIVE);
+        skyplug_core::bsa::write_archive(&archive, &files)?;
+        done.meshes = files.len();
+        done.archive = Some(archive);
+        done.plugin = Some(put(data_dir, PLUGIN, &plan.plugin)?);
+        // The plugin is enabled where it is added (last) or, if the user already has it in the list, where they put it.
+        skyplug_core::plugins::set_plugin_enabled(plugins_txt, PLUGIN, true)?;
+    }
+    if plan.groups_plugin.is_empty() {
+        if drop_file(data_dir, crate::groups::PLUGIN) {
+            skyplug_core::plugins::set_plugin_enabled(plugins_txt, crate::groups::PLUGIN, false)?;
+        }
+    } else {
+        done.groups_plugin = Some(put(data_dir, crate::groups::PLUGIN, &plan.groups_plugin)?);
+        skyplug_core::plugins::set_plugin_enabled(plugins_txt, crate::groups::PLUGIN, true)?;
+    }
     let recorded: Vec<_> = plan.files.iter().map(|f| serde_json::json!({ "path": f.path, "moved": f.moved })).collect();
     std::fs::create_dir_all(dir)?;
-    let json = serde_json::json!({ "format": "arcanaeum-applied", "version": 3, "plugin": PLUGIN, "archive": ARCHIVE, "addons": plan.addons, "files": recorded });
+    let json = serde_json::json!({
+        "format": "arcanaeum-applied", "version": 3, "plugin": PLUGIN, "archive": ARCHIVE, "addons": plan.addons, "files": recorded,
+        "groups_plugin": (plan.groups > 0).then_some(crate::groups::PLUGIN), "groups": plan.groups,
+    });
     std::fs::write(record_file(dir), serde_json::to_string_pretty(&json)?).context("writing the record of what was put in the game")?;
     Ok(done)
+}
+
+/// Delete a file of `Data` by its name; whether there was one.
+fn drop_file(data_dir: &Path, name: &str) -> bool {
+    std::fs::remove_file(data_target(data_dir, name)).is_ok()
 }
 
 /// The loose meshes a version 2 record says were written (before the archive), deleted with the folders that leaves empty.
@@ -285,14 +350,20 @@ pub fn applied(dir: &Path) -> (Vec<(String, usize)>, usize) {
     (files, r["addons"].as_u64().unwrap_or(0) as usize)
 }
 
-/// Take the mod away: the plugin is switched off in `Plugins.txt` and deleted, and so are the archive and, for a mod made by version 2, its
+/// How many groups the mod holds now.
+pub fn applied_groups(dir: &Path) -> usize {
+    read_record(dir).and_then(|r| r["groups"].as_u64()).unwrap_or(0) as usize
+}
+
+/// Take the mod away: the plugins are switched off in `Plugins.txt` and deleted, and so are the archive and, for a mod made by version 2, its
 /// loose meshes and the folders left empty by that. Returns how many files were deleted.
 pub fn restore(data_dir: &Path, plugins_txt: &Path, dir: &Path) -> Result<usize> {
     let Some(record) = read_record(dir) else { return Ok(0) };
     let mut count = 0;
     skyplug_core::plugins::set_plugin_enabled(plugins_txt, PLUGIN, false)?;
-    for name in [PLUGIN, ARCHIVE] {
-        if std::fs::remove_file(data_target(data_dir, name)).is_ok() {
+    skyplug_core::plugins::set_plugin_enabled(plugins_txt, crate::groups::PLUGIN, false)?;
+    for name in [PLUGIN, ARCHIVE, crate::groups::PLUGIN] {
+        if drop_file(data_dir, name) {
             count += 1;
         }
     }
@@ -327,7 +398,7 @@ mod tests {
         let paths = fixture_install("gameapply_update");
         let (data, dir) = (paths.data_dir.clone(), crate::edits::dir(&paths.data_dir));
         let file = |name: &str| PlannedFile { from: format!("meshes/{name}.nif"), path: format!("meshes/arcanaeum/{name}.nif"), model: format!("meshes/{name}.nif"), shapes: 1, moved: 1, bytes: name.as_bytes().to_vec() };
-        let plan = |names: &[&str]| Plan { files: names.iter().map(|n| file(n)).collect(), plugin: vec![9; 8], addons: 1, warnings: Vec::new() };
+        let plan = |names: &[&str]| Plan { files: names.iter().map(|n| file(n)).collect(), plugin: vec![9; 8], addons: 1, ..Plan::default() };
         let listed = || {
             let a = skyplug_core::bsa::Archive::open(data.join(ARCHIVE)).unwrap();
             let mut names: Vec<String> = a.entries().iter().map(|e| e.path.clone()).collect();
@@ -355,6 +426,53 @@ mod tests {
     }
 
     #[test]
+    fn groups_are_put_in_the_game_as_their_own_plugin_and_taken_away_with_the_mod() {
+        use skyplug_core::records::PluginFile;
+        let paths = fixture_install("gameapply_groups");
+        let (data, dir) = (paths.data_dir.clone(), crate::edits::dir(&paths.data_dir));
+        let catalog = armour_catalog(&paths).unwrap();
+        let armour = catalog.armours_in("Fixture.esp", None).unwrap().remove(0);
+        let group = |id: u32, edid: &str, plugin: &str| crate::groups::Group {
+            object_id: id,
+            editor_id: edid.into(),
+            name: format!("{edid} name"),
+            pieces: vec![crate::groups::Piece { plugin: plugin.into(), id: armour.key.id, name: armour.label().into(), slots: armour.slots, value: 0, weight: 0.0, rating: 0.0 }],
+            value: Some(10),
+            weight: None,
+            rating: None,
+        };
+        let resolver = AssetResolver::for_game(&paths).unwrap();
+        // Groups and no edits: the groups plugin alone is made, and switched on.
+        let p = plan(&dir, &resolver, None, &catalog, &[group(0x800, "ArcGroupOne", &armour.defined_in)]);
+        assert_eq!(p.groups, 1, "{:?}", p.warnings);
+        assert!(p.plugin.is_empty() && p.files.is_empty());
+        let done = write(&data, &paths.plugins_txt, &dir, &p).unwrap();
+        assert!(done.groups_plugin.is_some() && done.plugin.is_none());
+        assert!(!data.join(ARCHIVE).exists() && !data.join(PLUGIN).exists(), "no edits, so no archive and no edits plugin");
+        assert_eq!(std::fs::read_to_string(&paths.plugins_txt).unwrap().lines().last(), Some("*Arcanaeum Groups.esp"));
+        let file = PluginFile::open(data.join(crate::groups::PLUGIN)).unwrap();
+        assert!(file.is_light());
+        let records = file.records(b"ARMO").unwrap().records;
+        assert_eq!((records.len(), records[0].editor_id().as_deref()), (1, Some("ArcGroupOne")));
+        assert_eq!(applied_groups(&dir), 1);
+        // The editor does not see the plugin of groups: its armours are made from the game's.
+        assert!(armour_catalog(&paths).unwrap().plugins_with_armours().iter().all(|(n, _)| n != crate::groups::PLUGIN));
+        // A group that cannot be made is left out with a warning, and the other is still written.
+        let p = plan(&dir, &resolver, None, &catalog, &[group(0x800, "ArcGroupOne", &armour.defined_in), group(0x801, "ArcGroupGone", "Gone.esp")]);
+        assert_eq!(p.groups, 1);
+        assert!(p.warnings.iter().any(|w| w.contains("ArcGroupGone name") && w.contains("left out")), "{:?}", p.warnings);
+        // Nothing to put in, with no edits either, is an error and changes nothing.
+        let none = plan(&dir, &resolver, None, &catalog, &[]);
+        assert!(write(&data, &paths.plugins_txt, &dir, &none).is_err());
+        assert!(data.join(crate::groups::PLUGIN).is_file());
+        // Removing the mod takes the groups plugin away too.
+        restore(&data, &paths.plugins_txt, &dir).unwrap();
+        assert!(!data.join(crate::groups::PLUGIN).exists());
+        assert!(!std::fs::read_to_string(&paths.plugins_txt).unwrap().contains("*Arcanaeum Groups.esp"));
+    }
+
+
+    #[test]
     fn a_plan_with_no_addon_using_the_model_writes_nothing() {
         let paths = fixture_install("gameapply_none");
         let dir = crate::edits::dir(&paths.data_dir);
@@ -366,7 +484,7 @@ mod tests {
         let resolver = AssetResolver::for_game(&paths).unwrap();
         // An empty catalog: no armour addon uses the model, so there is no plugin and so no files.
         let catalog = ArmourCatalog::open(&paths.data_dir, &[]);
-        let p = plan(&dir, &resolver, None, &catalog);
+        let p = plan(&dir, &resolver, None, &catalog, &[]);
         assert!(p.files.is_empty() && p.addons == 0, "{p:?}");
         assert!(p.warnings.iter().any(|w| w.contains("no armour addon uses")), "{:?}", p.warnings);
         assert!(write(&paths.data_dir, &paths.plugins_txt, &dir, &p).is_err());
