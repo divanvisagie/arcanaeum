@@ -64,6 +64,7 @@ mechanics of adding one.
 | [0020](0020-draw-an-outfit-from-the-command-line-over-a-staging-folder.md) | Draw models and outfits from the command line, over a staging folder | Accepted |
 | [0049](0049-views-are-the-tabs-and-installs-a-drop-down.md) | The views are the tabs, and the installs are a drop-down | Accepted |
 | [0050](0050-put-the-edited-meshes-in-an-archive.md) | Put the edited meshes in an archive named like the plugin | Accepted |
+| [0051](0051-a-group-is-one-new-armour-listing-the-pieces-addons.md) | A group is one new armour that lists its pieces' addons | Proposed |
 
 ## Decision Relationship
 
