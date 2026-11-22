@@ -55,9 +55,23 @@ pub struct GroupFile {
     meshes: Vec<(String, Vec<u8>)>,
 }
 
+impl GroupFile {
+    /// How many merged model files the package's archive will hold.
+    pub fn meshes_len(&self) -> usize {
+        self.meshes.len()
+    }
+}
+
 /// The archive of a package's plugin: the same name with `.bsa`, so the game loads it with the plugin.
 pub fn archive_name(plugin: &str) -> String {
     format!("{}.bsa", plugin.strip_suffix(".esp").unwrap_or(plugin))
+}
+
+impl Plan {
+    /// The packages' plugins the plan would write.
+    pub fn packages(&self) -> &[GroupFile] {
+        &self.group_files
+    }
 }
 
 /// What putting the saved edits in the game would write, and what could not be done.
@@ -228,6 +242,11 @@ fn merged_model(
     use skyplug_core::armour::{FormKey, GroupModel, MergedBody};
     let keys: Vec<FormKey> = g.pieces.iter().map(|p| FormKey { plugin: p.plugin.clone(), id: p.id }).collect();
     let models = catalog.group_models(&keys)?;
+    // The slots the merged model is worn in: every partition of it is put in one of them, so nothing worn in another slot can hide a part.
+    let slots = match g.slots {
+        Some(s) => s,
+        None => catalog.group_slots(&keys)?,
+    };
     // A model as the game has it, with the saved edits of it put in (they are the editor's work on this piece).
     let read = |path: &str, sibling_of: Option<&str>| -> Result<Option<Vec<u8>>> {
         let model = sibling_of.unwrap_or(path).to_ascii_lowercase().replace('\\', "/");
@@ -249,12 +268,12 @@ fn merged_model(
                 None => None,
             });
         }
-        let merged = nif::merge(&ones.iter().map(Vec::as_slice).collect::<Vec<_>>()).context("merging the models")?;
+        let merged = nif::merge(&ones.iter().map(Vec::as_slice).collect::<Vec<_>>(), Some(slots)).context("merging the models")?;
         files.push((format!("{folder}/{name}{stem}_1.nif"), merged.bytes));
         // The lightest weight, when any of the models has one (the game finds it from the other's name); a model with none stands for it.
         if zeros.iter().any(Option::is_some) {
             let lightest: Vec<&[u8]> = zeros.iter().zip(&ones).map(|(z, o)| z.as_deref().unwrap_or(o.as_slice())).collect();
-            files.push((format!("{folder}/{name}{stem}_0.nif"), nif::merge(&lightest).context("merging the lightest weight of the models")?.bytes));
+            files.push((format!("{folder}/{name}{stem}_0.nif"), nif::merge(&lightest, Some(slots)).context("merging the lightest weight of the models")?.bytes));
         }
         Ok(MergedBody { path: format!("{folder}/{name}{stem}_1.nif"), shapes: merged.shapes })
     };
@@ -707,6 +726,11 @@ mod tests {
         let merged = nif::parse(&std::fs::read(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()))).unwrap();
         println!("the merged model has {} shapes; warnings {:?}", merged.meshes.len(), merged.warnings);
         assert!(merged.warnings.is_empty());
+        // Every partition of the model is in a slot the addon takes: nothing else worn in another slot can hide a part of it.
+        let addon_slots = addons[0].subrecords().find(|s| s.is(b"BOD2")).and_then(|s| s.u32()).unwrap();
+        let parts: std::collections::BTreeSet<u16> = merged.meshes.iter().flat_map(|m| m.body_parts.clone()).collect();
+        println!("partition slots {parts:?}");
+        assert!(parts.iter().all(|&p| !(30..=61).contains(&p) || addon_slots >> (p - 30) & 1 == 1), "partitions outside the addon's slots: {parts:?}");
         let armo = &plugin.records(b"ARMO").unwrap().records[0];
         assert_eq!(armo.subrecords().filter(|s| s.is(b"MODL")).count(), 1, "the armour lists one addon");
     }

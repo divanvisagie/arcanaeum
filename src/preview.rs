@@ -4671,6 +4671,34 @@ pub(crate) mod tests {
         assert!(paths.data_dir.join("meshes").is_dir() && quad.is_file());
     }
 
+    /// With a real install: `DATA=<Data dir> PLUGINS=<Plugins.txt>`: what Put in game would do, by the code the button runs (the same plan, the posed
+    /// skeleton and all). Prints the plan; writes it into the game only with `PUT=yes`. Never run it without the user's go-ahead and a snapshot.
+    #[test]
+    #[ignore = "needs a real install, and writes to it with PUT=yes"]
+    fn put_in_game_on_a_real_install() {
+        use skyplug_core::steam::Edition;
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} must be set"));
+        let data = PathBuf::from(var("DATA"));
+        let game = data.parent().unwrap().to_path_buf();
+        let paths = GamePaths { data_dir: data.clone(), plugins_txt: PathBuf::from(var("PLUGINS")), ccc_path: game.join("Skyrim.ccc"), saves_dir: game.join("Saves"), edition: Edition::Gog, prefix: None };
+        let started = std::time::Instant::now();
+        let plan = Preview::plan_install(&paths, BodySex::Female, true).expect("the plan");
+        println!("planned in {:?}: {} edited mesh files, {} addons, {} groups in {} package(s)", started.elapsed(), plan.files.len(), plan.addons, plan.groups, plan.packages().len());
+        for f in plan.packages() {
+            println!("  package {}: {} group(s), {} merged model file(s)", f.file, f.groups, f.meshes_len());
+        }
+        for w in &plan.warnings {
+            println!("  warning: {w}");
+        }
+        if std::env::var("PUT").as_deref() != Ok("yes") {
+            println!("dry run: nothing written (PUT=yes writes it)");
+            return;
+        }
+        let dir = crate::edits::dir(&data);
+        let done = crate::gameapply::write(&data, &paths.plugins_txt, &dir, &plan).expect("writing");
+        println!("wrote: edits plugin {:?}, archive {:?}, {} mesh(es), packages {:?}", done.plugin, done.archive, done.meshes, done.group_plugins);
+    }
+
     #[test]
     fn the_lightest_weight_model_is_the_zero_sibling_of_a_one_model() {
         assert_eq!(weight_zero_path("meshes/armor/iron/f/Cuirass_1.nif").as_deref(), Some("meshes/armor/iron/f/Cuirass_0.nif"));
