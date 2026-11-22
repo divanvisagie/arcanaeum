@@ -178,6 +178,11 @@ fn plan_groups(plan: &mut Plan, catalog: &ArmourCatalog, groups: &[crate::groups
                     .map(|f| skyplug_core::armour::GroupEffect { effect: FormKey { plugin: f.plugin.clone(), id: f.id }, magnitude: f.magnitude, area: f.area, duration: f.duration })
                     .collect(),
             }),
+            recipe: g.recipe.as_ref().map(|r| skyplug_core::armour::GroupRecipe {
+                object_id: r.object_id,
+                editor_id: format!("{}Recipe", g.editor_id),
+                ingredients: r.ingredients.iter().map(|i| skyplug_core::armour::GroupIngredient { item: FormKey { plugin: i.plugin.clone(), id: i.id }, count: i.count }).collect(),
+            }),
         };
         match catalog.group_plugin(std::slice::from_ref(&spec), "") {
             Ok(_) => specs.push(spec),
@@ -451,6 +456,7 @@ mod tests {
             weight: None,
             rating: None,
             enchantment: None,
+            recipe: None,
         };
         let resolver = AssetResolver::for_game(&paths).unwrap();
         // Groups and no edits: the groups plugin alone is made, and switched on.
@@ -468,6 +474,21 @@ mod tests {
         assert_eq!(applied_groups(&dir), 1);
         // The editor does not see the plugin of groups: its armours are made from the game's.
         assert!(armour_catalog(&paths).unwrap().plugins_with_armours().iter().all(|(n, _)| n != crate::groups::PLUGIN));
+        // A group with a recipe also gets its record: it makes the group's armour at the forge.
+        // A recipe is made at the forge, whose keyword is Skyrim.esm's: the fixture gets a plugin of that name, as every install has.
+        std::fs::copy(data.join("Fixture.esp"), data.join("Skyrim.esm")).unwrap();
+        let catalog = armour_catalog(&paths).unwrap();
+        let mut with_recipe = group(0x800, "ArcGroupOne", &armour.defined_in);
+        with_recipe.recipe = Some(crate::groups::Recipe {
+            object_id: 0x801,
+            ingredients: vec![crate::groups::Ingredient { plugin: armour.defined_in.clone(), id: armour.key.id, name: "An item".into(), count: 3, from: None }],
+        });
+        let p = plan(&dir, &resolver, None, &catalog, &[with_recipe]);
+        assert_eq!(p.groups, 1, "{:?}", p.warnings);
+        write(&data, &paths.plugins_txt, &dir, &p).unwrap();
+        let file = PluginFile::open(data.join(crate::groups::PLUGIN)).unwrap();
+        let cobj = file.records(b"COBJ").unwrap().records;
+        assert_eq!((cobj.len(), cobj[0].editor_id().as_deref()), (1, Some("ArcGroupOneRecipe")));
         // A group that cannot be made is left out with a warning, and the other is still written.
         let p = plan(&dir, &resolver, None, &catalog, &[group(0x800, "ArcGroupOne", &armour.defined_in), group(0x801, "ArcGroupGone", "Gone.esp")]);
         assert_eq!(p.groups, 1);

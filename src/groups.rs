@@ -72,6 +72,47 @@ pub struct Enchant {
     pub effects: Vec<Effect>,
 }
 
+/// One component of a group's forge recipe.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Ingredient {
+    /// The item, by the plugin that defines it.
+    pub plugin: String,
+    pub id: u32,
+    pub name: String,
+    pub count: u32,
+    /// The pieces whose recipes it came from, for the window; none for one added by hand.
+    #[serde(default)]
+    pub from: Option<String>,
+}
+
+/// How a group is made at the smithing forge.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Recipe {
+    /// The record's ID in the plugin, kept like the group's.
+    pub object_id: u32,
+    pub ingredients: Vec<Ingredient>,
+}
+
+/// The ingredients of these pieces' recipes added up: an item two pieces both need is one entry with the counts added, in the order the
+/// items first appear.
+pub fn summed(recipes: &[(String, Vec<Ingredient>)]) -> Vec<Ingredient> {
+    let mut out: Vec<Ingredient> = Vec::new();
+    for (piece, ingredients) in recipes {
+        for i in ingredients {
+            match out.iter_mut().find(|o| o.id == i.id && o.plugin.eq_ignore_ascii_case(&i.plugin)) {
+                Some(o) => {
+                    o.count += i.count;
+                    if let Some(from) = o.from.as_mut().filter(|f| !f.split(", ").any(|p| p == piece)) {
+                        from.push_str(&format!(", {piece}"));
+                    }
+                }
+                None => out.push(Ingredient { from: Some(piece.clone()), ..i.clone() }),
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Group {
     /// The record's ID in the plugin, 0x800..=0xFFF.
@@ -86,6 +127,9 @@ pub struct Group {
     /// `None`: the group has no enchantment.
     #[serde(default)]
     pub enchantment: Option<Enchant>,
+    /// `None`: the group can't be made at the forge.
+    #[serde(default)]
+    pub recipe: Option<Recipe>,
 }
 
 impl Group {
@@ -141,7 +185,7 @@ fn valid_editor_id(id: &str) -> bool {
 
 /// Every ID the groups use: their own and their enchantments'.
 fn ids_used(groups: &[Group]) -> impl Iterator<Item = u32> + '_ {
-    groups.iter().flat_map(|g| std::iter::once(g.object_id).chain(g.enchantment.as_ref().map(|e| e.object_id)))
+    groups.iter().flat_map(|g| std::iter::once(g.object_id).chain(g.enchantment.as_ref().map(|e| e.object_id)).chain(g.recipe.as_ref().map(|r| r.object_id)))
 }
 
 /// The first free ID of a light plugin's range, or `None` when all are used.
@@ -186,6 +230,10 @@ pub struct Draft {
     pub effects: Vec<Effect>,
     /// The ID the enchantment had when the group was saved, to keep.
     pub ench_id: Option<u32>,
+    /// Made at the forge, and from what (as edited), with the ID the recipe had.
+    pub recipe_on: bool,
+    pub ingredients: Vec<Ingredient>,
+    pub recipe_id: Option<u32>,
     /// The editor ID follows the name until it is typed in.
     pub editor_id_by_hand: bool,
     pub error: Option<String>,
@@ -203,11 +251,13 @@ pub enum Outcome {
 impl Draft {
     /// A new group of these pieces: named for its first piece until the user says otherwise.
     /// `effects` are the enchantments of the pieces, the group's to start with.
-    pub fn new(pieces: Vec<Piece>, groups: &[Group], effects: Vec<Effect>) -> Result<Self, String> {
+    /// `ingredients` are the pieces' recipes added up: the group's recipe to start with.
+    pub fn new(pieces: Vec<Piece>, groups: &[Group], effects: Vec<Effect>, ingredients: Vec<Ingredient>) -> Result<Self, String> {
         let object_id = next_object_id(groups).ok_or("The plugin has no room for another group")?;
         let name = format!("{} set", pieces.first().map(|p| p.name.as_str()).unwrap_or("New"));
-        let group = Group { object_id, editor_id: editor_id_for(&name), name, pieces, value: None, weight: None, rating: None, enchantment: None };
-        Ok(Self { index: None, group, value: String::new(), weight: String::new(), rating: String::new(), ench_name: String::new(), effects, ench_id: None, editor_id_by_hand: false, error: None })
+        let group = Group { object_id, editor_id: editor_id_for(&name), name, pieces, value: None, weight: None, rating: None, enchantment: None, recipe: None };
+        let recipe_on = !ingredients.is_empty();
+        Ok(Self { index: None, group, value: String::new(), weight: String::new(), rating: String::new(), ench_name: String::new(), effects, ench_id: None, recipe_on, ingredients, recipe_id: None, editor_id_by_hand: false, error: None })
     }
 
     /// An existing group, to change.
@@ -221,6 +271,9 @@ impl Draft {
             ench_name: group.enchantment.as_ref().map(|e| e.name.clone()).unwrap_or_default(),
             effects: group.enchantment.as_ref().map(|e| e.effects.clone()).unwrap_or_default(),
             ench_id: group.enchantment.as_ref().map(|e| e.object_id),
+            recipe_on: group.recipe.is_some(),
+            ingredients: group.recipe.as_ref().map(|r| r.ingredients.clone()).unwrap_or_default(),
+            recipe_id: group.recipe.as_ref().map(|r| r.object_id),
             editor_id_by_hand: true,
             group: group.clone(),
             error: None,
@@ -256,25 +309,33 @@ impl Draft {
         if name.chars().any(char::is_control) {
             return Err("The enchantment's name has a character the game cannot show".into());
         }
-        g.enchantment = if self.effects.is_empty() {
-            None
-        } else {
-            // Its ID is the one it had, or the first free one that is not the group's own.
-            let mut used: std::collections::HashSet<u32> = others.iter().enumerate().filter(|(i, _)| Some(*i) != self.index).flat_map(|(_, o)| ids_used(std::slice::from_ref(o)).collect::<Vec<_>>()).collect();
-            used.insert(g.object_id);
-            let object_id = self.ench_id.filter(|id| !used.contains(id)).or_else(|| (FIRST_ID..=LAST_ID).find(|id| !used.contains(id))).ok_or("The plugin has no room for the enchantment")?;
-            Some(Enchant { object_id, name, effects: self.effects.clone() })
+        // IDs not used by the other groups (a group being changed keeps its own, and its enchantment's and recipe's when they are still free).
+        let mut used: std::collections::HashSet<u32> =
+            others.iter().enumerate().filter(|(i, _)| Some(*i) != self.index).flat_map(|(_, o)| ids_used(std::slice::from_ref(o)).collect::<Vec<_>>()).collect();
+        used.insert(g.object_id);
+        let mut take = |keep: Option<u32>| -> Result<u32, String> {
+            let id = keep.filter(|id| !used.contains(id)).or_else(|| (FIRST_ID..=LAST_ID).find(|id| !used.contains(id))).ok_or("The plugin has no room for another record")?;
+            used.insert(id);
+            Ok(id)
         };
+        g.enchantment = if self.effects.is_empty() { None } else { Some(Enchant { object_id: take(self.ench_id)?, name, effects: self.effects.clone() }) };
+        if self.ingredients.iter().any(|i| i.count == 0 || i.count > 9999) {
+            return Err("An ingredient's count is between 1 and 9999".into());
+        }
+        g.recipe = if self.recipe_on && !self.ingredients.is_empty() { Some(Recipe { object_id: take(self.recipe_id)?, ingredients: self.ingredients.clone() }) } else { None };
         Ok(g)
     }
 }
 
 /// The window. Returns what the user chose this frame, if anything; the caller keeps the draft until then.
-/// `available` are effects the user may add (those of the other items in the list).
-pub fn window(ctx: &egui::Context, draft: &mut Draft, others: &[Group], available: &[Effect]) -> Option<Outcome> {
+/// `available` are effects and `components` ingredients the user may add (those of the other items in the list).
+pub fn window(ctx: &egui::Context, draft: &mut Draft, others: &[Group], available: &[Effect], components: &[Ingredient]) -> Option<Outcome> {
     let mut outcome = None;
     let title = if draft.index.is_some() { "Change the group" } else { "New armour from a group" };
+    // The body scrolls when the window is short; Save and Cancel stay under it.
+    let body_height = (ctx.content_rect().height() - 170.0).max(160.0);
     egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).default_width(520.0).show(ctx, |ui| {
+        egui::ScrollArea::vertical().max_height(body_height).auto_shrink([true, true]).show(ui, |ui| {
         ui.label("One new armour that is worn as all of these together. The pieces are not changed or removed.");
         ui.add_space(4.0);
         egui::Grid::new("group-pieces").num_columns(3).spacing([14.0, 3.0]).show(ui, |ui| {
@@ -373,8 +434,46 @@ pub fn window(ctx: &egui::Context, draft: &mut Draft, others: &[Group], availabl
                 ui.end_row();
             });
         }
+        ui.add_space(6.0);
+        ui.checkbox(&mut draft.recipe_on, "Can be made at the forge").on_hover_text("A crafting recipe at the smithing forge. It starts as the pieces' own recipes added up.");
+        if draft.recipe_on {
+            if draft.ingredients.is_empty() {
+                ui.weak("None of the pieces has a forge recipe: add what it takes.");
+            }
+            let mut remove = None;
+            egui::Grid::new("group-ingredients").num_columns(4).spacing([10.0, 3.0]).show(ui, |ui| {
+                for (i, c) in draft.ingredients.iter_mut().enumerate() {
+                    ui.label(&c.name);
+                    ui.add(egui::DragValue::new(&mut c.count).range(1..=9999).speed(0.2));
+                    ui.weak(c.from.as_deref().map(|f| format!("from {f}")).unwrap_or_else(|| "added".into()));
+                    if ui.small_button("×").on_hover_text("Take this ingredient out").clicked() {
+                        remove = Some(i);
+                    }
+                    ui.end_row();
+                }
+            });
+            if let Some(i) = remove {
+                draft.ingredients.remove(i);
+            }
+            let addable: Vec<&Ingredient> = components.iter().filter(|c| !draft.ingredients.iter().any(|d| d.id == c.id && d.plugin.eq_ignore_ascii_case(&c.plugin))).collect();
+            if !addable.is_empty() {
+                let mut add = None;
+                egui::ComboBox::from_id_salt("group-add-ingredient").selected_text("Add an ingredient…").width(260.0).show_ui(ui, |ui| {
+                    for (i, c) in addable.iter().enumerate() {
+                        if ui.selectable_label(false, format!("{} x{}", c.name, c.count)).clicked() {
+                            add = Some(i);
+                        }
+                    }
+                });
+                if let Some(i) = add {
+                    draft.ingredients.push(Ingredient { from: None, ..addable[i].clone() });
+                }
+            }
+            ui.weak("No conditions: anyone at a forge can make it.");
+        }
         ui.add_space(4.0);
         ui.weak(format!("Put in game writes it to {PLUGIN}. Effects act while it is worn."));
+        });
         if let Some(error) = &draft.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
@@ -419,7 +518,7 @@ mod tests {
 
     #[test]
     fn a_group_wears_the_slots_of_its_pieces_and_adds_up_their_stats_unless_it_sets_its_own() {
-        let mut d = Draft::new(cape_and_belt(), &[], Vec::new()).unwrap();
+        let mut d = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new()).unwrap();
         let g = d.finish(&[]).unwrap();
         assert_eq!(slot_text(g.slots()), "46, 47");
         assert_eq!((g.value(), g.weight(), g.rating()), (128, 3.0, 6.0));
@@ -435,12 +534,12 @@ mod tests {
 
     #[test]
     fn a_new_group_is_named_for_its_first_piece_and_gets_the_first_free_id() {
-        let d = Draft::new(cape_and_belt(), &[], Vec::new()).unwrap();
+        let d = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new()).unwrap();
         assert_eq!(d.group.name, "Druid Cape set");
         assert_eq!(d.group.editor_id, "ArcGroupDruidCapeSet");
         assert_eq!(d.group.object_id, 0x800);
         let first = d.finish(&[]).unwrap();
-        let second = Draft::new(cape_and_belt(), &[first.clone()], Vec::new()).unwrap();
+        let second = Draft::new(cape_and_belt(), &[first.clone()], Vec::new(), Vec::new()).unwrap();
         assert_eq!(second.group.object_id, 0x801, "an ID in use is not given again");
         let mut gone = vec![first.clone(), Group { object_id: 0x801, ..first.clone() }];
         gone.remove(0);
@@ -450,7 +549,7 @@ mod tests {
 
     #[test]
     fn mistakes_are_said_and_a_changed_group_may_keep_its_own_editor_id() {
-        let mut d = Draft::new(cape_and_belt(), &[], Vec::new()).unwrap();
+        let mut d = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new()).unwrap();
         d.group.name = "  ".into();
         assert!(d.finish(&[]).unwrap_err().contains("name"));
         d.group.name = "Cape and Belt".into();
@@ -462,7 +561,7 @@ mod tests {
         d.weight.clear();
         let saved = d.finish(&[]).unwrap();
         // Another new group can't take its editor ID (in any case); the group itself, changed, can keep it.
-        let mut other = Draft::new(cape_and_belt(), &[saved.clone()], Vec::new()).unwrap();
+        let mut other = Draft::new(cape_and_belt(), &[saved.clone()], Vec::new(), Vec::new()).unwrap();
         other.group.editor_id = "arcgroupcapeandbelt".into();
         assert!(other.finish(&[saved.clone()]).unwrap_err().contains("Another group"));
         let again = Draft::of(0, &saved);
@@ -476,7 +575,7 @@ mod tests {
     #[test]
     fn a_group_starts_with_the_effects_of_its_pieces_which_can_be_changed_and_it_gets_an_id_of_its_own_for_them() {
         let effects = vec![effect("Fortify Archery", 0x10, 25.0), effect("Fortify One-Handed", 0x11, 10.0)];
-        let mut d = Draft::new(cape_and_belt(), &[], effects.clone()).unwrap();
+        let mut d = Draft::new(cape_and_belt(), &[], effects.clone(), Vec::new()).unwrap();
         let g = d.finish(&[]).unwrap();
         let e = g.enchantment.clone().expect("the effects make an enchantment");
         assert_eq!((e.object_id, e.effects.len()), (0x801, 2), "its ID is not the group's own (0x800)");
@@ -499,6 +598,48 @@ mod tests {
         assert_eq!(Effect { duration: 30, magnitude: 2.5, ..effect("Frenzy", 2, 0.0) }.text(), "Frenzy 2.5 for 30 s");
     }
 
+    fn ingredient(name: &str, id: u32, count: u32) -> Ingredient {
+        Ingredient { plugin: "Skyrim.esm".into(), id, name: name.into(), count, from: None }
+    }
+
+    #[test]
+    fn the_recipes_of_the_pieces_add_up_item_by_item_and_the_result_can_be_changed_or_switched_off() {
+        let cape = vec![ingredient("Leather", 1, 2), ingredient("Taproot", 2, 1)];
+        let belt = vec![ingredient("Leather", 1, 2), ingredient("Leather Strips", 3, 2), ingredient("Taproot", 2, 1)];
+        let sum = summed(&[("Druid Cape".into(), cape), ("Druid Quiver Belt".into(), belt)]);
+        let parts: Vec<(&str, u32, &str)> = sum.iter().map(|i| (i.name.as_str(), i.count, i.from.as_deref().unwrap())).collect();
+        assert_eq!(parts, [("Leather", 4, "Druid Cape, Druid Quiver Belt"), ("Taproot", 2, "Druid Cape, Druid Quiver Belt"), ("Leather Strips", 2, "Druid Quiver Belt")]);
+        // The group starts with the sum, as a recipe with an ID of its own.
+        let mut d = Draft::new(cape_and_belt(), &[], Vec::new(), sum.clone()).unwrap();
+        assert!(d.recipe_on);
+        let g = d.finish(&[]).unwrap();
+        let r = g.recipe.clone().expect("a recipe");
+        assert_eq!((r.object_id, r.ingredients.len()), (0x801, 3), "the group has 0x800");
+        // An enchantment and a recipe take an ID each, none the same.
+        d.effects = vec![effect("Fortify Archery", 0x10, 25.0)];
+        let g = d.finish(&[]).unwrap();
+        let (e, r) = (g.enchantment.clone().unwrap(), g.recipe.clone().unwrap());
+        let mut ids = vec![g.object_id, e.object_id, r.object_id];
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(next_object_id(&[g.clone()]), Some(0x803), "all three are used up");
+        // Changed: the count is the user's, and the IDs are kept.
+        let mut again = Draft::of(0, &g);
+        again.ingredients[0].count = 10;
+        let changed = again.finish(&[g.clone()]).unwrap();
+        assert_eq!(changed.recipe.as_ref().map(|r| (r.object_id, r.ingredients[0].count)), Some((r.object_id, 10)));
+        assert_eq!(changed.enchantment.as_ref().map(|e| e.object_id), Some(e.object_id));
+        // Switched off, or with nothing in it, there is no recipe; a count of nothing is refused.
+        again.recipe_on = false;
+        assert_eq!(again.finish(&[g.clone()]).unwrap().recipe, None);
+        again.recipe_on = true;
+        again.ingredients.clear();
+        assert_eq!(again.finish(&[g.clone()]).unwrap().recipe, None);
+        again.ingredients = vec![ingredient("Leather", 1, 0)];
+        assert!(again.finish(&[g]).unwrap_err().contains("count"));
+    }
+
     #[test]
     fn groups_saved_before_enchantments_still_load() {
         let dir = std::env::temp_dir().join(format!("arcanaeum-groups-old-{}", std::process::id()));
@@ -514,7 +655,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("arcanaeum-groups-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(read(&dir).is_empty());
-        let mut d = Draft::new(cape_and_belt(), &[], Vec::new()).unwrap();
+        let mut d = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new()).unwrap();
         d.weight = "2.5".into();
         let g = d.finish(&[]).unwrap();
         write(&dir, &[g.clone()]).unwrap();

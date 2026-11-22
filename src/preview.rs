@@ -75,6 +75,11 @@ fn effect_of(e: &armour::EnchantEffect, from: Option<String>) -> crate::groups::
     crate::groups::Effect { plugin: e.effect.plugin.clone(), id: e.effect.id, name: e.name.clone(), magnitude: e.magnitude, area: e.area, duration: e.duration, from }
 }
 
+/// A forge recipe as the group window holds its ingredients.
+fn ingredients_of(r: &armour::Recipe) -> Vec<crate::groups::Ingredient> {
+    r.ingredients.iter().map(|i| crate::groups::Ingredient { plugin: i.item.plugin.clone(), id: i.item.id, name: i.name.clone(), count: i.count, from: None }).collect()
+}
+
 /// An armour record, as the details name it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Origin {
@@ -93,7 +98,12 @@ pub struct Origin {
     pub weapon: Option<armour::WeaponStats>,
     /// A weapon held in the left hand, the off-hand one; the right hand's is the main weapon.
     pub left_hand: bool,
+    /// What the armour is made of at the forge, when the load order has a recipe for it (ADR-0051).
+    pub recipe: Option<armour::Recipe>,
 }
+
+/// The forge recipes of the load order by the thing they make, read once with the armour catalog.
+type Recipes = HashMap<armour::FormKey, armour::Recipe>;
 
 /// The Creation Club plugin that adds Survival Mode.
 const SURVIVAL_PLUGIN: &str = "ccQDRSSE001-SurvivalMode.esl";
@@ -109,11 +119,13 @@ impl Origin {
             survival: false,
             weapon: Some(w.stats.clone()),
             left_hand,
+            recipe: None,
         }
     }
 
-    fn of(a: &armour::Armour, catalog: &ArmourCatalog) -> Self {
+    fn of(a: &armour::Armour, catalog: &ArmourCatalog, recipes: Option<&Recipes>) -> Self {
         Origin {
+            recipe: recipes.and_then(|r| r.get(&a.key)).cloned(),
             editor_id: a.editor_id.clone(),
             plugin: a.plugin.clone(),
             defined_in: a.defined_in.clone(),
@@ -524,6 +536,8 @@ struct Worker {
     resolver: Option<(PathBuf, AssetResolver, [Option<Skeleton>; 2])>,
     current: Option<Current>,
     catalog: Option<ArmourCatalog>,
+    /// The forge recipes read with the catalog.
+    recipes: Option<Recipes>,
     /// Folders laid over `Data` when looking files up (`arcanaeum shot --overlay`), first listed first.
     overlays: Vec<PathBuf>,
 }
@@ -555,7 +569,7 @@ fn items_of(set: armour::ModelSet, name: Option<&str>, origin: &Origin) -> Vec<I
 
 impl Worker {
     fn new(poll: Duration) -> Self {
-        Worker { poll, cache: HashMap::new(), resolver: None, current: None, catalog: None, overlays: Vec::new() }
+        Worker { poll, cache: HashMap::new(), resolver: None, current: None, catalog: None, recipes: None, overlays: Vec::new() }
     }
 
     fn resolver(&mut self, paths: &GamePaths, fresh: bool) -> Result<(&AssetResolver, &[Option<Skeleton>; 2]), String> {
@@ -686,6 +700,7 @@ impl Worker {
         self.resolver(paths, fresh)?;
         let catalog = crate::gameapply::armour_catalog(paths).map_err(|e| format!("{e:#}"))?;
         let result = (catalog.plugins_with_armours(), catalog.problems().to_vec());
+        self.recipes = Some(catalog.forge_recipes(self.resolver.as_ref().map(|(_, r, _)| r)));
         self.catalog = Some(catalog);
         Ok(result)
     }
@@ -698,7 +713,7 @@ impl Worker {
             .into_iter()
             .map(|a| {
                 let name = a.name.clone().filter(|n| !n.is_empty());
-                let origin = Origin::of(&a, catalog);
+                let origin = Origin::of(&a, catalog, self.recipes.as_ref());
                 ArmourRow {
                 label: a.label().to_string(),
                 slots: a.slot_names().join(", "),
@@ -717,7 +732,9 @@ impl Worker {
         let worn = skyplug_core::outfit::read_outfit_from_file(path).map_err(|e| format!("{e:#}"))?;
         self.resolver(paths, false)?;
         if self.catalog.is_none() {
-            self.catalog = Some(crate::gameapply::armour_catalog(paths).map_err(|e| format!("{e:#}"))?);
+            let catalog = crate::gameapply::armour_catalog(paths).map_err(|e| format!("{e:#}"))?;
+            self.recipes = Some(catalog.forge_recipes(self.resolver.as_ref().map(|(_, r, _)| r)));
+            self.catalog = Some(catalog);
         }
         let catalog = self.catalog.as_ref().ok_or("the armours haven't been read yet")?;
         let resolver = self.resolver.as_ref().map(|(_, r, _)| r);
@@ -736,7 +753,7 @@ impl Worker {
         for a in armours {
             let label = a.label().to_string();
             let name = a.name.clone().filter(|n| !n.is_empty());
-            let origin = Origin::of(&a, catalog);
+            let origin = Origin::of(&a, catalog, self.recipes.as_ref());
             let piece = Piece { female: items_of(a.female, name.as_deref(), &origin), male: items_of(a.male, name.as_deref(), &origin) };
             if piece.items(sex).is_empty() {
                 notes.push(format!("{label} has no model to show"));
@@ -2240,6 +2257,27 @@ impl Preview {
         out
     }
 
+    /// The forge recipe of one piece as ingredients, empty when it has none.
+    fn piece_ingredients(&self, piece: &crate::groups::Piece) -> Vec<crate::groups::Ingredient> {
+        let item = self.items.iter().flat_map(|p| p.items(self.sex)).find(|i| {
+            i.origin.as_ref().is_some_and(|o| o.weapon.is_none() && o.defined_in.eq_ignore_ascii_case(&piece.plugin) && o.form_id == piece.id)
+        });
+        item.and_then(|i| i.origin.as_ref()).and_then(|o| o.recipe.as_ref()).map(ingredients_of).unwrap_or_default()
+    }
+
+    /// The ingredients in the recipes of every armour in the list, to add to a group by hand.
+    fn available_ingredients(&self) -> Vec<crate::groups::Ingredient> {
+        let mut out: Vec<crate::groups::Ingredient> = Vec::new();
+        for item in self.items.iter().flat_map(|p| p.items(self.sex)) {
+            for c in item.origin.as_ref().and_then(|o| o.recipe.as_ref()).map(ingredients_of).unwrap_or_default() {
+                if !out.iter().any(|o| o.id == c.id && o.plugin == c.plugin) {
+                    out.push(c);
+                }
+            }
+        }
+        out
+    }
+
     /// The effects of every armour in the list, to add to a group by hand (a weapon's are not for an armour).
     fn available_effects(&self) -> Vec<crate::groups::Effect> {
         let mut out: Vec<crate::groups::Effect> = Vec::new();
@@ -2260,7 +2298,8 @@ impl Preview {
     fn open_group(&mut self) {
         let pieces = self.group_candidates();
         let effects = self.piece_effects(&pieces);
-        match crate::groups::Draft::new(pieces, &self.groups, effects) {
+        let recipes: Vec<(String, Vec<crate::groups::Ingredient>)> = pieces.iter().map(|p| (p.name.clone(), self.piece_ingredients(p))).collect();
+        match crate::groups::Draft::new(pieces, &self.groups, effects, crate::groups::summed(&recipes)) {
             Ok(draft) => self.group_draft = Some(draft),
             Err(e) => self.notices.push(e),
         }
@@ -2272,8 +2311,9 @@ impl Preview {
             return;
         }
         let available = self.available_effects();
+        let components = self.available_ingredients();
         let Some(draft) = &mut self.group_draft else { return };
-        if let Some(outcome) = crate::groups::window(ctx, draft, &self.groups, &available) {
+        if let Some(outcome) = crate::groups::window(ctx, draft, &self.groups, &available, &components) {
             self.apply_group_outcome(outcome);
         }
     }
@@ -4077,7 +4117,7 @@ pub(crate) mod tests {
         let Reply::Armours { plugin, result: Ok(rows) } = next(&replies) else { panic!() };
         assert_eq!(plugin, "Fixture.esp");
         assert_eq!(rows.len(), 2);
-        let origin = Origin { editor_id: "FixtureCuirass".into(), plugin: "Fixture.esp".into(), defined_in: "Fixture.esp".into(), form_id: 0x801, stats: armour::ArmourStats { kind: Some(armour::ArmourKind::Heavy), ..Default::default() }, survival: false, weapon: None, left_hand: false };
+        let origin = Origin { editor_id: "FixtureCuirass".into(), plugin: "Fixture.esp".into(), defined_in: "Fixture.esp".into(), form_id: 0x801, stats: armour::ArmourStats { kind: Some(armour::ArmourKind::Heavy), ..Default::default() }, survival: false, weapon: None, left_hand: false, recipe: None };
         assert_eq!(
             rows[0],
             ArmourRow {
@@ -4890,7 +4930,7 @@ pub(crate) mod tests {
             keywords: ["ArmorMaterialIron", "ArmorCuirass", "VendorItemArmor"].map(String::from).to_vec(),
             enchantment: Some(Enchantment { name: "Fortify Sneak".into(), effects: vec![EnchantEffect { name: "Fortify Sneak".into(), effect: armour::FormKey { plugin: "Skyrim.esm".into(), id: 1 }, magnitude: 15.0, area: 0, duration: 30 }] }),
         };
-        let origin = Origin { editor_id: "ArmorIronCuirass".into(), plugin: "Skyrim.esm".into(), defined_in: "Skyrim.esm".into(), form_id: 0x12E49, stats, survival: false, weapon: None, left_hand: false };
+        let origin = Origin { editor_id: "ArmorIronCuirass".into(), plugin: "Skyrim.esm".into(), defined_in: "Skyrim.esm".into(), form_id: 0x12E49, stats, survival: false, weapon: None, left_hand: false, recipe: None };
         let item = Item { slots: 1 << 2, origin: Some(origin), ..Item::from("meshes/a.nif") };
         let rows = stat_rows(&item);
         let get = |label: &str| rows.iter().find(|(l, _)| *l == label).map(|(_, v)| v.as_str());
@@ -4912,6 +4952,7 @@ pub(crate) mod tests {
         let item = |slots: u32, keywords: &[&str], survival: bool| Item {
             slots,
             origin: Some(Origin {
+                recipe: None,
                 editor_id: "X".into(),
                 plugin: "A.esp".into(),
                 defined_in: "A.esp".into(),
@@ -4950,6 +4991,7 @@ pub(crate) mod tests {
             enchantment: None,
         };
         let origin = Origin {
+            recipe: None,
             editor_id: "IronDagger".into(),
             plugin: "Skyrim.esm".into(),
             defined_in: "Skyrim.esm".into(),
