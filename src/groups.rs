@@ -9,8 +9,34 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// The plugin the groups are written to.
-pub const PLUGIN: &str = "Arcanaeum Groups.esp";
+/// The plugin the groups were all written to before they had packages (ADR-0052): taken away when the packages are written.
+pub const LEGACY_PLUGIN: &str = "Arcanaeum Groups.esp";
+
+/// The plugin of a package (ADR-0052): `Arcanaeum Group <name>.esp`.
+pub fn plugin_name(package: &str) -> String {
+    format!("Arcanaeum Group {package}.esp")
+}
+
+/// Whether `name` can be a package's: it becomes part of two file names, so no character a file name cannot have on Windows and no space
+/// or dot at its ends.
+pub fn check_package(name: &str) -> Result<(), String> {
+    let bad = |c: char| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
+    if name.is_empty() || name.chars().count() > 60 || name.chars().any(bad) || name.starts_with(['.', ' ']) || name.ends_with(['.', ' ']) {
+        return Err("A package's name is up to 60 letters, digits and spaces (no / \\ : * ? \" < > |)".into());
+    }
+    Ok(())
+}
+
+/// The packages the groups are in, each once (the first spelling), in the order they first appear.
+pub fn packages(groups: &[Group]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for g in groups {
+        if !out.iter().any(|p| p.eq_ignore_ascii_case(&g.package)) {
+            out.push(g.package.clone());
+        }
+    }
+    out
+}
 
 /// A light plugin's own records have IDs in this range.
 const FIRST_ID: u32 = 0x800;
@@ -143,12 +169,33 @@ pub struct Group {
     /// `None`: the group can't be improved at the armour workbench.
     #[serde(default)]
     pub tempering: Option<Recipe>,
+    /// The slots the group takes (bit 0 is slot 30) when they are not the pieces' own: some left out, or others taken, so a piece does
+    /// not clash with something worn in the slot it would have used. `None`: all the pieces'.
+    #[serde(default)]
+    pub slots: Option<u32>,
+    /// The package (plugin) the group is in (ADR-0052). Groups saved before packages are each put in one named like the group.
+    #[serde(default)]
+    pub package: String,
 }
 
 impl Group {
     /// The slots of all its pieces.
-    pub fn slots(&self) -> u32 {
+    pub fn piece_slots(&self) -> u32 {
         self.pieces.iter().fold(0, |all, p| all | p.slots)
+    }
+
+    /// The slots the group takes: the ones it was given, or all its pieces'.
+    pub fn slots(&self) -> u32 {
+        self.slots.unwrap_or_else(|| self.piece_slots())
+    }
+
+    /// The slots a piece takes in this group: its own, less the ones the group left, and, if it had one of those, the ones the group took
+    /// instead (all the group took if no slot was left). Nothing means it would have no slot to be worn in.
+    pub fn slots_of(&self, piece: &Piece) -> u32 {
+        let Some(new) = self.slots else { return piece.slots };
+        let before = self.piece_slots();
+        let (left, taken) = (before & !new, new & !before);
+        (piece.slots & !left) | if left == 0 || piece.slots & left != 0 { taken } else { 0 }
     }
 
     pub fn value(&self) -> u32 {
@@ -164,17 +211,44 @@ impl Group {
     }
 }
 
+/// An armour that can be added to a group: the piece, and what it brings with it (its enchantment's effects, its forge and tempering
+/// recipes), as the preview has read them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidate {
+    pub piece: Piece,
+    pub effects: Vec<Effect>,
+    pub ingredients: Vec<Ingredient>,
+    pub tempering: Vec<Ingredient>,
+}
+
+/// What the window can offer to add, from the outfit (shown first) and from the whole game.
+#[derive(Clone, Copy)]
+pub struct Offers<'a> {
+    pub effects: &'a [Effect],
+    pub components: &'a [Ingredient],
+    pub choices: Option<&'a Choices>,
+    pub candidates: &'a [Candidate],
+}
+
+/// What each biped slot is for, as the game's tools name them (slot 30 is the first).
+pub const SLOT_NAMES: [&str; 32] = [
+    "Head", "Hair", "Body", "Hands", "Forearms", "Amulet", "Ring", "Feet", "Calves", "Shield", "Tail", "Long hair", "Circlet", "Ears", "Face / mouth", "Neck",
+    "Chest / cloak", "Back / backpack", "Misc / FX", "Pelvis (secondary)", "Decapitated head", "Decapitate", "Pelvis (primary)", "Right leg", "Left leg",
+    "Face (alt)", "Chest (secondary)", "Shoulder", "Left arm", "Right arm", "Misc / FX", "FX 01",
+];
+
 /// The slot numbers of a bit set: "46, 47".
 pub fn slot_text(slots: u32) -> String {
     (0..32).filter(|b| slots >> b & 1 == 1).map(|b| (30 + b).to_string()).collect::<Vec<_>>().join(", ")
 }
 
-/// Pairs of pieces that cover a slot in common, as "A and B (slot 46)": the game wears one of them there.
-pub fn overlaps(pieces: &[Piece]) -> Vec<String> {
+/// Pairs of pieces that cover a slot in common in the group, as "A and B (slot 46)": the game wears one of them there.
+pub fn overlaps(group: &Group) -> Vec<String> {
+    let pieces = &group.pieces;
     let mut out = Vec::new();
     for (i, a) in pieces.iter().enumerate() {
         for b in &pieces[i + 1..] {
-            let shared = a.slots & b.slots;
+            let shared = group.slots_of(a) & group.slots_of(b);
             if shared != 0 {
                 out.push(format!("{} and {} (slot {})", a.name, b.name, slot_text(shared)));
             }
@@ -203,7 +277,7 @@ fn ids_used(groups: &[Group]) -> impl Iterator<Item = u32> + '_ {
     })
 }
 
-/// The first free ID of a light plugin's range, or `None` when all are used.
+/// The first free ID of a light plugin's range, given the groups of one package, or `None` when all are used.
 pub fn next_object_id(groups: &[Group]) -> Option<u32> {
     let used: std::collections::HashSet<u32> = ids_used(groups).collect();
     (FIRST_ID..=LAST_ID).find(|id| !used.contains(id))
@@ -217,7 +291,13 @@ fn file(dir: &Path) -> PathBuf {
 pub fn read(dir: &Path) -> Vec<Group> {
     let json: Option<serde_json::Value> = std::fs::read_to_string(file(dir)).ok().and_then(|t| serde_json::from_str(&t).ok());
     let Some(json) = json.filter(|j| j["format"] == "arcanaeum-groups") else { return Vec::new() };
-    serde_json::from_value(json["groups"].clone()).unwrap_or_default()
+    let mut groups: Vec<Group> = serde_json::from_value(json["groups"].clone()).unwrap_or_default();
+    for g in &mut groups {
+        if g.package.is_empty() {
+            g.package = g.name.clone();
+        }
+    }
+    groups
 }
 
 /// Save the groups, or remove the file when there are none.
@@ -253,6 +333,10 @@ pub struct Draft {
     pub temper_on: bool,
     pub temper_ingredients: Vec<Ingredient>,
     pub temper_id: Option<u32>,
+    /// The package the group goes to, as typed: an existing one's name, or a new one's. Empty: a new one named like the group.
+    pub package: String,
+    /// What the slots window did for the user when a piece was left with no slot: which piece moved, and where.
+    pub slots_note: Option<String>,
     /// The editor ID follows the name until it is typed in.
     pub editor_id_by_hand: bool,
     pub error: Option<String>,
@@ -273,9 +357,11 @@ impl Draft {
     /// `ingredients` are the pieces' recipes added up: the group's recipe to start with.
     /// `tempering` are the pieces' tempering recipes added up.
     pub fn new(pieces: Vec<Piece>, groups: &[Group], effects: Vec<Effect>, ingredients: Vec<Ingredient>, tempering: Vec<Ingredient>) -> Result<Self, String> {
-        let object_id = next_object_id(groups).ok_or("The plugin has no room for another group")?;
-        let name = format!("{} set", pieces.first().map(|p| p.name.as_str()).unwrap_or("New"));
-        let group = Group { object_id, editor_id: editor_id_for(&name), name, pieces, value: None, weight: None, rating: None, enchantment: None, recipe: None, tempering: None };
+        // The ID is the package's own: it is settled when the group is saved, to the first free one in the package it goes to.
+        let object_id = FIRST_ID;
+        let first = pieces.first().map(|p| p.name.as_str()).unwrap_or("New");
+        let name = if pieces.len() == 1 { format!("{first} copy") } else { format!("{first} set") };
+        let group = Group { object_id, editor_id: editor_id_for(&name), name, pieces, value: None, weight: None, rating: None, enchantment: None, recipe: None, tempering: None, slots: None, package: String::new() };
         let (recipe_on, temper_on) = (!ingredients.is_empty(), !tempering.is_empty());
         Ok(Self {
             index: None,
@@ -292,6 +378,8 @@ impl Draft {
             temper_on,
             temper_ingredients: tempering,
             temper_id: None,
+            package: String::new(),
+            slots_note: None,
             editor_id_by_hand: false,
             error: None,
         })
@@ -314,9 +402,79 @@ impl Draft {
             temper_on: group.tempering.is_some(),
             temper_ingredients: group.tempering.as_ref().map(|r| r.ingredients.clone()).unwrap_or_default(),
             temper_id: group.tempering.as_ref().map(|r| r.object_id),
+            package: group.package.clone(),
+            slots_note: None,
             editor_id_by_hand: true,
             group: group.clone(),
             error: None,
+        }
+    }
+
+    /// Add an armour to the group: its piece, and its effects and ingredients to the lists. What the user has already changed stays: an
+    /// effect is added only if the group does not have it as it came, and an ingredient the group has already is added to (the count).
+    /// A recipe that had nothing in it, and so was off, comes on with the piece's.
+    pub fn add_piece(&mut self, c: &Candidate) {
+        let same = |p: &Piece| p.id == c.piece.id && p.plugin.eq_ignore_ascii_case(&c.piece.plugin);
+        if self.group.pieces.iter().any(same) {
+            return;
+        }
+        self.group.pieces.push(c.piece.clone());
+        for e in &c.effects {
+            if !self.effects.iter().any(|d| d.same_effect(e) && d.magnitude == e.magnitude && d.from == e.from) {
+                self.effects.push(e.clone());
+            }
+        }
+        let name = c.piece.name.clone();
+        let merge = |list: &mut Vec<Ingredient>, on: &mut bool, added: &[Ingredient]| {
+            let was_empty = list.is_empty();
+            for i in added {
+                match list.iter_mut().find(|o| o.id == i.id && o.plugin.eq_ignore_ascii_case(&i.plugin)) {
+                    Some(o) => {
+                        o.count += i.count;
+                        o.from = Some(o.from.take().map(|f| format!("{f}, {name}")).unwrap_or_else(|| name.clone()));
+                    }
+                    None => list.push(Ingredient { from: Some(name.clone()), ..i.clone() }),
+                }
+            }
+            if was_empty && !list.is_empty() {
+                *on = true;
+            }
+        };
+        merge(&mut self.ingredients, &mut self.recipe_on, &c.ingredients);
+        merge(&mut self.temper_ingredients, &mut self.temper_on, &c.tempering);
+    }
+
+    /// Take a piece out. The last one stays (a group is of at least one). The effects and ingredients that came from it alone go with it;
+    /// ones it shared with other pieces stay, for the user to change.
+    pub fn remove_piece(&mut self, i: usize) {
+        if self.group.pieces.len() < 2 || i >= self.group.pieces.len() {
+            return;
+        }
+        let gone = self.group.pieces.remove(i).name;
+        self.effects.retain(|e| e.from.as_deref() != Some(gone.as_str()));
+        self.ingredients.retain(|c| c.from.as_deref() != Some(gone.as_str()));
+        self.temper_ingredients.retain(|c| c.from.as_deref() != Some(gone.as_str()));
+    }
+
+    /// Tick or untick a slot (30 to 61) for the group. Unticking one a piece sits in would leave that piece with no slot, so it is moved to
+    /// the first of the slots people leave free that nothing in the group uses, which is ticked; `slots_note` says so.
+    pub fn set_slot(&mut self, slot: u32, on: bool) {
+        let bit = 1u32 << (slot - 30);
+        let pieces = self.group.piece_slots();
+        let mut mask = self.group.slots();
+        mask = if on { mask | bit } else { mask & !bit };
+        self.group.slots = (mask != pieces).then_some(mask);
+        self.slots_note = None;
+        let stranded: Vec<String> = self.group.pieces.iter().filter(|p| self.group.slots_of(p) == 0).map(|p| p.name.clone()).collect();
+        if stranded.is_empty() {
+            return;
+        }
+        // Slots that are usually free, most free first: the misc and effects ones, then the odd ones.
+        const FREE: [u32; 8] = [60, 61, 48, 56, 57, 58, 59, 49];
+        if let Some(&to) = FREE.iter().find(|&&n| (mask | pieces) >> (n - 30) & 1 == 0) {
+            mask |= 1 << (to - 30);
+            self.group.slots = (mask != pieces).then_some(mask);
+            self.slots_note = Some(format!("{} moved to slot {to} ({}). Tick another slot to put it somewhere else.", stranded.join(" and "), SLOT_NAMES[(to - 30) as usize]));
         }
     }
 
@@ -349,15 +507,35 @@ impl Draft {
         if name.chars().any(char::is_control) {
             return Err("The enchantment's name has a character the game cannot show".into());
         }
-        // IDs not used by the other groups (a group being changed keeps its own, and its enchantment's and recipe's when they are still free).
-        let mut used: std::collections::HashSet<u32> =
-            others.iter().enumerate().filter(|(i, _)| Some(*i) != self.index).flat_map(|(_, o)| ids_used(std::slice::from_ref(o)).collect::<Vec<_>>()).collect();
-        used.insert(g.object_id);
+        // The slots: none left out or taken is the pieces' own; and every piece needs one to be worn in.
+        if g.slots == Some(g.piece_slots()) {
+            g.slots = None;
+        }
+        if g.slots == Some(0) {
+            return Err("The group has to take a slot".into());
+        }
+        if let Some(piece) = g.pieces.iter().find(|p| g.slots_of(p) == 0) {
+            return Err(format!("{} would have no slot to be worn in: tick another slot for it to take", piece.name));
+        }
+        // The package: the one typed, in the spelling an existing one has, or a new one named like the group.
+        let typed = self.package.trim();
+        let package = if typed.is_empty() { g.name.clone() } else { typed.to_string() };
+        check_package(&package)?;
+        g.package = others.iter().map(|o| &o.package).find(|p| p.eq_ignore_ascii_case(&package)).cloned().unwrap_or(package);
+        // IDs are the package's own: those its other groups use are out. A group being changed keeps its own and its enchantment's and
+        // recipes' when they are still free there (moving to another package may take them), and gets new ones when they are not.
+        let mut used: std::collections::HashSet<u32> = others
+            .iter()
+            .enumerate()
+            .filter(|(i, o)| Some(*i) != self.index && o.package.eq_ignore_ascii_case(&g.package))
+            .flat_map(|(_, o)| ids_used(std::slice::from_ref(o)).collect::<Vec<_>>())
+            .collect();
         let mut take = |keep: Option<u32>| -> Result<u32, String> {
-            let id = keep.filter(|id| !used.contains(id)).or_else(|| (FIRST_ID..=LAST_ID).find(|id| !used.contains(id))).ok_or("The plugin has no room for another record")?;
+            let id = keep.filter(|id| !used.contains(id)).or_else(|| (FIRST_ID..=LAST_ID).find(|id| !used.contains(id))).ok_or("The package has no room for another record")?;
             used.insert(id);
             Ok(id)
         };
+        g.object_id = take(Some(self.group.object_id))?;
         g.enchantment = if self.effects.is_empty() { None } else { Some(Enchant { object_id: take(self.ench_id)?, name, effects: self.effects.clone() }) };
         if self.ingredients.iter().chain(&self.temper_ingredients).any(|i| i.count == 0 || i.count > 9999) {
             return Err("An ingredient's count is between 1 and 9999".into());
@@ -578,35 +756,97 @@ fn ingredient_list(ui: &mut egui::Ui, salt: &str, ingredients: &mut Vec<Ingredie
 }
 
 /// The window. Returns what the user chose this frame, if anything; the caller keeps the draft until then.
-/// `available` are effects and `components` ingredients the user may add from the outfit (shown first); `choices` is everything else in
-/// the game, to search, once it has been read.
-pub fn window(ctx: &egui::Context, draft: &mut Draft, others: &[Group], available: &[Effect], components: &[Ingredient], choices: Option<&Choices>) -> Option<Outcome> {
+/// `offers` is what the user may add: effects and ingredients from the outfit (shown first), everything else in the game to search once it
+/// has been read, and the armours of the outfit to add to the group.
+pub fn window(ctx: &egui::Context, draft: &mut Draft, others: &[Group], offers: Offers) -> Option<Outcome> {
+    let Offers { effects: available, components, choices, candidates } = offers;
     let mut outcome = None;
     let title = if draft.index.is_some() { "Change the group" } else { "New armour from a group" };
     // The body scrolls when the window is short; Save and Cancel stay under it.
     let body_height = (ctx.content_rect().height() - 170.0).max(160.0);
     egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).default_width(520.0).show(ctx, |ui| {
         egui::ScrollArea::vertical().max_height(body_height).auto_shrink([true, true]).show(ui, |ui| {
-        ui.label("One new armour that is worn as all of these together. The pieces are not changed or removed.");
+        if draft.group.pieces.len() == 1 {
+            ui.label("A new armour made from this one, to change: its stats, enchantment and recipes. The original is not changed or removed.");
+        } else {
+            ui.label("One new armour that is worn as all of these together. The pieces are not changed or removed.");
+        }
         ui.add_space(4.0);
-        egui::Grid::new("group-pieces").num_columns(3).spacing([14.0, 3.0]).show(ui, |ui| {
+        let mut take_out = None;
+        let can_remove = draft.group.pieces.len() > 1;
+        egui::Grid::new("group-pieces").num_columns(4).spacing([14.0, 3.0]).show(ui, |ui| {
             ui.weak("Piece");
             ui.weak("Slots");
             ui.weak("Rating / weight / value");
+            ui.label("");
             ui.end_row();
-            for p in &draft.group.pieces {
+            for (i, p) in draft.group.pieces.iter().enumerate() {
                 ui.label(&p.name);
                 ui.label(slot_text(p.slots));
                 ui.label(format!("{:.0} / {:.1} / {}", p.rating, p.weight, p.value));
+                if ui.add_enabled(can_remove, egui::Button::new("×").small()).on_hover_text("Take this piece out of the group").clicked() {
+                    take_out = Some(i);
+                }
                 ui.end_row();
             }
         });
+        if let Some(i) = take_out {
+            draft.remove_piece(i);
+        }
+        let addable: Vec<&Candidate> = candidates.iter().filter(|c| !draft.group.pieces.iter().any(|p| p.id == c.piece.id && p.plugin.eq_ignore_ascii_case(&c.piece.plugin))).collect();
+        if !addable.is_empty() {
+            let mut add = None;
+            egui::ComboBox::from_id_salt("group-add-piece").selected_text("Add a piece…").width(300.0).show_ui(ui, |ui| {
+                for (i, c) in addable.iter().enumerate() {
+                    if ui.selectable_label(false, format!("{}   (slot {})", c.piece.name, slot_text(c.piece.slots))).clicked() {
+                        add = Some(i);
+                    }
+                }
+            });
+            if let Some(i) = add {
+                draft.add_piece(addable[i]);
+            }
+        } else {
+            ui.weak("To add another armour, bring it into the item list first (From a Plugin…).");
+        }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label("Wears in slots");
             ui.strong(slot_text(draft.group.slots()));
+            if draft.group.slots.is_some() {
+                ui.weak("(changed)");
+            }
         });
-        for o in overlaps(&draft.group.pieces) {
+        egui::CollapsingHeader::new("Change the slots").id_salt("group-slots").show(ui, |ui| {
+            ui.weak("Untick a slot the group should not take, so something else can be worn there (47 is the back: backpacks, quivers, cloaks).");
+            ui.weak("A piece that was on it moves to a free slot (and says so); tick another slot to choose where it goes.");
+            let pieces = draft.group.piece_slots();
+            let mask = draft.group.slots();
+            let mut click = None;
+            egui::Grid::new("group-slot-grid").num_columns(2).spacing([24.0, 2.0]).show(ui, |ui| {
+                for n in 0..32u32 {
+                    let mut on = mask >> n & 1 == 1;
+                    let own = if pieces >> n & 1 == 1 { "" } else { "  (not one of the pieces')" };
+                    if ui.checkbox(&mut on, format!("{}  {}{}", 30 + n, SLOT_NAMES[n as usize], own)).changed() {
+                        click = Some((30 + n, on));
+                    }
+                    if n % 2 == 1 {
+                        ui.end_row();
+                    }
+                }
+            });
+            if let Some((slot, on)) = click {
+                draft.set_slot(slot, on);
+            }
+            if let Some(note) = &draft.slots_note {
+                ui.colored_label(ui.visuals().warn_fg_color, note);
+            }
+            if draft.group.slots.is_some() && ui.button("Use the pieces' slots").clicked() {
+                draft.group.slots = None;
+                draft.slots_note = None;
+            }
+        });
+        for o in overlaps(&draft.group) {
             ui.colored_label(ui.visuals().warn_fg_color, format!("Same slot: {o}. The game wears one of them there."));
         }
         ui.add_space(6.0);
@@ -691,8 +931,36 @@ pub fn window(ctx: &egui::Context, draft: &mut Draft, others: &[Group], availabl
             ui.weak("Like every armour, improving an enchanted one needs the Arcane Blacksmith perk.");
         }
         ui.add_space(4.0);
-        ui.weak(format!("Put in game writes it to {PLUGIN}. Effects act while it is worn."));
+        ui.weak("Effects act while it is worn.");
         });
+        // Where it goes: a package is a plugin, holding one or more groups.
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Package");
+            let named_for_group = draft.group.name.trim().to_string();
+            ui.add(egui::TextEdit::singleline(&mut draft.package).hint_text(format!("{named_for_group} (a new one)")).desired_width(220.0));
+            let existing = packages(others);
+            if !existing.is_empty() {
+                egui::ComboBox::from_id_salt("group-package").selected_text("Existing…").show_ui(ui, |ui| {
+                    for p in &existing {
+                        if ui.selectable_label(draft.package.trim().eq_ignore_ascii_case(p), p).clicked() {
+                            draft.package = p.clone();
+                        }
+                    }
+                });
+            }
+        });
+        let typed = draft.package.trim();
+        let target = if typed.is_empty() { draft.group.name.trim() } else { typed };
+        let others_there = others.iter().enumerate().filter(|(i, o)| Some(*i) != draft.index && o.package.eq_ignore_ascii_case(target)).count();
+        let was = draft.index.and_then(|i| others.get(i)).map(|g| g.package.as_str());
+        ui.weak(match others_there {
+            0 => format!("Put in game writes it to a new plugin, {}.", plugin_name(target)),
+            n => format!("Put in game writes it to {}, with {n} other group{}.", plugin_name(target), if n == 1 { "" } else { "s" }),
+        });
+        if was.is_some_and(|w| !w.eq_ignore_ascii_case(target)) {
+            ui.colored_label(ui.visuals().warn_fg_color, "Moving a group to another package gives its armour a new FormID: a save that holds the old item loses it.");
+        }
         if let Some(error) = &draft.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
@@ -745,9 +1013,9 @@ mod tests {
         d.weight = "2.5".into();
         let g = d.finish(&[]).unwrap();
         assert_eq!((g.value(), g.weight(), g.rating()), (500, 2.5, 6.0), "a stat set by hand replaces its sum, the others stay sums");
-        assert!(overlaps(&g.pieces).is_empty());
-        let mut two_on_one = cape_and_belt();
-        two_on_one[1].slots |= 1 << 16;
+        assert!(overlaps(&g).is_empty());
+        let mut two_on_one = g.clone();
+        two_on_one.pieces[1].slots |= 1 << 16;
         assert_eq!(overlaps(&two_on_one), ["Druid Cape and Druid Quiver Belt (slot 46)"]);
     }
 
@@ -758,8 +1026,10 @@ mod tests {
         assert_eq!(d.group.editor_id, "ArcGroupDruidCapeSet");
         assert_eq!(d.group.object_id, 0x800);
         let first = d.finish(&[]).unwrap();
-        let second = Draft::new(cape_and_belt(), &[first.clone()], Vec::new(), Vec::new(), Vec::new()).unwrap();
-        assert_eq!(second.group.object_id, 0x801, "an ID in use is not given again");
+        let mut second = Draft::new(cape_and_belt(), &[first.clone()], Vec::new(), Vec::new(), Vec::new()).unwrap();
+        second.group.editor_id = "ArcGroupOther".into();
+        let second = second.finish(&[first.clone()]).unwrap();
+        assert_eq!(second.object_id, 0x801, "an ID in use in the package is not given again");
         let mut gone = vec![first.clone(), Group { object_id: 0x801, ..first.clone() }];
         gone.remove(0);
         assert_eq!(next_object_id(&gone), Some(0x800), "an ID freed by removing a group is free again");
@@ -1054,6 +1324,173 @@ mod tests {
         // None of the pieces can be improved: it starts off, and a group saved before this had none.
         let none = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new(), Vec::new()).unwrap();
         assert!(!none.temper_on);
+    }
+
+    #[test]
+    fn a_package_is_a_plugin_of_its_own_and_the_ids_of_its_groups_are_its_own_too() {
+        // Names: the plugin has the package's name, which can't be one that is not a file name.
+        assert_eq!(plugin_name("Druid Assassin"), "Arcanaeum Group Druid Assassin.esp");
+        assert!(check_package("Druid Assassin").is_ok() && check_package("Boots & Gloves").is_ok());
+        for bad in ["", " lead", "trail ", ".dot", "a/b", "a\\b", "what?", "a:b", "x".repeat(61).as_str()] {
+            assert!(check_package(bad).is_err(), "{bad:?}");
+        }
+        // A group with no package typed goes in a new one named like it; typed, in that one, in the spelling it already has.
+        let mut d = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new(), Vec::new()).unwrap();
+        d.group.name = "Cape and Belt".into();
+        d.group.editor_id = "ArcGroupCapeAndBelt".into();
+        let first = d.finish(&[]).unwrap();
+        assert_eq!((first.package.as_str(), first.object_id), ("Cape and Belt", 0x800));
+        let mut second = Draft::new(cape_and_belt(), &[first.clone()], Vec::new(), Vec::new(), Vec::new()).unwrap();
+        second.group.editor_id = "ArcGroupSecond".into();
+        second.package = "cape and belt".into();
+        let g2 = second.finish(&[first.clone()]).unwrap();
+        assert_eq!((g2.package.as_str(), g2.object_id), ("Cape and Belt", 0x801), "the same package: the next ID is free after the first group's");
+        // Another package starts at 0x800 again.
+        let mut third = Draft::new(cape_and_belt(), &[first.clone(), g2.clone()], Vec::new(), Vec::new(), Vec::new()).unwrap();
+        third.group.editor_id = "ArcGroupThird".into();
+        third.package = "Boots".into();
+        let g3 = third.finish(&[first.clone(), g2.clone()]).unwrap();
+        assert_eq!((g3.package.as_str(), g3.object_id), ("Boots", 0x800), "a package has IDs of its own");
+        assert_eq!(packages(&[first.clone(), g2.clone(), g3.clone()]), ["Cape and Belt", "Boots"]);
+        // Moving a group takes it from a package, and an ID the new one already uses is replaced.
+        let all = vec![first.clone(), g2.clone(), g3.clone()];
+        let mut moved = Draft::of(1, &g2);
+        moved.package = "Boots".into();
+        let m = moved.finish(&all).unwrap();
+        assert_eq!((m.package.as_str(), m.object_id), ("Boots", 0x801), "0x801 was free in Boots: kept");
+        let mut clash = Draft::of(0, &first);
+        clash.package = "Boots".into();
+        let c = clash.finish(&all).unwrap();
+        assert_eq!((c.package.as_str(), c.object_id), ("Boots", 0x801), "0x800 is used there, so the next free one");
+        // An invalid package name is said.
+        let mut bad = Draft::of(0, &first);
+        bad.package = "a/b".into();
+        assert!(bad.finish(&all).unwrap_err().contains("package"));
+    }
+
+    #[test]
+    fn groups_saved_before_packages_are_each_in_a_package_named_like_them() {
+        let dir = std::env::temp_dir().join(format!("arcanaeum-groups-pkg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("groups.json"), r#"{"format":"arcanaeum-groups","version":1,"groups":[{"object_id":2048,"editor_id":"ArcGroupOld","name":"Old Armour","pieces":[],"value":null,"weight":null,"rating":null}]}"#).unwrap();
+        assert_eq!(read(&dir)[0].package, "Old Armour");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_group_of_one_armour_is_a_copy_to_change() {
+        let one = vec![cape_and_belt().remove(0)];
+        let mut d = Draft::new(one, &[], vec![effect("Fortify Stamina", 0x20, 50.0)], vec![ingredient("Leather", 1, 2)], Vec::new()).unwrap();
+        assert_eq!((d.group.name.as_str(), d.group.editor_id.as_str()), ("Druid Cape copy", "ArcGroupDruidCapeCopy"));
+        // Its stats start as the piece's, and what is changed is the copy's.
+        d.value = "500".into();
+        d.effects[0].magnitude = 80.0;
+        let g = d.finish(&[]).unwrap();
+        assert_eq!((g.pieces.len(), g.value(), g.weight(), g.rating()), (1, 500, 1.0, 0.0));
+        assert_eq!(g.enchantment.unwrap().effects[0].magnitude, 80.0);
+        assert!(g.recipe.is_some());
+    }
+
+    fn candidate(name: &str, id: u32, slots: u32, effects: Vec<Effect>, forge: Vec<Ingredient>, temper: Vec<Ingredient>) -> Candidate {
+        Candidate { piece: Piece { plugin: "DX Druid Armor.esp".into(), id, name: name.into(), slots, value: 10, weight: 1.0, rating: 2.0 }, effects, ingredients: forge, tempering: temper }
+    }
+
+    #[test]
+    fn an_armour_can_be_added_to_a_group_and_taken_out_again() {
+        let belt = candidate(
+            "Quiver Belt",
+            0x30,
+            1 << 17,
+            vec![Effect { from: Some("Quiver Belt".into()), ..effect("Fortify Archery", 0x10, 25.0) }],
+            vec![ingredient("Leather", 1, 2), ingredient("Strips", 3, 2)],
+            vec![ingredient("Leather", 1, 1)],
+        );
+        // A group of the cape, with a recipe (leather 2) and no tempering, is added the belt.
+        let mut d = Draft::new(vec![cape_and_belt().remove(0)], &[], Vec::new(), vec![ingredient("Leather", 1, 2)], Vec::new()).unwrap();
+        d.ingredients[0].from = Some("Druid Cape".into());
+        d.value = "500".into();
+        d.add_piece(&belt);
+        assert_eq!(d.group.pieces.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Druid Cape", "Quiver Belt"]);
+        assert_eq!(slot_text(d.group.slots()), "46, 47");
+        assert_eq!(d.effects.len(), 1, "its effect comes with it");
+        let parts: Vec<(&str, u32, &str)> = d.ingredients.iter().map(|i| (i.name.as_str(), i.count, i.from.as_deref().unwrap())).collect();
+        assert_eq!(parts, [("Leather", 4, "Druid Cape, Quiver Belt"), ("Strips", 2, "Quiver Belt")], "what it needs is added to what the group needs");
+        assert!(d.temper_on && d.temper_ingredients.len() == 1, "a recipe with nothing in it comes on with the piece's");
+        assert_eq!(d.value, "500", "a stat set by hand is left alone");
+        // Adding it again does nothing.
+        d.add_piece(&belt);
+        assert_eq!((d.group.pieces.len(), d.effects.len(), d.ingredients[0].count), (2, 1, 4));
+        // Taking it out takes what came from it alone; what it shared stays for the user to change.
+        d.remove_piece(1);
+        assert_eq!(d.group.pieces.len(), 1);
+        assert!(d.effects.is_empty() && d.temper_ingredients.is_empty());
+        assert_eq!(d.ingredients.iter().map(|i| (i.name.as_str(), i.count)).collect::<Vec<_>>(), [("Leather", 4)]);
+        // The last piece stays.
+        d.remove_piece(0);
+        assert_eq!(d.group.pieces.len(), 1);
+    }
+
+    #[test]
+    fn a_group_can_leave_a_slot_so_something_else_can_be_worn_there() {
+        // The cape is on slot 46 and the belt on 47 (the back, where backpacks go).
+        let mut d = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new(), Vec::new()).unwrap();
+        let slot = |n: u32| 1u32 << (n - 30);
+        assert_eq!(d.finish(&[]).unwrap().slots, None, "as the pieces are: nothing is changed");
+        // Leaving 47 with nothing to take instead would leave the belt with no slot: said, and not saved.
+        d.group.slots = Some(slot(46));
+        let err = d.finish(&[]).unwrap_err();
+        assert!(err.contains("Druid Quiver Belt") && err.contains("no slot"), "{err}");
+        // Taking slot 60 instead gives the belt somewhere to go; the cape is left as it was.
+        d.group.slots = Some(slot(46) | slot(60));
+        let g = d.finish(&[]).unwrap();
+        assert_eq!(slot_text(g.slots()), "46, 60");
+        let [cape, belt] = [&g.pieces[0], &g.pieces[1]];
+        assert_eq!((slot_text(g.slots_of(cape)), slot_text(g.slots_of(belt))), ("46".to_string(), "60".to_string()));
+        assert!(overlaps(&g).is_empty());
+        // Ticking back what the pieces take is the pieces' own again, and a group with no slot at all is refused.
+        d.group.slots = Some(slot(46) | slot(47));
+        assert_eq!(d.finish(&[]).unwrap().slots, None);
+        d.group.slots = Some(0);
+        assert!(d.finish(&[]).unwrap_err().contains("slot"));
+        // Only taking a slot more gives it to every piece, and the two now share it: said.
+        d.group.slots = Some(slot(46) | slot(47) | slot(60));
+        let g = d.finish(&[]).unwrap();
+        assert_eq!(overlaps(&g), ["Druid Cape and Druid Quiver Belt (slot 60)"]);
+        // A group saved before slots could be changed has none changed.
+        assert_eq!(serde_json::from_str::<Group>(r#"{"object_id":2048,"editor_id":"X","name":"X","pieces":[],"value":null,"weight":null,"rating":null}"#).unwrap().slots, None);
+    }
+
+    #[test]
+    fn unticking_a_slot_moves_the_piece_that_was_on_it_to_a_free_one() {
+        let slot = |n: u32| 1u32 << (n - 30);
+        let mut d = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new(), Vec::new()).unwrap();
+        // The belt is on 47, the back. Unticking it moves the belt to a free slot, and says so; the cape is left alone.
+        d.set_slot(47, false);
+        let g = d.finish(&[]).unwrap();
+        assert_eq!(slot_text(g.slots()), "46, 60");
+        assert_eq!((slot_text(g.slots_of(&g.pieces[0])), slot_text(g.slots_of(&g.pieces[1]))), ("46".into(), "60".into()));
+        assert!(d.slots_note.as_deref().unwrap().contains("Druid Quiver Belt moved to slot 60"), "{:?}", d.slots_note);
+        // Ticking another slot puts it there instead (60 is given back by ticking it off: the belt then goes to the next free one).
+        d.set_slot(48, true);
+        d.set_slot(60, false);
+        let g = d.finish(&[]).unwrap();
+        assert_eq!(slot_text(g.slots()), "46, 48");
+        // Ticking 47 again, and everything is as the pieces are.
+        d.set_slot(47, true);
+        d.set_slot(48, false);
+        assert_eq!(d.finish(&[]).unwrap().slots, None);
+        // A piece already on 60 does not get it twice: the next free slot is used.
+        let mut with_60 = cape_and_belt();
+        with_60.push(Piece { slots: slot(60), name: "Pirate Belt".into(), id: 9, ..with_60[0].clone() });
+        let mut d = Draft::new(with_60, &[], Vec::new(), Vec::new(), Vec::new()).unwrap();
+        d.set_slot(47, false);
+        assert!(d.slots_note.as_deref().unwrap().contains("slot 61"), "{:?}", d.slots_note);
+        // No slot left to give: nothing is ticked, and saving says so.
+        let mut full = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new(), Vec::new()).unwrap();
+        full.group.pieces[0].slots = [60u32, 61, 48, 56, 57, 58, 59, 49].iter().fold(slot(46), |m, n| m | slot(*n));
+        full.set_slot(47, false);
+        assert_eq!(full.slots_note, None);
+        assert!(full.finish(&[]).unwrap_err().contains("no slot"));
     }
 
     #[test]

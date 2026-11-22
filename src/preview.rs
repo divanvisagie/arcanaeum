@@ -1981,7 +1981,7 @@ impl Preview {
         let mut restore = false;
         egui::Window::new("Put the edits in the game").collapsible(false).resizable(true).default_width(580.0).show(ctx, |ui| {
             ui.label(format!("Makes a mod, {}: the edited meshes as new files in one archive, {}, and a plugin that points the armour addons using the originals at them. It loads last. Nothing the game has is changed; untick the plugin in the Load Order and the originals are used again.", crate::gameapply::PLUGIN, crate::gameapply::ARCHIVE));
-            ui.label(format!("The groups you made are written to a second plugin, {}: each is a new armour in the game, worn as all its pieces.", crate::groups::PLUGIN));
+            ui.label("The groups you made are written to a plugin for each package, Arcanaeum Group <package>.esp: each group is a new armour in the game, worn as all its pieces.");
             ui.label("The editor always shows the game's own meshes, as if this mod were off, so your edits are against the originals and Reset goes back to them. After you change or reset edits, Update the mod.");
             ui.colored_label(egui::Color32::from_rgb(255, 200, 90), "It adds files to the game's Data folder: snapshot the game first: in the install's folder (/tank/games/gog for GOG), make snapshot before-<what>.");
             ui.separator();
@@ -2019,8 +2019,8 @@ impl Preview {
                     if done.plugin.is_some() {
                         made.push(format!("{} and {} with {} mesh file{}", crate::gameapply::PLUGIN, crate::gameapply::ARCHIVE, done.meshes, if done.meshes == 1 { "" } else { "s" }));
                     }
-                    if done.groups_plugin.is_some() {
-                        made.push(format!("{} with {} group{}", crate::groups::PLUGIN, plan.groups, if plan.groups == 1 { "" } else { "s" }));
+                    if !done.group_plugins.is_empty() {
+                        made.push(format!("{} package plugin{} with {} group{}", done.group_plugins.len(), if done.group_plugins.len() == 1 { "" } else { "s" }, plan.groups, if plan.groups == 1 { "" } else { "s" }));
                     }
                     self.notices.push(format!("Made {}; switched on", made.join(" and ")));
                 }
@@ -2059,7 +2059,7 @@ impl Preview {
                     reset_all = true;
                 }
                 let pieces = self.group_candidates();
-                if ui.add_enabled(pieces.len() > 1, egui::Button::new("Group…")).on_hover_text("Make one new armour of the armours ticked with Ctrl-click (and the selected one): worn as all of them together. Needs two or more armours.").clicked() {
+                if ui.add_enabled(!pieces.is_empty(), egui::Button::new("Group…")).on_hover_text("Make a new armour of the selected one and any ticked with Ctrl-click: worn as all of them together. Of one armour it is a copy to change: its stats, enchantment and recipes.").clicked() {
                     open_group = true;
                 }
                 if ui.button("Put in game…").on_hover_text("Make a mod of the saved edits: new meshes and a plugin you can untick in the Load Order. Asks first.").clicked() {
@@ -2118,7 +2118,7 @@ impl Preview {
                 for (gi, g) in self.groups.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(&g.name);
-                        ui.weak(format!("{} pieces, slot {}", g.pieces.len(), crate::groups::slot_text(g.slots())));
+                        ui.weak(format!("{} pieces, slot {}, in {}", g.pieces.len(), crate::groups::slot_text(g.slots()), g.package));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Change").on_hover_text("Change this group or remove it").clicked() {
                                 edit_group = Some(gi);
@@ -2316,6 +2316,34 @@ impl Preview {
         out
     }
 
+    /// Every armour in the item list, as something to add to a group: the piece, and its effects and recipes.
+    fn armour_candidates(&self) -> Vec<crate::groups::Candidate> {
+        let mut out: Vec<crate::groups::Candidate> = Vec::new();
+        for item in self.items.iter().flat_map(|p| p.items(self.sex)) {
+            let Some(origin) = item.origin.as_ref().filter(|o| o.weapon.is_none()) else { continue };
+            if let Some(known) = out.iter_mut().find(|c| c.piece.plugin.eq_ignore_ascii_case(&origin.defined_in) && c.piece.id == origin.form_id) {
+                known.piece.slots |= item.slots;
+                continue;
+            }
+            let piece = crate::groups::Piece {
+                plugin: origin.defined_in.clone(),
+                id: origin.form_id,
+                name: item.name.clone().unwrap_or_else(|| origin.editor_id.clone()),
+                slots: item.slots,
+                value: origin.stats.value,
+                weight: origin.stats.weight,
+                rating: origin.stats.rating,
+            };
+            out.push(crate::groups::Candidate {
+                effects: self.piece_effects(std::slice::from_ref(&piece)),
+                ingredients: self.piece_ingredients(&piece, false),
+                tempering: self.piece_ingredients(&piece, true),
+                piece,
+            });
+        }
+        out
+    }
+
     /// The forge recipe of one piece as ingredients (or what improving it takes), empty when it has none.
     fn piece_ingredients(&self, piece: &crate::groups::Piece, tempering: bool) -> Vec<crate::groups::Ingredient> {
         let item = self.items.iter().flat_map(|p| p.items(self.sex)).find(|i| {
@@ -2383,8 +2411,10 @@ impl Preview {
         let available = self.available_effects();
         let components = self.available_ingredients();
         let choices = self.choices.clone();
+        let candidates = self.armour_candidates();
         let Some(draft) = &mut self.group_draft else { return };
-        if let Some(outcome) = crate::groups::window(ctx, draft, &self.groups, &available, &components, choices.as_deref()) {
+        let offers = crate::groups::Offers { effects: &available, components: &components, choices: choices.as_deref(), candidates: &candidates };
+        if let Some(outcome) = crate::groups::window(ctx, draft, &self.groups, offers) {
             self.apply_group_outcome(outcome);
         }
     }
@@ -2986,7 +3016,7 @@ impl Preview {
         match cmd {
             "groups" => {
                 let list: Vec<serde_json::Value> = self.groups.iter().map(|g| json!({
-                    "name": g.name, "editor_id": g.editor_id, "id": format!("{:X}", g.object_id), "slots": crate::groups::slot_text(g.slots()),
+                    "name": g.name, "package": g.package, "editor_id": g.editor_id, "id": format!("{:X}", g.object_id), "slots": crate::groups::slot_text(g.slots()),
                     "pieces": g.pieces.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), "value": g.value(), "weight": g.weight(), "rating": g.rating(),
                 })).collect();
                 let choices = self.choices.as_ref().map(|c| json!({ "effects": c.effects.len(), "worn_effects": c.effects.iter().filter(|(_, w)| *w).count(), "enchantments": c.enchantments.len(), "items": c.items.len() }));
@@ -3020,11 +3050,35 @@ impl Preview {
                         draft.group.editor_id = crate::groups::editor_id_for(name);
                     }
                 }
+                if let Some(package) = text("package") {
+                    draft.package = package.to_string();
+                }
                 if flag("save").unwrap_or(false) {
                     let group = draft.finish(&self.groups)?;
                     self.apply_group_outcome(crate::groups::Outcome::Save(group));
                 }
                 Ok(json!({ "ok": true, "window": self.group_draft.is_some(), "groups": self.groups.len() }))
+            }
+            "group_add" => {
+                // Open a saved group and add the armours of items=A,B to it, as "Add a piece…" does; save=true saves it.
+                let name = text("name").ok_or("group_add needs name=GROUP and items=A,B")?;
+                let i = self.groups.iter().position(|g| g.name.eq_ignore_ascii_case(name) || g.editor_id.eq_ignore_ascii_case(name)).ok_or_else(|| format!("no group {name:?}"))?;
+                let mut draft = crate::groups::Draft::of(i, &self.groups[i]);
+                let candidates = self.armour_candidates();
+                for q in text("items").ok_or("group_add needs items=A,B")?.split(',').map(str::trim).filter(|q| !q.is_empty()) {
+                    let path = self.find_item(q)?;
+                    let item = self.items.iter().flat_map(|p| p.items(self.sex)).find(|it| it.path == path).ok_or("no such item")?;
+                    let origin = item.origin.as_ref().ok_or("that item is not an armour from the game")?;
+                    let found = candidates.iter().find(|c| c.piece.id == origin.form_id && c.piece.plugin.eq_ignore_ascii_case(&origin.defined_in)).ok_or("that item can't be added to a group")?;
+                    draft.add_piece(found);
+                }
+                let pieces: Vec<String> = draft.group.pieces.iter().map(|p| p.name.clone()).collect();
+                self.group_draft = Some(draft);
+                if flag("save").unwrap_or(false) {
+                    let group = self.group_draft.as_ref().expect("set above").finish(&self.groups)?;
+                    self.apply_group_outcome(crate::groups::Outcome::Save(group));
+                }
+                Ok(json!({ "ok": true, "pieces": pieces, "window": self.group_draft.is_some() }))
             }
             "group_change" => {
                 // Open a saved group in the window, as the Change button does.
@@ -3184,10 +3238,10 @@ impl Preview {
                 let files: Vec<serde_json::Value> = plan.files.iter().map(|f| json!({ "path": f.path, "from": f.from, "moved": f.moved, "shapes": f.shapes })).collect();
                 let wrote = if let Some(folder) = text("stage") {
                     let w = crate::gameapply::stage(Path::new(folder), &plan).map_err(|e| format!("{e:#}"))?;
-                    Some(w.files.len() + usize::from(w.plugin.is_some()) + usize::from(w.groups_plugin.is_some()))
+                    Some(w.files.len() + usize::from(w.plugin.is_some()) + w.group_plugins.len())
                 } else if flag("confirm").unwrap_or(false) {
                     let w = crate::gameapply::write(&paths.data_dir, &paths.plugins_txt, &dir, &plan).map_err(|e| format!("{e:#}"))?;
-                    Some(usize::from(w.archive.is_some()) + usize::from(w.plugin.is_some()) + usize::from(w.groups_plugin.is_some()))
+                    Some(usize::from(w.archive.is_some()) + usize::from(w.plugin.is_some()) + w.group_plugins.len())
                 } else {
                     None
                 };

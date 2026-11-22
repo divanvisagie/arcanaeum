@@ -64,6 +64,8 @@ enum Do {
     RenameTo(String),
     CancelRename,
     Reload,
+    /// Read the plugins and Plugins.txt again (the Load Order's Refresh), unapplied switches kept.
+    RefreshLoadOrder,
     /// Start the game (Linux).
     #[cfg(target_os = "linux")]
     Launch(launch::Mode),
@@ -910,6 +912,11 @@ impl App {
                 }
             }
             Do::CancelRename => self.renaming = None,
+            Do::RefreshLoadOrder => {
+                if let Some(paths) = self.paths().cloned() {
+                    self.loader.send(Command::ReadSetup(paths));
+                }
+            }
             Do::Reload => {
                 if let Some(paths) = self.paths().cloned() {
                     self.loader.send(Command::ReadSetup(paths));
@@ -927,6 +934,12 @@ impl App {
             Do::Select(selection) => {
                 if let Selection::Save(path) = &selection {
                     self.loader.send(Command::OpenSave(path.clone()));
+                }
+                // Plugins are made while the app is open (Put in game, the hair patch): the load order is read again on the way in.
+                if selection == Selection::LoadOrder && self.selection != Selection::LoadOrder {
+                    if let Some(paths) = self.paths().cloned() {
+                        self.loader.send(Command::ReadSetup(paths));
+                    }
                 }
                 if let Selection::Save(path) = &selection {
                     self.last_save = Some(path.clone());
@@ -1129,7 +1142,14 @@ impl App {
         let colours = self.colours(ui);
 
         ui.add_space(6.0);
-        ui.heading("Load Order");
+        ui.horizontal(|ui| {
+            ui.heading("Load Order");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Refresh").on_hover_text("Read the plugins and Plugins.txt again (switching to this tab does too)").clicked() {
+                    actions.push(Do::RefreshLoadOrder);
+                }
+            });
+        });
         ui.add(
             egui::Label::new(egui::RichText::new(paths.plugins_txt.display().to_string()).weak())
                 .truncate(),

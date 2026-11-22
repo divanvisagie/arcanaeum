@@ -4,7 +4,7 @@ Date: 2026-11-22
 
 ## Status
 
-Proposed. The aim and the spike below are settled with the user; the dialog, the stats and the enchantment merge are the plan, not yet built. This is the "new and merged items" half that ADR-0041 left open.
+Accepted and built. Partly superseded by [ADR-0052](0052-a-package-is-a-standalone-mod-of-groups-with-its-own-meshes.md): groups go in packages (a plugin each, not one shared `Arcanaeum Groups.esp`), and will get meshes of their own instead of listing the originals' addons. This is the "new and merged items" half that ADR-0041 left open.
 
 ## Context
 

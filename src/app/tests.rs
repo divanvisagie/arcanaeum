@@ -403,6 +403,37 @@ fn a_gog_install_is_set_up_in_settings() {
     assert!(screen.contains("Mod.esp") && screen.contains("Active"), "{screen}");
 }
 
+/// A plugin made while the app is open (Put in game, the hair patch) shows in the Load Order when the tab is switched to, and Refresh reads
+/// the plugins again.
+#[cfg(not(windows))]
+#[test]
+fn a_plugin_made_while_the_app_is_open_shows_in_the_load_order_on_switching_to_it() {
+    let (game, plugins_txt) = fake_install("arcanaeum_refresh");
+    let config = Config::with(Install {
+        game_folder: Some(game.clone()),
+        save_folder: Some(empty_dir("arcanaeum_refresh_saves")),
+        ..Install::named("Steam")
+    });
+    let ctx = egui::Context::default();
+    let mut app = App::with_context(&ctx, config);
+    let screen = settle(&mut app, &ctx);
+    assert!(screen.contains("Other.esp") && !screen.contains("Later.esp"), "{screen}");
+    // Away from the load order, a plugin appears: in Data and in Plugins.txt.
+    click_text(&mut app, &ctx, "Characters");
+    std::fs::write(game.join("Data/Later.esp"), b"").unwrap();
+    std::fs::write(&plugins_txt, "*Other.esp\nMod.esp\n*Later.esp\n").unwrap();
+    click_text(&mut app, &ctx, "Load Order");
+    let screen = settle(&mut app, &ctx);
+    assert!(screen.contains("Later.esp"), "the load order was read again on the way in:\n{screen}");
+    // Another appears while the tab is shown: the Refresh button finds it.
+    std::fs::write(game.join("Data/Latest.esp"), b"").unwrap();
+    std::fs::write(&plugins_txt, "*Other.esp\nMod.esp\n*Later.esp\n*Latest.esp\n").unwrap();
+    assert!(!frame(&mut app, &ctx).contains("Latest.esp"));
+    click_text(&mut app, &ctx, "Refresh");
+    let screen = settle(&mut app, &ctx);
+    assert!(screen.contains("Latest.esp"), "{screen}");
+}
+
 /// Steam's copy in one tab, GOG's in another: a click on a tab shows its
 /// copy, but not while changes to the shown one wait to be applied.
 #[cfg(not(windows))]
