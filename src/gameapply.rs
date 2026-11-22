@@ -183,6 +183,11 @@ fn plan_groups(plan: &mut Plan, catalog: &ArmourCatalog, groups: &[crate::groups
                 editor_id: format!("{}Recipe", g.editor_id),
                 ingredients: r.ingredients.iter().map(|i| skyplug_core::armour::GroupIngredient { item: FormKey { plugin: i.plugin.clone(), id: i.id }, count: i.count }).collect(),
             }),
+            tempering: g.tempering.as_ref().map(|r| skyplug_core::armour::GroupRecipe {
+                object_id: r.object_id,
+                editor_id: format!("{}Temper", g.editor_id),
+                ingredients: r.ingredients.iter().map(|i| skyplug_core::armour::GroupIngredient { item: FormKey { plugin: i.plugin.clone(), id: i.id }, count: i.count }).collect(),
+            }),
         };
         match catalog.group_plugin(std::slice::from_ref(&spec), "") {
             Ok(_) => specs.push(spec),
@@ -457,6 +462,7 @@ mod tests {
             rating: None,
             enchantment: None,
             recipe: None,
+            tempering: None,
         };
         let resolver = AssetResolver::for_game(&paths).unwrap();
         // Groups and no edits: the groups plugin alone is made, and switched on.

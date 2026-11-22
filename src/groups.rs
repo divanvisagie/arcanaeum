@@ -85,12 +85,22 @@ pub struct Ingredient {
     pub from: Option<String>,
 }
 
-/// How a group is made at the smithing forge.
+/// How a group is made at the smithing forge, or (as a group's tempering) what improving it at the armour workbench takes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Recipe {
     /// The record's ID in the plugin, kept like the group's.
     pub object_id: u32,
     pub ingredients: Vec<Ingredient>,
+}
+
+/// Everything the pickers can offer besides what the outfit has, read from the load order on another thread: every magic effect (the
+/// flag: it works while worn), the enchantments armour can have (a name and its effects), and the items that can be ingredients (the
+/// flag: an alchemy ingredient, not a miscellaneous item).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Choices {
+    pub effects: Vec<(Effect, bool)>,
+    pub enchantments: Vec<(String, Vec<Effect>)>,
+    pub items: Vec<(Ingredient, bool)>,
 }
 
 /// The ingredients of these pieces' recipes added up: an item two pieces both need is one entry with the counts added, in the order the
@@ -130,6 +140,9 @@ pub struct Group {
     /// `None`: the group can't be made at the forge.
     #[serde(default)]
     pub recipe: Option<Recipe>,
+    /// `None`: the group can't be improved at the armour workbench.
+    #[serde(default)]
+    pub tempering: Option<Recipe>,
 }
 
 impl Group {
@@ -185,7 +198,9 @@ fn valid_editor_id(id: &str) -> bool {
 
 /// Every ID the groups use: their own and their enchantments'.
 fn ids_used(groups: &[Group]) -> impl Iterator<Item = u32> + '_ {
-    groups.iter().flat_map(|g| std::iter::once(g.object_id).chain(g.enchantment.as_ref().map(|e| e.object_id)).chain(g.recipe.as_ref().map(|r| r.object_id)))
+    groups.iter().flat_map(|g| {
+        std::iter::once(g.object_id).chain(g.enchantment.as_ref().map(|e| e.object_id)).chain(g.recipe.as_ref().map(|r| r.object_id)).chain(g.tempering.as_ref().map(|r| r.object_id))
+    })
 }
 
 /// The first free ID of a light plugin's range, or `None` when all are used.
@@ -234,6 +249,10 @@ pub struct Draft {
     pub recipe_on: bool,
     pub ingredients: Vec<Ingredient>,
     pub recipe_id: Option<u32>,
+    /// Improved at the armour workbench, and with what (as edited), with the ID the recipe had.
+    pub temper_on: bool,
+    pub temper_ingredients: Vec<Ingredient>,
+    pub temper_id: Option<u32>,
     /// The editor ID follows the name until it is typed in.
     pub editor_id_by_hand: bool,
     pub error: Option<String>,
@@ -252,12 +271,30 @@ impl Draft {
     /// A new group of these pieces: named for its first piece until the user says otherwise.
     /// `effects` are the enchantments of the pieces, the group's to start with.
     /// `ingredients` are the pieces' recipes added up: the group's recipe to start with.
-    pub fn new(pieces: Vec<Piece>, groups: &[Group], effects: Vec<Effect>, ingredients: Vec<Ingredient>) -> Result<Self, String> {
+    /// `tempering` are the pieces' tempering recipes added up.
+    pub fn new(pieces: Vec<Piece>, groups: &[Group], effects: Vec<Effect>, ingredients: Vec<Ingredient>, tempering: Vec<Ingredient>) -> Result<Self, String> {
         let object_id = next_object_id(groups).ok_or("The plugin has no room for another group")?;
         let name = format!("{} set", pieces.first().map(|p| p.name.as_str()).unwrap_or("New"));
-        let group = Group { object_id, editor_id: editor_id_for(&name), name, pieces, value: None, weight: None, rating: None, enchantment: None, recipe: None };
-        let recipe_on = !ingredients.is_empty();
-        Ok(Self { index: None, group, value: String::new(), weight: String::new(), rating: String::new(), ench_name: String::new(), effects, ench_id: None, recipe_on, ingredients, recipe_id: None, editor_id_by_hand: false, error: None })
+        let group = Group { object_id, editor_id: editor_id_for(&name), name, pieces, value: None, weight: None, rating: None, enchantment: None, recipe: None, tempering: None };
+        let (recipe_on, temper_on) = (!ingredients.is_empty(), !tempering.is_empty());
+        Ok(Self {
+            index: None,
+            group,
+            value: String::new(),
+            weight: String::new(),
+            rating: String::new(),
+            ench_name: String::new(),
+            effects,
+            ench_id: None,
+            recipe_on,
+            ingredients,
+            recipe_id: None,
+            temper_on,
+            temper_ingredients: tempering,
+            temper_id: None,
+            editor_id_by_hand: false,
+            error: None,
+        })
     }
 
     /// An existing group, to change.
@@ -274,6 +311,9 @@ impl Draft {
             recipe_on: group.recipe.is_some(),
             ingredients: group.recipe.as_ref().map(|r| r.ingredients.clone()).unwrap_or_default(),
             recipe_id: group.recipe.as_ref().map(|r| r.object_id),
+            temper_on: group.tempering.is_some(),
+            temper_ingredients: group.tempering.as_ref().map(|r| r.ingredients.clone()).unwrap_or_default(),
+            temper_id: group.tempering.as_ref().map(|r| r.object_id),
             editor_id_by_hand: true,
             group: group.clone(),
             error: None,
@@ -319,17 +359,228 @@ impl Draft {
             Ok(id)
         };
         g.enchantment = if self.effects.is_empty() { None } else { Some(Enchant { object_id: take(self.ench_id)?, name, effects: self.effects.clone() }) };
-        if self.ingredients.iter().any(|i| i.count == 0 || i.count > 9999) {
+        if self.ingredients.iter().chain(&self.temper_ingredients).any(|i| i.count == 0 || i.count > 9999) {
             return Err("An ingredient's count is between 1 and 9999".into());
         }
         g.recipe = if self.recipe_on && !self.ingredients.is_empty() { Some(Recipe { object_id: take(self.recipe_id)?, ingredients: self.ingredients.clone() }) } else { None };
+        g.tempering = if self.temper_on && !self.temper_ingredients.is_empty() { Some(Recipe { object_id: take(self.temper_id)?, ingredients: self.temper_ingredients.clone() }) } else { None };
         Ok(g)
     }
 }
 
+/// The search box of a picker: what is typed is kept between frames, and the box has the focus while the pop-up is open.
+fn search_box(ui: &mut egui::Ui, id: egui::Id, hint: &str) -> String {
+    let mut query: String = ui.data_mut(|d| d.get_temp(id).unwrap_or_default());
+    let edit = ui.add(egui::TextEdit::singleline(&mut query).hint_text(hint).desired_width(300.0));
+    edit.request_focus();
+    ui.data_mut(|d| d.insert_temp(id, query.clone()));
+    query.trim().to_lowercase()
+}
+
+/// Forget what was typed, for the next time the pop-up opens.
+fn clear_search(ui: &egui::Ui, id: egui::Id) {
+    ui.data_mut(|d| d.insert_temp(id, String::new()));
+}
+
+/// One line of a picker's list: a heading, or something to choose with the number it comes back as.
+enum Row {
+    Head(String),
+    Entry(String, usize),
+}
+
+/// A scrolling list of rows, drawn only as far as they are in view (a list can have thousands). Gives the number of the one clicked.
+fn row_list(ui: &mut egui::Ui, rows: &[Row]) -> Option<usize> {
+    let mut chosen = None;
+    let height = ui.spacing().interact_size.y;
+    egui::ScrollArea::vertical().max_height(280.0).min_scrolled_height(280.0).auto_shrink([false, false]).show_rows(ui, height, rows.len(), |ui, range| {
+        for row in &rows[range] {
+            match row {
+                Row::Head(text) => {
+                    ui.weak(text);
+                }
+                Row::Entry(label, number) => {
+                    if ui.selectable_label(false, label).clicked() {
+                        chosen = Some(*number);
+                    }
+                }
+            }
+        }
+    });
+    chosen
+}
+
+/// Which list the effect picker shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EffectTab {
+    Effects,
+    Enchantments,
+}
+
+/// A drop-down with a search box to add effects: the outfit's own first, then every magic effect in the game (narrowed with a tick to the
+/// ones that work while worn, which is on to begin with), or, on the other tab, every enchantment armour has in the game, which adds all
+/// its effects at once. A found effect starts at a strength of 10.
+fn pick_effect(ui: &mut egui::Ui, top: &[Effect], effects: &[(Effect, bool)], enchantments: &[(String, Vec<Effect>)]) -> Vec<Effect> {
+    let id = ui.id().with("effect-search");
+    let (tab_id, worn_id) = (id.with("tab"), id.with("worn"));
+    let mut chosen: Vec<Effect> = Vec::new();
+    egui::ComboBox::from_id_salt("group-add-effect")
+        .selected_text("Add an effect…")
+        .width(340.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show_ui(ui, |ui| {
+            let query = search_box(ui, id, &format!("Search {} effects and {} enchantments", effects.len(), enchantments.len()));
+            let mut tab: EffectTab = ui.data_mut(|d| d.get_temp(tab_id).unwrap_or(EffectTab::Effects));
+            let mut worn_only: bool = ui.data_mut(|d| d.get_temp(worn_id).unwrap_or(true));
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut tab, EffectTab::Effects, "Effects");
+                ui.selectable_value(&mut tab, EffectTab::Enchantments, "Enchantments");
+                if tab == EffectTab::Effects {
+                    ui.checkbox(&mut worn_only, "Only ones that work while worn").on_hover_text("Other effects can be added, but they do nothing, or something the game did not mean, on armour.");
+                }
+            });
+            ui.data_mut(|d| {
+                d.insert_temp(tab_id, tab);
+                d.insert_temp(worn_id, worn_only);
+            });
+            let hit = |name: &str| query.is_empty() || name.to_lowercase().contains(&query);
+            let mut rows: Vec<Row> = Vec::new();
+            // What each row's number means: the outfit's effect, a game effect, or an enchantment.
+            let mut effect_numbers: Vec<usize> = Vec::new();
+            match tab {
+                EffectTab::Effects => {
+                    let tops: Vec<usize> = (0..top.len()).filter(|&i| hit(&top[i].name)).collect();
+                    if !tops.is_empty() {
+                        rows.push(Row::Head("In this outfit".into()));
+                    }
+                    for i in tops {
+                        let from = top[i].from.as_deref().map(|f| format!("   (from {f})")).unwrap_or_default();
+                        rows.push(Row::Entry(format!("{}{from}", top[i].text()), i));
+                    }
+                    effect_numbers = (0..effects.len()).filter(|&j| hit(&effects[j].0.name) && (!worn_only || effects[j].1) && !top.iter().any(|t| t.same_effect(&effects[j].0))).collect();
+                    if effects.is_empty() {
+                        rows.push(Row::Head("Reading the game's effects…".into()));
+                    } else if effect_numbers.is_empty() {
+                        rows.push(Row::Head("No other effect matches".into()));
+                    } else {
+                        rows.push(Row::Head(format!("In the game ({})", effect_numbers.len())));
+                    }
+                    for (n, &j) in effect_numbers.iter().enumerate() {
+                        rows.push(Row::Entry(effects[j].0.name.clone(), top.len() + n));
+                    }
+                }
+                EffectTab::Enchantments => {
+                    let found: Vec<usize> = (0..enchantments.len()).filter(|&i| hit(&enchantments[i].0) || enchantments[i].1.iter().any(|e| hit(&e.name))).collect();
+                    rows.push(Row::Head(if enchantments.is_empty() { "Reading the game's enchantments…".into() } else { format!("Enchantments ({}): adds all their effects", found.len()) }));
+                    for i in found {
+                        let effects: Vec<String> = enchantments[i].1.iter().map(Effect::text).collect();
+                        rows.push(Row::Entry(format!("{}   —   {}", enchantments[i].0, effects.join(", ")), i));
+                    }
+                }
+            }
+            if let Some(number) = row_list(ui, &rows) {
+                match tab {
+                    EffectTab::Effects if number < top.len() => chosen.push(top[number].clone()),
+                    EffectTab::Effects => chosen.push(effects[effect_numbers[number - top.len()]].0.clone()),
+                    EffectTab::Enchantments => chosen.extend(enchantments[number].1.iter().map(|e| Effect { from: Some(enchantments[number].0.clone()), ..e.clone() })),
+                }
+                clear_search(ui, id);
+                ui.close();
+            }
+        });
+    chosen
+}
+
+/// Which kind of item the ingredient search shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    All,
+    Misc,
+    Ingredients,
+}
+
+/// A drop-down with a search box to add an ingredient: the ones in the outfit's recipes first, then every miscellaneous item and alchemy
+/// ingredient of the game, narrowed as you type and with the buttons to either kind. A found item starts at a count of 1.
+fn pick_ingredient(ui: &mut egui::Ui, salt: &str, top: &[Ingredient], all: &[(Ingredient, bool)]) -> Option<Ingredient> {
+    let id = ui.id().with(("ingredient-search", salt));
+    let kind_id = id.with("kind");
+    let mut chosen = None;
+    egui::ComboBox::from_id_salt(("group-add-ingredient", salt))
+        .selected_text("Add an ingredient…")
+        .width(340.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show_ui(ui, |ui| {
+            let query = search_box(ui, id, &format!("Search {} items", all.len()));
+            let mut kind: Kind = ui.data_mut(|d| d.get_temp(kind_id).unwrap_or(Kind::All));
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut kind, Kind::All, "All");
+                ui.selectable_value(&mut kind, Kind::Misc, "Miscellaneous");
+                ui.selectable_value(&mut kind, Kind::Ingredients, "Alchemy ingredients");
+            });
+            ui.data_mut(|d| d.insert_temp(kind_id, kind));
+            let hit = |name: &str| query.is_empty() || name.to_lowercase().contains(&query);
+            let right_kind = |alchemy: bool| kind == Kind::All || alchemy == (kind == Kind::Ingredients);
+            let same = |a: &Ingredient, b: &Ingredient| a.id == b.id && a.plugin.eq_ignore_ascii_case(&b.plugin);
+            let mut rows: Vec<Row> = Vec::new();
+            // The outfit's own, unless the kind rules them out (the kind of one is what the game's list says it is).
+            let tops: Vec<usize> =
+                (0..top.len()).filter(|&i| hit(&top[i].name) && all.iter().find(|(a, _)| same(a, &top[i])).is_none_or(|(_, alchemy)| right_kind(*alchemy))).collect();
+            if !tops.is_empty() {
+                rows.push(Row::Head("In this outfit".into()));
+            }
+            for i in tops {
+                rows.push(Row::Entry(format!("{} x{}", top[i].name, top[i].count), i));
+            }
+            let found: Vec<usize> = (0..all.len()).filter(|&j| hit(&all[j].0.name) && right_kind(all[j].1) && !top.iter().any(|t| same(t, &all[j].0))).collect();
+            if all.is_empty() {
+                rows.push(Row::Head("Reading the game's items…".into()));
+            } else if found.is_empty() {
+                rows.push(Row::Head("No other item matches".into()));
+            } else {
+                rows.push(Row::Head(format!("In the game ({})", found.len())));
+            }
+            for (n, &j) in found.iter().enumerate() {
+                let alchemy = if all[j].1 { "   (alchemy)" } else { "" };
+                rows.push(Row::Entry(format!("{}{alchemy}", all[j].0.name), top.len() + n));
+            }
+            if let Some(number) = row_list(ui, &rows) {
+                chosen = Some(if number < top.len() { top[number].clone() } else { all[found[number - top.len()]].0.clone() });
+                clear_search(ui, id);
+                ui.close();
+            }
+        });
+    chosen.map(|c| Ingredient { from: None, ..c })
+}
+
+/// A recipe's ingredients as a list to change (a count, a × to take one out) with the picker under it.
+fn ingredient_list(ui: &mut egui::Ui, salt: &str, ingredients: &mut Vec<Ingredient>, top: &[Ingredient], choices: Option<&Choices>) {
+    let mut remove = None;
+    egui::Grid::new(("group-ingredients", salt)).num_columns(4).spacing([10.0, 3.0]).show(ui, |ui| {
+        for (i, c) in ingredients.iter_mut().enumerate() {
+            ui.label(&c.name);
+            ui.add(egui::DragValue::new(&mut c.count).range(1..=9999).speed(0.2));
+            ui.weak(c.from.as_deref().map(|f| format!("from {f}")).unwrap_or_else(|| "added".into()));
+            if ui.small_button("×").on_hover_text("Take this ingredient out").clicked() {
+                remove = Some(i);
+            }
+            ui.end_row();
+        }
+    });
+    if let Some(i) = remove {
+        ingredients.remove(i);
+    }
+    let present: Vec<(String, u32)> = ingredients.iter().map(|i| (i.plugin.to_ascii_lowercase(), i.id)).collect();
+    let top: Vec<Ingredient> = top.iter().filter(|c| !present.contains(&(c.plugin.to_ascii_lowercase(), c.id))).cloned().collect();
+    if let Some(c) = pick_ingredient(ui, salt, &top, choices.map(|c| c.items.as_slice()).unwrap_or(&[])) {
+        if !present.contains(&(c.plugin.to_ascii_lowercase(), c.id)) {
+            ingredients.push(c);
+        }
+    }
+}
+
 /// The window. Returns what the user chose this frame, if anything; the caller keeps the draft until then.
-/// `available` are effects and `components` ingredients the user may add (those of the other items in the list).
-pub fn window(ctx: &egui::Context, draft: &mut Draft, others: &[Group], available: &[Effect], components: &[Ingredient]) -> Option<Outcome> {
+/// `available` are effects and `components` ingredients the user may add from the outfit (shown first); `choices` is everything else in
+/// the game, to search, once it has been read.
+pub fn window(ctx: &egui::Context, draft: &mut Draft, others: &[Group], available: &[Effect], components: &[Ingredient], choices: Option<&Choices>) -> Option<Outcome> {
     let mut outcome = None;
     let title = if draft.index.is_some() { "Change the group" } else { "New armour from a group" };
     // The body scrolls when the window is short; Save and Cancel stay under it.
@@ -410,22 +661,9 @@ pub fn window(ctx: &egui::Context, draft: &mut Draft, others: &[Group], availabl
         if let Some(i) = remove {
             draft.effects.remove(i);
         }
-        let addable: Vec<&Effect> = available.iter().filter(|a| !draft.effects.iter().any(|e| e.same_effect(a) && e.magnitude == a.magnitude)).collect();
-        if !addable.is_empty() {
-            let mut add = None;
-            egui::ComboBox::from_id_salt("group-add-effect").selected_text("Add an effect…").width(260.0).show_ui(ui, |ui| {
-                for (i, a) in addable.iter().enumerate() {
-                    let from = a.from.as_deref().map(|f| format!("  (from {f})")).unwrap_or_default();
-                    if ui.selectable_label(false, format!("{}{from}", a.text())).clicked() {
-                        add = Some(i);
-                    }
-                }
-            });
-            if let Some(i) = add {
-                let mut e = addable[i].clone();
-                e.from = Some(e.from.map(|f| format!("{f}, added")).unwrap_or_else(|| "added".into()));
-                draft.effects.push(e);
-            }
+        for mut e in pick_effect(ui, available, choices.map(|c| c.effects.as_slice()).unwrap_or(&[]), choices.map(|c| c.enchantments.as_slice()).unwrap_or(&[])) {
+            e.from = Some(e.from.map(|f| format!("{f}, added")).unwrap_or_else(|| "added".into()));
+            draft.effects.push(e);
         }
         if !draft.effects.is_empty() {
             egui::Grid::new("group-ench-name").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
@@ -440,36 +678,17 @@ pub fn window(ctx: &egui::Context, draft: &mut Draft, others: &[Group], availabl
             if draft.ingredients.is_empty() {
                 ui.weak("None of the pieces has a forge recipe: add what it takes.");
             }
-            let mut remove = None;
-            egui::Grid::new("group-ingredients").num_columns(4).spacing([10.0, 3.0]).show(ui, |ui| {
-                for (i, c) in draft.ingredients.iter_mut().enumerate() {
-                    ui.label(&c.name);
-                    ui.add(egui::DragValue::new(&mut c.count).range(1..=9999).speed(0.2));
-                    ui.weak(c.from.as_deref().map(|f| format!("from {f}")).unwrap_or_else(|| "added".into()));
-                    if ui.small_button("×").on_hover_text("Take this ingredient out").clicked() {
-                        remove = Some(i);
-                    }
-                    ui.end_row();
-                }
-            });
-            if let Some(i) = remove {
-                draft.ingredients.remove(i);
-            }
-            let addable: Vec<&Ingredient> = components.iter().filter(|c| !draft.ingredients.iter().any(|d| d.id == c.id && d.plugin.eq_ignore_ascii_case(&c.plugin))).collect();
-            if !addable.is_empty() {
-                let mut add = None;
-                egui::ComboBox::from_id_salt("group-add-ingredient").selected_text("Add an ingredient…").width(260.0).show_ui(ui, |ui| {
-                    for (i, c) in addable.iter().enumerate() {
-                        if ui.selectable_label(false, format!("{} x{}", c.name, c.count)).clicked() {
-                            add = Some(i);
-                        }
-                    }
-                });
-                if let Some(i) = add {
-                    draft.ingredients.push(Ingredient { from: None, ..addable[i].clone() });
-                }
-            }
+            ingredient_list(ui, "forge", &mut draft.ingredients, components, choices);
             ui.weak("No conditions: anyone at a forge can make it.");
+        }
+        ui.add_space(6.0);
+        ui.checkbox(&mut draft.temper_on, "Can be improved at the armour workbench").on_hover_text("Without it, the armour is not in the list of what can be improved. It starts as the pieces' own tempering recipes added up.");
+        if draft.temper_on {
+            if draft.temper_ingredients.is_empty() {
+                ui.weak("None of the pieces can be improved: add what it takes (one leather or one ingot is usual).");
+            }
+            ingredient_list(ui, "temper", &mut draft.temper_ingredients, components, choices);
+            ui.weak("Like every armour, improving an enchanted one needs the Arcane Blacksmith perk.");
         }
         ui.add_space(4.0);
         ui.weak(format!("Put in game writes it to {PLUGIN}. Effects act while it is worn."));
@@ -518,7 +737,7 @@ mod tests {
 
     #[test]
     fn a_group_wears_the_slots_of_its_pieces_and_adds_up_their_stats_unless_it_sets_its_own() {
-        let mut d = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new()).unwrap();
+        let mut d = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new(), Vec::new()).unwrap();
         let g = d.finish(&[]).unwrap();
         assert_eq!(slot_text(g.slots()), "46, 47");
         assert_eq!((g.value(), g.weight(), g.rating()), (128, 3.0, 6.0));
@@ -534,12 +753,12 @@ mod tests {
 
     #[test]
     fn a_new_group_is_named_for_its_first_piece_and_gets_the_first_free_id() {
-        let d = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new()).unwrap();
+        let d = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new(), Vec::new()).unwrap();
         assert_eq!(d.group.name, "Druid Cape set");
         assert_eq!(d.group.editor_id, "ArcGroupDruidCapeSet");
         assert_eq!(d.group.object_id, 0x800);
         let first = d.finish(&[]).unwrap();
-        let second = Draft::new(cape_and_belt(), &[first.clone()], Vec::new(), Vec::new()).unwrap();
+        let second = Draft::new(cape_and_belt(), &[first.clone()], Vec::new(), Vec::new(), Vec::new()).unwrap();
         assert_eq!(second.group.object_id, 0x801, "an ID in use is not given again");
         let mut gone = vec![first.clone(), Group { object_id: 0x801, ..first.clone() }];
         gone.remove(0);
@@ -549,7 +768,7 @@ mod tests {
 
     #[test]
     fn mistakes_are_said_and_a_changed_group_may_keep_its_own_editor_id() {
-        let mut d = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new()).unwrap();
+        let mut d = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new(), Vec::new()).unwrap();
         d.group.name = "  ".into();
         assert!(d.finish(&[]).unwrap_err().contains("name"));
         d.group.name = "Cape and Belt".into();
@@ -561,7 +780,7 @@ mod tests {
         d.weight.clear();
         let saved = d.finish(&[]).unwrap();
         // Another new group can't take its editor ID (in any case); the group itself, changed, can keep it.
-        let mut other = Draft::new(cape_and_belt(), &[saved.clone()], Vec::new(), Vec::new()).unwrap();
+        let mut other = Draft::new(cape_and_belt(), &[saved.clone()], Vec::new(), Vec::new(), Vec::new()).unwrap();
         other.group.editor_id = "arcgroupcapeandbelt".into();
         assert!(other.finish(&[saved.clone()]).unwrap_err().contains("Another group"));
         let again = Draft::of(0, &saved);
@@ -575,7 +794,7 @@ mod tests {
     #[test]
     fn a_group_starts_with_the_effects_of_its_pieces_which_can_be_changed_and_it_gets_an_id_of_its_own_for_them() {
         let effects = vec![effect("Fortify Archery", 0x10, 25.0), effect("Fortify One-Handed", 0x11, 10.0)];
-        let mut d = Draft::new(cape_and_belt(), &[], effects.clone(), Vec::new()).unwrap();
+        let mut d = Draft::new(cape_and_belt(), &[], effects.clone(), Vec::new(), Vec::new()).unwrap();
         let g = d.finish(&[]).unwrap();
         let e = g.enchantment.clone().expect("the effects make an enchantment");
         assert_eq!((e.object_id, e.effects.len()), (0x801, 2), "its ID is not the group's own (0x800)");
@@ -610,7 +829,7 @@ mod tests {
         let parts: Vec<(&str, u32, &str)> = sum.iter().map(|i| (i.name.as_str(), i.count, i.from.as_deref().unwrap())).collect();
         assert_eq!(parts, [("Leather", 4, "Druid Cape, Druid Quiver Belt"), ("Taproot", 2, "Druid Cape, Druid Quiver Belt"), ("Leather Strips", 2, "Druid Quiver Belt")]);
         // The group starts with the sum, as a recipe with an ID of its own.
-        let mut d = Draft::new(cape_and_belt(), &[], Vec::new(), sum.clone()).unwrap();
+        let mut d = Draft::new(cape_and_belt(), &[], Vec::new(), sum.clone(), Vec::new()).unwrap();
         assert!(d.recipe_on);
         let g = d.finish(&[]).unwrap();
         let r = g.recipe.clone().expect("a recipe");
@@ -640,6 +859,203 @@ mod tests {
         assert!(again.finish(&[g]).unwrap_err().contains("count"));
     }
 
+    /// One frame of `add` in a headless window with these events.
+    fn frame(ctx: &egui::Context, events: Vec<egui::Event>, add: &mut dyn FnMut(&mut egui::Ui)) -> egui::FullOutput {
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
+        ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| add(ui));
+        })
+    }
+
+    fn texts(output: &egui::FullOutput) -> String {
+        fn walk(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push_str(t.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        output.shapes.iter().for_each(|s| walk(&s.shape, &mut out));
+        out
+    }
+
+    fn text_rect(output: &egui::FullOutput, text: &str) -> Option<egui::Rect> {
+        fn find(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with(text) => Some(t.galley.rect.translate(t.pos.to_vec2())),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, text)),
+                _ => None,
+            }
+        }
+        output.shapes.iter().rev().find_map(|s| find(&s.shape, text))
+    }
+
+    #[test]
+    fn the_effect_picker_lists_the_outfits_first_then_every_effect_and_can_add_a_whole_enchantment() {
+        let ctx = egui::Context::default();
+        let top = vec![Effect { from: Some("Druid Cape".into()), ..effect("Fortify Stamina", 0x20, 50.0) }];
+        let effects: Vec<(Effect, bool)> =
+            [("Fortify Archery", 0x10, true), ("Fortify Stamina", 0x20, true), ("Waterbreathing", 0x30, true), ("Resist Fire", 0x40, true), ("Fire Damage", 0x50, false)]
+                .iter()
+                .map(|(n, id, worn)| (effect(n, *id, 10.0), *worn))
+                .collect();
+        let enchantments = vec![("Archery and Breath".to_string(), vec![effect("Fortify Archery", 0x10, 25.0), effect("Waterbreathing", 0x30, 5.0)])];
+        let mut chosen: Vec<Effect> = Vec::new();
+        let mut run = |ctx: &egui::Context, events: Vec<egui::Event>, chosen: &mut Vec<Effect>| {
+            frame(ctx, events, &mut |ui| {
+                chosen.extend(pick_effect(ui, &top, &effects, &enchantments));
+            })
+        };
+        let click = |ctx: &egui::Context, at: egui::Pos2, chosen: &mut Vec<Effect>, run: &mut dyn FnMut(&egui::Context, Vec<egui::Event>, &mut Vec<Effect>) -> egui::FullOutput| {
+            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            run(ctx, vec![egui::Event::PointerMoved(at)], chosen);
+            run(ctx, vec![button(true)], chosen);
+            run(ctx, vec![button(false)], chosen);
+        };
+        let settle = |ctx: &egui::Context, chosen: &mut Vec<Effect>, run: &mut dyn FnMut(&egui::Context, Vec<egui::Event>, &mut Vec<Effect>) -> egui::FullOutput| {
+            run(ctx, vec![], chosen);
+            run(ctx, vec![], chosen)
+        };
+        // Open: the outfit's effect first, with where it came from, and then every effect that works while worn, without typing anything.
+        let closed = run(&ctx, vec![], &mut chosen);
+        click(&ctx, text_rect(&closed, "Add an effect").expect("the button").center(), &mut chosen, &mut run);
+        let open = texts(&settle(&ctx, &mut chosen, &mut run));
+        assert!(open.contains("In this outfit") && open.contains("Fortify Stamina 50") && open.contains("Druid Cape"), "{open}");
+        assert!(open.contains("Waterbreathing") && open.contains("Fortify Archery") && open.contains("Resist Fire"), "every effect is there to choose from:\n{open}");
+        assert!(!open.contains("Fire Damage"), "one that does nothing on armour is not, to begin with:\n{open}");
+        // Typing narrows the list, and the outfit's still come first.
+        run(&ctx, vec![egui::Event::Text("fort".into())], &mut chosen);
+        let typed = texts(&settle(&ctx, &mut chosen, &mut run));
+        assert!(typed.contains("Fortify Archery") && !typed.contains("Waterbreathing") && !typed.contains("Resist Fire"), "{typed}");
+        assert!(typed.find("Fortify Stamina").unwrap() < typed.find("Fortify Archery").unwrap(), "the outfit's first:\n{typed}");
+        // The tick lets any effect through.
+        let frame_out = run(&ctx, vec![], &mut chosen);
+        click(&ctx, text_rect(&frame_out, "Only ones that work").expect("the tick").min + egui::vec2(-12.0, 6.0), &mut chosen, &mut run);
+        for _ in 0..4 {
+            run(&ctx, vec![egui::Event::Key { key: egui::Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }], &mut chosen);
+        }
+        run(&ctx, vec![egui::Event::Text("fire".into())], &mut chosen);
+        let any = texts(&settle(&ctx, &mut chosen, &mut run));
+        assert!(any.contains("Fire Damage") && any.contains("Resist Fire"), "{any}");
+        // Choosing one found in the list adds it at the default strength.
+        let frame_out = run(&ctx, vec![], &mut chosen);
+        click(&ctx, text_rect(&frame_out, "Resist Fire").expect("the found effect").center(), &mut chosen, &mut run);
+        assert_eq!(chosen.iter().map(|e| (e.name.as_str(), e.magnitude)).collect::<Vec<_>>(), [("Resist Fire", 10.0)]);
+    }
+
+    #[test]
+    fn an_existing_enchantment_can_be_added_as_all_its_effects() {
+        let ctx = egui::Context::default();
+        let enchantments = vec![("Archery and Breath".to_string(), vec![effect("Fortify Archery", 0x10, 25.0), effect("Waterbreathing", 0x30, 5.0)]), ("Frost Ward".to_string(), vec![effect("Resist Frost", 0x40, 30.0)])];
+        let mut chosen: Vec<Effect> = Vec::new();
+        let mut run = |ctx: &egui::Context, events: Vec<egui::Event>, chosen: &mut Vec<Effect>| {
+            frame(ctx, events, &mut |ui| {
+                chosen.extend(pick_effect(ui, &[], &[], &enchantments));
+            })
+        };
+        let click = |ctx: &egui::Context, at: egui::Pos2, chosen: &mut Vec<Effect>, run: &mut dyn FnMut(&egui::Context, Vec<egui::Event>, &mut Vec<Effect>) -> egui::FullOutput| {
+            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            run(ctx, vec![egui::Event::PointerMoved(at)], chosen);
+            run(ctx, vec![button(true)], chosen);
+            run(ctx, vec![button(false)], chosen);
+        };
+        let closed = run(&ctx, vec![], &mut chosen);
+        click(&ctx, text_rect(&closed, "Add an effect").unwrap().center(), &mut chosen, &mut run);
+        run(&ctx, vec![], &mut chosen);
+        let frame_out = run(&ctx, vec![], &mut chosen);
+        click(&ctx, text_rect(&frame_out, "Enchantments").expect("the tab").center(), &mut chosen, &mut run);
+        run(&ctx, vec![], &mut chosen);
+        let listed = texts(&run(&ctx, vec![], &mut chosen));
+        assert!(listed.contains("Archery and Breath") && listed.contains("Fortify Archery 25, Waterbreathing 5") && listed.contains("Frost Ward"), "{listed}");
+        // Searching finds an enchantment by one of its effects.
+        run(&ctx, vec![egui::Event::Text("breath".into())], &mut chosen);
+        run(&ctx, vec![], &mut chosen);
+        let found = texts(&run(&ctx, vec![], &mut chosen));
+        assert!(found.contains("Archery and Breath") && !found.contains("Frost Ward"), "{found}");
+        let frame_out = run(&ctx, vec![], &mut chosen);
+        click(&ctx, text_rect(&frame_out, "Archery and Breath").unwrap().center(), &mut chosen, &mut run);
+        let got: Vec<(&str, f32, Option<&str>)> = chosen.iter().map(|e| (e.name.as_str(), e.magnitude, e.from.as_deref())).collect();
+        assert_eq!(got, [("Fortify Archery", 25.0, Some("Archery and Breath")), ("Waterbreathing", 5.0, Some("Archery and Breath"))], "all its effects, as they are in it");
+    }
+
+    #[test]
+    fn the_ingredient_picker_can_be_narrowed_to_miscellaneous_items_or_alchemy_ingredients() {
+        let ctx = egui::Context::default();
+        let top = vec![ingredient("Leather", 1, 2)];
+        let all = vec![(ingredient("Leather", 1, 1), false), (ingredient("Iron Ingot", 2, 1), false), (ingredient("Iron Bloom", 3, 1), true), (ingredient("Taproot", 4, 1), true)];
+        let mut chosen: Option<Ingredient> = None;
+        let mut run = |ctx: &egui::Context, events: Vec<egui::Event>, chosen: &mut Option<Ingredient>| {
+            frame(ctx, events, &mut |ui| {
+                if let Some(c) = pick_ingredient(ui, "test", &top, &all) {
+                    *chosen = Some(c);
+                }
+            })
+        };
+        let click = |ctx: &egui::Context, at: egui::Pos2, chosen: &mut Option<Ingredient>, run: &mut dyn FnMut(&egui::Context, Vec<egui::Event>, &mut Option<Ingredient>) -> egui::FullOutput| {
+            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            run(ctx, vec![egui::Event::PointerMoved(at)], chosen);
+            run(ctx, vec![button(true)], chosen);
+            run(ctx, vec![button(false)], chosen);
+        };
+        let closed = run(&ctx, vec![], &mut chosen);
+        click(&ctx, text_rect(&closed, "Add an ingredient").unwrap().center(), &mut chosen, &mut run);
+        run(&ctx, vec![], &mut chosen);
+        let open = texts(&run(&ctx, vec![], &mut chosen));
+        assert!(open.contains("Leather x2") && open.contains("Taproot") && open.contains("Iron Ingot") && open.contains("Iron Bloom"), "every item is listed without typing:\n{open}");
+        // Typing "o" finds the items with an o in them; the first button narrows to alchemy ingredients.
+        run(&ctx, vec![egui::Event::Text("o".into())], &mut chosen);
+        run(&ctx, vec![], &mut chosen);
+        let all_kinds = texts(&run(&ctx, vec![], &mut chosen));
+        assert!(all_kinds.contains("Iron Ingot") && all_kinds.contains("Iron Bloom") && all_kinds.contains("Taproot"), "{all_kinds}");
+        let frame_out = run(&ctx, vec![], &mut chosen);
+        click(&ctx, text_rect(&frame_out, "Alchemy ingredients").unwrap().center(), &mut chosen, &mut run);
+        run(&ctx, vec![], &mut chosen);
+        let alchemy = texts(&run(&ctx, vec![], &mut chosen));
+        assert!(alchemy.contains("Iron Bloom") && alchemy.contains("Taproot") && !alchemy.contains("Iron Ingot"), "{alchemy}");
+        let frame_out = run(&ctx, vec![], &mut chosen);
+        click(&ctx, text_rect(&frame_out, "Miscellaneous").unwrap().center(), &mut chosen, &mut run);
+        run(&ctx, vec![], &mut chosen);
+        let misc = texts(&run(&ctx, vec![], &mut chosen));
+        assert!(misc.contains("Iron Ingot") && !misc.contains("Iron Bloom") && !misc.contains("Taproot"), "{misc}");
+        // Choosing one gives it at a count of 1.
+        let frame_out = run(&ctx, vec![], &mut chosen);
+        click(&ctx, text_rect(&frame_out, "Iron Ingot").unwrap().center(), &mut chosen, &mut run);
+        let got = chosen.expect("an ingredient was chosen");
+        assert_eq!((got.name.as_str(), got.id, got.count), ("Iron Ingot", 2, 1));
+    }
+
+    #[test]
+    fn improving_the_armour_is_a_recipe_of_its_own_that_starts_as_the_pieces_and_can_be_switched_off() {
+        let temper = vec![ingredient("Leather", 1, 2)];
+        let forge = vec![ingredient("Leather", 1, 4), ingredient("Taproot", 2, 2)];
+        let mut d = Draft::new(cape_and_belt(), &[], Vec::new(), forge, temper.clone()).unwrap();
+        assert!(d.recipe_on && d.temper_on);
+        let g = d.finish(&[]).unwrap();
+        let (r, t) = (g.recipe.clone().unwrap(), g.tempering.clone().unwrap());
+        assert_eq!(t.ingredients, temper);
+        let mut ids = vec![g.object_id, r.object_id, t.object_id];
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 3, "the group, its recipe and its tempering recipe each have an ID");
+        assert_eq!(next_object_id(&[g.clone()]), Some(0x803));
+        // Changed: the ID is kept. Off, or empty: none.
+        let mut again = Draft::of(0, &g);
+        again.temper_ingredients[0].count = 3;
+        assert_eq!(again.finish(&[g.clone()]).unwrap().tempering.map(|t| (t.object_id, t.ingredients[0].count)), Some((t.object_id, 3)));
+        again.temper_on = false;
+        assert_eq!(again.finish(&[g.clone()]).unwrap().tempering, None);
+        again.temper_on = true;
+        again.temper_ingredients.clear();
+        assert_eq!(again.finish(&[g.clone()]).unwrap().tempering, None);
+        // None of the pieces can be improved: it starts off, and a group saved before this had none.
+        let none = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new(), Vec::new()).unwrap();
+        assert!(!none.temper_on);
+    }
+
     #[test]
     fn groups_saved_before_enchantments_still_load() {
         let dir = std::env::temp_dir().join(format!("arcanaeum-groups-old-{}", std::process::id()));
@@ -655,7 +1071,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("arcanaeum-groups-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(read(&dir).is_empty());
-        let mut d = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new()).unwrap();
+        let mut d = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new(), Vec::new()).unwrap();
         d.weight = "2.5".into();
         let g = d.finish(&[]).unwrap();
         write(&dir, &[g.clone()]).unwrap();

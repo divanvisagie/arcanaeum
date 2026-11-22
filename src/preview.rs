@@ -98,12 +98,23 @@ pub struct Origin {
     pub weapon: Option<armour::WeaponStats>,
     /// A weapon held in the left hand, the off-hand one; the right hand's is the main weapon.
     pub left_hand: bool,
-    /// What the armour is made of at the forge, when the load order has a recipe for it (ADR-0051).
+    /// What the armour is made of at the forge, and what improving it takes, when the load order has recipes for it (ADR-0051).
     pub recipe: Option<armour::Recipe>,
+    pub tempering: Option<armour::Recipe>,
 }
 
-/// The forge recipes of the load order by the thing they make, read once with the armour catalog.
-type Recipes = HashMap<armour::FormKey, armour::Recipe>;
+/// The forge and the armour workbench recipes of the load order by the thing they make, read once with the armour catalog.
+#[derive(Default)]
+struct Recipes {
+    forge: HashMap<armour::FormKey, armour::Recipe>,
+    tempering: HashMap<armour::FormKey, armour::Recipe>,
+}
+
+impl Recipes {
+    fn read(catalog: &ArmourCatalog, resolver: Option<&AssetResolver>) -> Self {
+        Recipes { forge: catalog.forge_recipes(resolver), tempering: catalog.tempering_recipes(resolver) }
+    }
+}
 
 /// The Creation Club plugin that adds Survival Mode.
 const SURVIVAL_PLUGIN: &str = "ccQDRSSE001-SurvivalMode.esl";
@@ -120,12 +131,14 @@ impl Origin {
             weapon: Some(w.stats.clone()),
             left_hand,
             recipe: None,
+            tempering: None,
         }
     }
 
     fn of(a: &armour::Armour, catalog: &ArmourCatalog, recipes: Option<&Recipes>) -> Self {
         Origin {
-            recipe: recipes.and_then(|r| r.get(&a.key)).cloned(),
+            recipe: recipes.and_then(|r| r.forge.get(&a.key)).cloned(),
+            tempering: recipes.and_then(|r| r.tempering.get(&a.key)).cloned(),
             editor_id: a.editor_id.clone(),
             plugin: a.plugin.clone(),
             defined_in: a.defined_in.clone(),
@@ -372,6 +385,8 @@ pub enum Job {
     Armours { plugin: String, sex: BodySex },
     /// What the character of a save wears, as the models the load order has for `sex`.
     Outfit { path: PathBuf, paths: Box<GamePaths>, sex: BodySex },
+    /// The magic effects and ingredients a group's pickers can search (ADR-0051).
+    Choices { paths: Box<GamePaths> },
 }
 
 /// What a save's character wears, ready to draw.
@@ -460,6 +475,7 @@ pub enum Reply {
     Plugins { result: Result<PluginList, String> },
     Armours { plugin: String, result: Result<Vec<ArmourRow>, String> },
     Outfit { path: PathBuf, result: Result<Dressed, String> },
+    Choices { result: Result<std::sync::Arc<crate::groups::Choices>, String> },
 }
 
 // ------------------------------------------------------------------ worker
@@ -700,9 +716,34 @@ impl Worker {
         self.resolver(paths, fresh)?;
         let catalog = crate::gameapply::armour_catalog(paths).map_err(|e| format!("{e:#}"))?;
         let result = (catalog.plugins_with_armours(), catalog.problems().to_vec());
-        self.recipes = Some(catalog.forge_recipes(self.resolver.as_ref().map(|(_, r, _)| r)));
+        self.recipes = Some(Recipes::read(&catalog, self.resolver.as_ref().map(|(_, r, _)| r)));
         self.catalog = Some(catalog);
         Ok(result)
+    }
+
+    /// The magic effects that work while worn and the items that can be ingredients, for a group's pickers.
+    fn choices(&mut self, paths: &GamePaths) -> Result<crate::groups::Choices, String> {
+        self.resolver(paths, false)?;
+        if self.catalog.is_none() {
+            let catalog = crate::gameapply::armour_catalog(paths).map_err(|e| format!("{e:#}"))?;
+            self.recipes = Some(Recipes::read(&catalog, self.resolver.as_ref().map(|(_, r, _)| r)));
+            self.catalog = Some(catalog);
+        }
+        let catalog = self.catalog.as_ref().ok_or("the armours haven't been read yet")?;
+        let resolver = self.resolver.as_ref().map(|(_, r, _)| r);
+        let effect_of = |e: &armour::EnchantEffect| crate::groups::Effect { plugin: e.effect.plugin.clone(), id: e.effect.id, name: e.name.clone(), magnitude: e.magnitude, area: e.area, duration: e.duration, from: None };
+        let effects = catalog
+            .magic_effects(resolver)
+            .into_iter()
+            .map(|e| (crate::groups::Effect { plugin: e.effect.plugin, id: e.effect.id, name: e.name, magnitude: 10.0, area: 0, duration: 0, from: None }, e.worn))
+            .collect();
+        let enchantments = catalog.worn_enchantments(resolver).into_iter().map(|(_, e)| (e.name.clone(), e.effects.iter().map(effect_of).collect())).collect();
+        let items = catalog
+            .ingredient_choices(resolver)
+            .into_iter()
+            .map(|c| (crate::groups::Ingredient { plugin: c.item.plugin, id: c.item.id, name: c.name, count: 1, from: None }, c.kind == armour::ItemKind::Ingredient))
+            .collect();
+        Ok(crate::groups::Choices { effects, enchantments, items })
     }
 
     fn armours(&self, plugin: &str, sex: BodySex) -> Result<Vec<ArmourRow>, String> {
@@ -733,7 +774,7 @@ impl Worker {
         self.resolver(paths, false)?;
         if self.catalog.is_none() {
             let catalog = crate::gameapply::armour_catalog(paths).map_err(|e| format!("{e:#}"))?;
-            self.recipes = Some(catalog.forge_recipes(self.resolver.as_ref().map(|(_, r, _)| r)));
+            self.recipes = Some(Recipes::read(&catalog, self.resolver.as_ref().map(|(_, r, _)| r)));
             self.catalog = Some(catalog);
         }
         let catalog = self.catalog.as_ref().ok_or("the armours haven't been read yet")?;
@@ -840,6 +881,7 @@ fn run(jobs: Receiver<Job>, replies: Sender<Reply>, ctx: egui::Context, poll: Du
                 Job::Plugins { .. } => Reply::Plugins { result: Err("reading the plugins crashed".into()) },
                 Job::Armours { plugin, .. } => Reply::Armours { plugin: plugin.clone(), result: Err("reading the armours crashed".into()) },
                 Job::Outfit { path, .. } => Reply::Outfit { path: path.clone(), result: Err("reading the outfit crashed".into()) },
+                Job::Choices { .. } => Reply::Choices { result: Err("reading the game's effects and items crashed".into()) },
             };
             // A model that panics the reader or the renderer is an error to show, not the end of the worker.
             let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
@@ -866,6 +908,7 @@ fn run(jobs: Receiver<Job>, replies: Sender<Reply>, ctx: egui::Context, poll: Du
                     let result = worker.outfit(&path, &paths, sex);
                     Some(Reply::Outfit { path, result })
                 }
+                Job::Choices { paths } => Some(Reply::Choices { result: worker.choices(&paths).map(std::sync::Arc::new) }),
             }));
             let reply = match reply {
                 Ok(Some(reply)) => reply,
@@ -939,6 +982,9 @@ pub struct Preview {
     /// The saved groups, and the window that makes or changes one.
     groups: Vec<crate::groups::Group>,
     group_draft: Option<crate::groups::Draft>,
+    /// Every effect and ingredient the group window can search, read on the worker once the window is first opened.
+    choices: Option<std::sync::Arc<crate::groups::Choices>>,
+    choices_asked: bool,
     wrap_cache: Option<WrapView>,
     /// The thread that measures and fits (ADR-0031): jobs go to it, results come back, and `fit_id` numbers the measurings.
     fit_jobs: Sender<fitjob::Job>,
@@ -1067,6 +1113,8 @@ impl Preview {
             multi: HashSet::new(),
             groups: Vec::new(),
             group_draft: None,
+            choices: None,
+            choices_asked: false,
             move_tool: false,
             scale_tool: false,
             gizmo_drag: None,
@@ -1417,6 +1465,13 @@ impl Preview {
                         Err(e) => self.notices.push(format!("Couldn't read what the character wears: {e}")),
                     }
                 }
+                Reply::Choices { result } => match result {
+                    Ok(choices) => self.choices = Some(choices),
+                    Err(e) => {
+                        self.choices_asked = false;
+                        self.notices.push(format!("Couldn't read the effects and items to search: {e}"));
+                    }
+                },
                 Reply::Armours { plugin, result } => {
                     if let Some(picker) = self.picker.as_mut().filter(|p| p.chosen.as_deref() == Some(plugin.as_str())) {
                         picker.armours = Some(result);
@@ -1460,6 +1515,10 @@ impl Preview {
 
         self.picker_ui(ui.ctx(), paths, colours);
         self.install_ui(ui.ctx(), paths);
+        // Whichever way the group window was opened (a new group, or Change on a saved one), it can search the whole game.
+        if self.group_draft.is_some() {
+            self.ask_choices(paths);
+        }
         self.group_ui(ui.ctx());
         self.hair.ui(ui.ctx(), paths, colours);
         ui.add_space(6.0);
@@ -2012,7 +2071,7 @@ impl Preview {
             self.start_install_plan(paths, ui.ctx());
         }
         if open_group {
-            self.open_group();
+            self.open_group(paths);
         }
         let mut remove = None;
         let mut toggled = false;
@@ -2257,19 +2316,20 @@ impl Preview {
         out
     }
 
-    /// The forge recipe of one piece as ingredients, empty when it has none.
-    fn piece_ingredients(&self, piece: &crate::groups::Piece) -> Vec<crate::groups::Ingredient> {
+    /// The forge recipe of one piece as ingredients (or what improving it takes), empty when it has none.
+    fn piece_ingredients(&self, piece: &crate::groups::Piece, tempering: bool) -> Vec<crate::groups::Ingredient> {
         let item = self.items.iter().flat_map(|p| p.items(self.sex)).find(|i| {
             i.origin.as_ref().is_some_and(|o| o.weapon.is_none() && o.defined_in.eq_ignore_ascii_case(&piece.plugin) && o.form_id == piece.id)
         });
-        item.and_then(|i| i.origin.as_ref()).and_then(|o| o.recipe.as_ref()).map(ingredients_of).unwrap_or_default()
+        item.and_then(|i| i.origin.as_ref()).and_then(|o| if tempering { o.tempering.as_ref() } else { o.recipe.as_ref() }).map(ingredients_of).unwrap_or_default()
     }
 
     /// The ingredients in the recipes of every armour in the list, to add to a group by hand.
     fn available_ingredients(&self) -> Vec<crate::groups::Ingredient> {
         let mut out: Vec<crate::groups::Ingredient> = Vec::new();
         for item in self.items.iter().flat_map(|p| p.items(self.sex)) {
-            for c in item.origin.as_ref().and_then(|o| o.recipe.as_ref()).map(ingredients_of).unwrap_or_default() {
+            let recipes = item.origin.as_ref().into_iter().flat_map(|o| [o.recipe.as_ref(), o.tempering.as_ref()]).flatten();
+            for c in recipes.flat_map(|r| ingredients_of(r)) {
                 if !out.iter().any(|o| o.id == c.id && o.plugin == c.plugin) {
                     out.push(c);
                 }
@@ -2294,12 +2354,22 @@ impl Preview {
         out
     }
 
+    /// Ask the worker for the effects and items the group window can search, the first time.
+    fn ask_choices(&mut self, paths: &GamePaths) {
+        if !self.choices_asked {
+            self.choices_asked = true;
+            let _ = self.jobs.send(Job::Choices { paths: Box::new(paths.clone()) });
+        }
+    }
+
     /// Open the window for a group of the armours picked.
-    fn open_group(&mut self) {
+    fn open_group(&mut self, paths: &GamePaths) {
+        self.ask_choices(paths);
         let pieces = self.group_candidates();
         let effects = self.piece_effects(&pieces);
-        let recipes: Vec<(String, Vec<crate::groups::Ingredient>)> = pieces.iter().map(|p| (p.name.clone(), self.piece_ingredients(p))).collect();
-        match crate::groups::Draft::new(pieces, &self.groups, effects, crate::groups::summed(&recipes)) {
+        let recipes: Vec<(String, Vec<crate::groups::Ingredient>)> = pieces.iter().map(|p| (p.name.clone(), self.piece_ingredients(p, false))).collect();
+        let tempering: Vec<(String, Vec<crate::groups::Ingredient>)> = pieces.iter().map(|p| (p.name.clone(), self.piece_ingredients(p, true))).collect();
+        match crate::groups::Draft::new(pieces, &self.groups, effects, crate::groups::summed(&recipes), crate::groups::summed(&tempering)) {
             Ok(draft) => self.group_draft = Some(draft),
             Err(e) => self.notices.push(e),
         }
@@ -2312,8 +2382,9 @@ impl Preview {
         }
         let available = self.available_effects();
         let components = self.available_ingredients();
+        let choices = self.choices.clone();
         let Some(draft) = &mut self.group_draft else { return };
-        if let Some(outcome) = crate::groups::window(ctx, draft, &self.groups, &available, &components) {
+        if let Some(outcome) = crate::groups::window(ctx, draft, &self.groups, &available, &components, choices.as_deref()) {
             self.apply_group_outcome(outcome);
         }
     }
@@ -2918,20 +2989,30 @@ impl Preview {
                     "name": g.name, "editor_id": g.editor_id, "id": format!("{:X}", g.object_id), "slots": crate::groups::slot_text(g.slots()),
                     "pieces": g.pieces.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), "value": g.value(), "weight": g.weight(), "rating": g.rating(),
                 })).collect();
-                Ok(json!({ "ok": true, "groups": list, "window": self.group_draft.is_some() }))
+                let choices = self.choices.as_ref().map(|c| json!({ "effects": c.effects.len(), "worn_effects": c.effects.iter().filter(|(_, w)| *w).count(), "enchantments": c.enchantments.len(), "items": c.items.len() }));
+                // search=TEXT: what the group window's pickers would find for it (a way to look without clicking).
+                let found = text("search").zip(self.choices.as_ref()).map(|(q, c)| {
+                    let q = q.to_lowercase();
+                    json!({
+                        "effects": c.effects.iter().filter(|(e, _)| e.name.to_lowercase().contains(&q)).take(20).map(|(e, w)| format!("{}{}", e.name, if *w { "" } else { " (not while worn)" })).collect::<Vec<_>>(),
+                        "enchantments": c.enchantments.iter().filter(|(n, es)| n.to_lowercase().contains(&q) || es.iter().any(|e| e.name.to_lowercase().contains(&q))).take(10).map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+                        "items": c.items.iter().filter(|(i, _)| i.name.to_lowercase().contains(&q)).take(20).map(|(i, k)| format!("{} ({})", i.name, if *k { "ingredient" } else { "misc" })).collect::<Vec<_>>(),
+                    })
+                });
+                Ok(json!({ "ok": true, "groups": list, "window": self.group_draft.is_some(), "choices": choices, "found": found }))
             }
             "group" => {
                 // items=a,b,c picks them as the list would (the first selected, the others ticked) and opens the window; name= names it;
                 // save=true saves it as it stands, as the Save button would.
                 let query = text("items").ok_or("group needs items=A,B,...")?;
-                let mut paths = Vec::new();
+                let mut picked = Vec::new();
                 for q in query.split(',').map(str::trim).filter(|q| !q.is_empty()) {
-                    paths.push(self.find_item(q)?);
+                    picked.push(self.find_item(q)?);
                 }
-                let (first, rest) = paths.split_first().ok_or("group needs items=A,B,...")?;
+                let (first, rest) = picked.split_first().ok_or("group needs items=A,B,...")?;
                 self.selected = Some(first.clone());
                 self.multi = rest.iter().cloned().collect();
-                self.open_group();
+                self.open_group(paths);
                 let draft = self.group_draft.as_mut().ok_or("the group window did not open (are the pieces armours?)")?;
                 if let Some(name) = text("name") {
                     draft.group.name = name.to_string();
@@ -2944,6 +3025,14 @@ impl Preview {
                     self.apply_group_outcome(crate::groups::Outcome::Save(group));
                 }
                 Ok(json!({ "ok": true, "window": self.group_draft.is_some(), "groups": self.groups.len() }))
+            }
+            "group_change" => {
+                // Open a saved group in the window, as the Change button does.
+                let name = text("name").ok_or("group_change needs name=NAME")?;
+                let i = self.groups.iter().position(|g| g.name.eq_ignore_ascii_case(name) || g.editor_id.eq_ignore_ascii_case(name)).ok_or_else(|| format!("no group {name:?}"))?;
+                self.group_draft = Some(crate::groups::Draft::of(i, &self.groups[i]));
+                self.ask_choices(paths);
+                Ok(json!({ "ok": true, "window": true }))
             }
             "ungroup" => {
                 let name = text("name").ok_or("ungroup needs name=NAME")?;
@@ -4117,7 +4206,7 @@ pub(crate) mod tests {
         let Reply::Armours { plugin, result: Ok(rows) } = next(&replies) else { panic!() };
         assert_eq!(plugin, "Fixture.esp");
         assert_eq!(rows.len(), 2);
-        let origin = Origin { editor_id: "FixtureCuirass".into(), plugin: "Fixture.esp".into(), defined_in: "Fixture.esp".into(), form_id: 0x801, stats: armour::ArmourStats { kind: Some(armour::ArmourKind::Heavy), ..Default::default() }, survival: false, weapon: None, left_hand: false, recipe: None };
+        let origin = Origin { editor_id: "FixtureCuirass".into(), plugin: "Fixture.esp".into(), defined_in: "Fixture.esp".into(), form_id: 0x801, stats: armour::ArmourStats { kind: Some(armour::ArmourKind::Heavy), ..Default::default() }, survival: false, weapon: None, left_hand: false, recipe: None, tempering: None };
         assert_eq!(
             rows[0],
             ArmourRow {
@@ -4158,6 +4247,7 @@ pub(crate) mod tests {
                 Job::Plugins { .. } => "plugins".to_string(),
                 Job::Outfit { .. } => "outfit".to_string(),
                 Job::Armours { plugin, .. } => format!("armours {plugin}"),
+                Job::Choices { .. } => "choices".to_string(),
             })
             .collect();
         assert_eq!(shape, ["load 2", "armours A.esp", "render 3", "load 3"]);
@@ -4930,7 +5020,7 @@ pub(crate) mod tests {
             keywords: ["ArmorMaterialIron", "ArmorCuirass", "VendorItemArmor"].map(String::from).to_vec(),
             enchantment: Some(Enchantment { name: "Fortify Sneak".into(), effects: vec![EnchantEffect { name: "Fortify Sneak".into(), effect: armour::FormKey { plugin: "Skyrim.esm".into(), id: 1 }, magnitude: 15.0, area: 0, duration: 30 }] }),
         };
-        let origin = Origin { editor_id: "ArmorIronCuirass".into(), plugin: "Skyrim.esm".into(), defined_in: "Skyrim.esm".into(), form_id: 0x12E49, stats, survival: false, weapon: None, left_hand: false, recipe: None };
+        let origin = Origin { editor_id: "ArmorIronCuirass".into(), plugin: "Skyrim.esm".into(), defined_in: "Skyrim.esm".into(), form_id: 0x12E49, stats, survival: false, weapon: None, left_hand: false, recipe: None, tempering: None };
         let item = Item { slots: 1 << 2, origin: Some(origin), ..Item::from("meshes/a.nif") };
         let rows = stat_rows(&item);
         let get = |label: &str| rows.iter().find(|(l, _)| *l == label).map(|(_, v)| v.as_str());
@@ -4953,6 +5043,7 @@ pub(crate) mod tests {
             slots,
             origin: Some(Origin {
                 recipe: None,
+                tempering: None,
                 editor_id: "X".into(),
                 plugin: "A.esp".into(),
                 defined_in: "A.esp".into(),
@@ -4992,6 +5083,7 @@ pub(crate) mod tests {
         };
         let origin = Origin {
             recipe: None,
+            tempering: None,
             editor_id: "IronDagger".into(),
             plugin: "Skyrim.esm".into(),
             defined_in: "Skyrim.esm".into(),
