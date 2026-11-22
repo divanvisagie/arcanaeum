@@ -22,6 +22,6 @@ ADR-0044 wrote each edited mesh as a loose file under `Data/meshes/Arcanaeum/…
 
 - `Data` gets two files from the mod, not a tree.
 - The same archive can hold the meshes of new armours later (ADR-0041).
-- Whether the game loads the archive with the plugin has not been tried in the game yet; the first test is Put in game, then look at the item.
+- Tried in the game on the GOG install (2026-11-22): the game loads the archive with the plugin and the edited items show their edits.
 - The archive has to be written whole, so a big mod rewrites it every time; and a mesh cannot be looked at as a file in `Data` any more.
 - Archives are not compressed, so a mod with many meshes is larger than a compressed one.
