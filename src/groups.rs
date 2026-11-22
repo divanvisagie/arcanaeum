@@ -173,6 +173,10 @@ pub struct Group {
     /// not clash with something worn in the slot it would have used. `None`: all the pieces'.
     #[serde(default)]
     pub slots: Option<u32>,
+    /// Worn as one merged model with one addon (ADR-0053), not as the pieces' own models one each. Groups made before it was possible are
+    /// not; new ones are.
+    #[serde(default)]
+    pub merged: bool,
     /// The package (plugin) the group is in (ADR-0052). Groups saved before packages are each put in one named like the group.
     #[serde(default)]
     pub package: String,
@@ -244,6 +248,9 @@ pub fn slot_text(slots: u32) -> String {
 
 /// Pairs of pieces that cover a slot in common in the group, as "A and B (slot 46)": the game wears one of them there.
 pub fn overlaps(group: &Group) -> Vec<String> {
+    if group.merged {
+        return Vec::new(); // one model: nothing of it is in a slot that another piece of it is in
+    }
     let pieces = &group.pieces;
     let mut out = Vec::new();
     for (i, a) in pieces.iter().enumerate() {
@@ -361,7 +368,7 @@ impl Draft {
         let object_id = FIRST_ID;
         let first = pieces.first().map(|p| p.name.as_str()).unwrap_or("New");
         let name = if pieces.len() == 1 { format!("{first} copy") } else { format!("{first} set") };
-        let group = Group { object_id, editor_id: editor_id_for(&name), name, pieces, value: None, weight: None, rating: None, enchantment: None, recipe: None, tempering: None, slots: None, package: String::new() };
+        let group = Group { object_id, editor_id: editor_id_for(&name), name, pieces, value: None, weight: None, rating: None, enchantment: None, recipe: None, tempering: None, slots: None, merged: true, package: String::new() };
         let (recipe_on, temper_on) = (!ingredients.is_empty(), !tempering.is_empty());
         Ok(Self {
             index: None,
@@ -465,7 +472,8 @@ impl Draft {
         mask = if on { mask | bit } else { mask & !bit };
         self.group.slots = (mask != pieces).then_some(mask);
         self.slots_note = None;
-        let stranded: Vec<String> = self.group.pieces.iter().filter(|p| self.group.slots_of(p) == 0).map(|p| p.name.clone()).collect();
+        // One merged model sits in all the slots the group takes, so no piece can be left without one.
+        let stranded: Vec<String> = if self.group.merged { Vec::new() } else { self.group.pieces.iter().filter(|p| self.group.slots_of(p) == 0).map(|p| p.name.clone()).collect() };
         if stranded.is_empty() {
             return;
         }
@@ -514,7 +522,7 @@ impl Draft {
         if g.slots == Some(0) {
             return Err("The group has to take a slot".into());
         }
-        if let Some(piece) = g.pieces.iter().find(|p| g.slots_of(p) == 0) {
+        if let Some(piece) = g.pieces.iter().filter(|_| !g.merged).find(|p| g.slots_of(p) == 0) {
             return Err(format!("{} would have no slot to be worn in: tick another slot for it to take", piece.name));
         }
         // The package: the one typed, in the spelling an existing one has, or a new one named like the group.
@@ -772,6 +780,9 @@ pub fn window(ctx: &egui::Context, draft: &mut Draft, others: &[Group], offers: 
             ui.label("One new armour that is worn as all of these together. The pieces are not changed or removed.");
         }
         ui.add_space(4.0);
+        ui.checkbox(&mut draft.group.merged, "One model").on_hover_text(
+            "The pieces' models are merged into one model with one list of slots (the ones ticked below). Without it the armour keeps one model per piece, each in its own slot, as groups made before this did.",
+        );
         let mut take_out = None;
         let can_remove = draft.group.pieces.len() > 1;
         egui::Grid::new("group-pieces").num_columns(4).spacing([14.0, 3.0]).show(ui, |ui| {
@@ -819,7 +830,11 @@ pub fn window(ctx: &egui::Context, draft: &mut Draft, others: &[Group], offers: 
         });
         egui::CollapsingHeader::new("Change the slots").id_salt("group-slots").show(ui, |ui| {
             ui.weak("Untick a slot the group should not take, so something else can be worn there (47 is the back: backpacks, quivers, cloaks).");
-            ui.weak("A piece that was on it moves to a free slot (and says so); tick another slot to choose where it goes.");
+            if draft.group.merged {
+                ui.weak("The group is one model: it takes exactly the slots ticked here.");
+            } else {
+                ui.weak("A piece that was on it moves to a free slot (and says so); tick another slot to choose where it goes.");
+            }
             let pieces = draft.group.piece_slots();
             let mask = draft.group.slots();
             let mut click = None;
@@ -1015,6 +1030,7 @@ mod tests {
         assert_eq!((g.value(), g.weight(), g.rating()), (500, 2.5, 6.0), "a stat set by hand replaces its sum, the others stay sums");
         assert!(overlaps(&g).is_empty());
         let mut two_on_one = g.clone();
+        two_on_one.merged = false;
         two_on_one.pieces[1].slots |= 1 << 16;
         assert_eq!(overlaps(&two_on_one), ["Druid Cape and Druid Quiver Belt (slot 46)"]);
     }
@@ -1432,8 +1448,9 @@ mod tests {
 
     #[test]
     fn a_group_can_leave_a_slot_so_something_else_can_be_worn_there() {
-        // The cape is on slot 46 and the belt on 47 (the back, where backpacks go).
+        // The cape is on slot 46 and the belt on 47 (the back, where backpacks go). A group of one model per piece, as before merging.
         let mut d = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new(), Vec::new()).unwrap();
+        d.group.merged = false;
         let slot = |n: u32| 1u32 << (n - 30);
         assert_eq!(d.finish(&[]).unwrap().slots, None, "as the pieces are: nothing is changed");
         // Leaving 47 with nothing to take instead would leave the belt with no slot: said, and not saved.
@@ -1464,6 +1481,7 @@ mod tests {
     fn unticking_a_slot_moves_the_piece_that_was_on_it_to_a_free_one() {
         let slot = |n: u32| 1u32 << (n - 30);
         let mut d = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new(), Vec::new()).unwrap();
+        d.group.merged = false;
         // The belt is on 47, the back. Unticking it moves the belt to a free slot, and says so; the cape is left alone.
         d.set_slot(47, false);
         let g = d.finish(&[]).unwrap();
@@ -1483,14 +1501,35 @@ mod tests {
         let mut with_60 = cape_and_belt();
         with_60.push(Piece { slots: slot(60), name: "Pirate Belt".into(), id: 9, ..with_60[0].clone() });
         let mut d = Draft::new(with_60, &[], Vec::new(), Vec::new(), Vec::new()).unwrap();
+        d.group.merged = false;
         d.set_slot(47, false);
         assert!(d.slots_note.as_deref().unwrap().contains("slot 61"), "{:?}", d.slots_note);
         // No slot left to give: nothing is ticked, and saving says so.
         let mut full = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new(), Vec::new()).unwrap();
+        full.group.merged = false;
         full.group.pieces[0].slots = [60u32, 61, 48, 56, 57, 58, 59, 49].iter().fold(slot(46), |m, n| m | slot(*n));
         full.set_slot(47, false);
         assert_eq!(full.slots_note, None);
         assert!(full.finish(&[]).unwrap_err().contains("no slot"));
+    }
+
+    #[test]
+    fn a_merged_group_takes_exactly_the_slots_that_are_ticked() {
+        // One model: unticking 47 just removes it, nothing moves, and the pieces do not clash with each other.
+        let slot = |n: u32| 1u32 << (n - 30);
+        let mut d = Draft::new(cape_and_belt(), &[], Vec::new(), Vec::new(), Vec::new()).unwrap();
+        assert!(d.group.merged, "new groups are one model");
+        d.set_slot(47, false);
+        assert_eq!(d.slots_note, None);
+        let g = d.finish(&[]).unwrap();
+        assert_eq!(g.slots(), slot(46), "just what is ticked");
+        // Two pieces on one slot are no clash when they are one model.
+        let mut shared = cape_and_belt();
+        shared[1].slots = shared[0].slots;
+        let g = Draft::new(shared, &[], Vec::new(), Vec::new(), Vec::new()).unwrap().finish(&[]).unwrap();
+        assert!(overlaps(&g).is_empty());
+        // A group saved before merging stays as it was.
+        assert!(!serde_json::from_str::<Group>(r#"{"object_id":2048,"editor_id":"X","name":"X","pieces":[],"value":null,"weight":null,"rating":null}"#).unwrap().merged);
     }
 
     #[test]

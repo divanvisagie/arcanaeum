@@ -50,6 +50,14 @@ pub struct GroupFile {
     pub file: String,
     pub groups: usize,
     bytes: Vec<u8>,
+    /// The merged models of the package's groups (ADR-0053), by game path, for the archive named like the plugin; empty for a package with
+    /// none.
+    meshes: Vec<(String, Vec<u8>)>,
+}
+
+/// The archive of a package's plugin: the same name with `.bsa`, so the game loads it with the plugin.
+pub fn archive_name(plugin: &str) -> String {
+    format!("{}.bsa", plugin.strip_suffix(".esp").unwrap_or(plugin))
 }
 
 /// What putting the saved edits in the game would write, and what could not be done.
@@ -160,20 +168,41 @@ pub fn plan(dir: &Path, resolver: &AssetResolver, skeleton: Option<&Skeleton>, c
             plan.files.clear();
         }
     }
-    plan_groups(&mut plan, catalog, groups);
+    plan_groups(&mut plan, dir, resolver, skeleton, catalog, groups);
     plan
 }
 
-/// A plugin for each package of groups (ADR-0052). A group that can't be made (a piece's plugin is off, a piece has a script) is left out
-/// with a warning, and the others are still written.
-fn plan_groups(plan: &mut Plan, catalog: &ArmourCatalog, groups: &[crate::groups::Group]) {
+/// A plugin for each package of groups (ADR-0052), with the archive of the merged models of its groups (ADR-0053). A group that can't be
+/// made (a piece's plugin is off, a piece has a script, a model can't be merged) is left out with a warning, and the others are still written.
+fn plan_groups(plan: &mut Plan, dir: &Path, resolver: &AssetResolver, skeleton: Option<&Skeleton>, catalog: &ArmourCatalog, groups: &[crate::groups::Group]) {
+    let edits = saved_edits(dir);
     for package in crate::groups::packages(groups) {
-        let specs = group_specs(plan, catalog, groups.iter().filter(|g| g.package.eq_ignore_ascii_case(&package)));
+        let mut meshes: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut specs = Vec::new();
+        for g in groups.iter().filter(|g| g.package.eq_ignore_ascii_case(&package)) {
+            let mut spec = group_spec(g);
+            if g.merged {
+                match merged_model(&package, g, catalog, resolver, skeleton, &edits) {
+                    Ok((model, files)) => {
+                        spec.model = Some(model);
+                        meshes.extend(files);
+                    }
+                    Err(e) => {
+                        plan.warnings.push(format!("the group {} is left out: {e:#}", g.name));
+                        continue;
+                    }
+                }
+            }
+            match catalog.group_plugin(std::slice::from_ref(&spec), "") {
+                Ok(_) => specs.push(spec),
+                Err(e) => plan.warnings.push(format!("the group {} is left out: {e:#}", g.name)),
+            }
+        }
         let description = format!("The package {package} from Arcanaeum: new armours worn as several others together. Untick this plugin to take them away.");
         match catalog.group_plugin(&specs, &description) {
             Ok(made) if !made.bytes.is_empty() => {
                 plan.groups += specs.len();
-                plan.group_files.push(GroupFile { file: crate::groups::plugin_name(&package), package, groups: specs.len(), bytes: made.bytes });
+                plan.group_files.push(GroupFile { file: crate::groups::plugin_name(&package), package, groups: specs.len(), bytes: made.bytes, meshes });
             }
             Ok(_) => {}
             Err(e) => plan.warnings.push(format!("the package {package} could not be made: {e:#}")),
@@ -181,47 +210,96 @@ fn plan_groups(plan: &mut Plan, catalog: &ArmourCatalog, groups: &[crate::groups
     }
 }
 
-/// The groups of one package that can be made, as what `skyplug-core` writes; the others are warned about.
-fn group_specs<'a>(plan: &mut Plan, catalog: &ArmourCatalog, groups: impl Iterator<Item = &'a crate::groups::Group>) -> Vec<skyplug_core::armour::GroupSpec> {
-    use skyplug_core::armour::{FormKey, GroupSpec};
-    let mut specs = Vec::new();
-    for g in groups {
-        let spec = GroupSpec {
-            slots: g.slots,
-            object_id: g.object_id,
-            editor_id: g.editor_id.clone(),
-            name: g.name.clone(),
-            pieces: g.pieces.iter().map(|p| FormKey { plugin: p.plugin.clone(), id: p.id }).collect(),
-            value: g.value,
-            weight: g.weight,
-            armour_rating: g.rating,
-            enchantment: g.enchantment.as_ref().map(|e| skyplug_core::armour::GroupEnchantment {
-                object_id: e.object_id,
-                editor_id: format!("{}Ench", g.editor_id),
-                name: e.name.clone(),
-                effects: e
-                    .effects
-                    .iter()
-                    .map(|f| skyplug_core::armour::GroupEffect { effect: FormKey { plugin: f.plugin.clone(), id: f.id }, magnitude: f.magnitude, area: f.area, duration: f.duration })
-                    .collect(),
-            }),
-            recipe: g.recipe.as_ref().map(|r| skyplug_core::armour::GroupRecipe {
-                object_id: r.object_id,
-                editor_id: format!("{}Recipe", g.editor_id),
-                ingredients: r.ingredients.iter().map(|i| skyplug_core::armour::GroupIngredient { item: FormKey { plugin: i.plugin.clone(), id: i.id }, count: i.count }).collect(),
-            }),
-            tempering: g.tempering.as_ref().map(|r| skyplug_core::armour::GroupRecipe {
-                object_id: r.object_id,
-                editor_id: format!("{}Temper", g.editor_id),
-                ingredients: r.ingredients.iter().map(|i| skyplug_core::armour::GroupIngredient { item: FormKey { plugin: i.plugin.clone(), id: i.id }, count: i.count }).collect(),
-            }),
-        };
-        match catalog.group_plugin(std::slice::from_ref(&spec), "") {
-            Ok(_) => specs.push(spec),
-            Err(e) => plan.warnings.push(format!("the group {} is left out: {e:#}", g.name)),
+/// A name for a folder or file of the merged models: lower case letters, digits and `_`.
+fn slug(text: &str) -> String {
+    let s: String = text.to_ascii_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    s.trim_matches('_').to_string()
+}
+
+/// The merged model of a group, one file for each body and body weight, and the archive paths they are written to.
+fn merged_model(
+    package: &str,
+    g: &crate::groups::Group,
+    catalog: &ArmourCatalog,
+    resolver: &AssetResolver,
+    skeleton: Option<&Skeleton>,
+    edits: &[(String, Vec<(String, Vec<(usize, [f32; 3])>)>)],
+) -> Result<(skyplug_core::armour::GroupModel, Vec<(String, Vec<u8>)>)> {
+    use skyplug_core::armour::{FormKey, GroupModel, MergedBody};
+    let keys: Vec<FormKey> = g.pieces.iter().map(|p| FormKey { plugin: p.plugin.clone(), id: p.id }).collect();
+    let models = catalog.group_models(&keys)?;
+    // A model as the game has it, with the saved edits of it put in (they are the editor's work on this piece).
+    let read = |path: &str, sibling_of: Option<&str>| -> Result<Option<Vec<u8>>> {
+        let model = sibling_of.unwrap_or(path).to_ascii_lowercase().replace('\\', "/");
+        match edits.iter().find(|(m, _)| *m == model) {
+            Some((_, shapes)) => Ok(plan_file(resolver, skeleton, &model, &path.to_ascii_lowercase().replace('\\', "/"), shapes)?.map(|f| f.bytes).or(resolver.read_asset(path)?)),
+            None => Ok(resolver.read_asset(path)?),
         }
+    };
+    let folder = format!("meshes/{FOLDER}/groups/{}", slug(package));
+    let name = slug(&g.editor_id);
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut body = |paths: Vec<String>, stem: &str| -> Result<MergedBody> {
+        let mut ones: Vec<Vec<u8>> = Vec::new();
+        let mut zeros: Vec<Option<Vec<u8>>> = Vec::new();
+        for p in &paths {
+            ones.push(read(p, None)?.with_context(|| format!("the game has no {p}"))?);
+            zeros.push(match crate::preview::weight_zero_path(p) {
+                Some(z) => read(&z, Some(p))?,
+                None => None,
+            });
+        }
+        let merged = nif::merge(&ones.iter().map(Vec::as_slice).collect::<Vec<_>>()).context("merging the models")?;
+        files.push((format!("{folder}/{name}{stem}_1.nif"), merged.bytes));
+        // The lightest weight, when any of the models has one (the game finds it from the other's name); a model with none stands for it.
+        if zeros.iter().any(Option::is_some) {
+            let lightest: Vec<&[u8]> = zeros.iter().zip(&ones).map(|(z, o)| z.as_deref().unwrap_or(o.as_slice())).collect();
+            files.push((format!("{folder}/{name}{stem}_0.nif"), nif::merge(&lightest).context("merging the lightest weight of the models")?.bytes));
+        }
+        Ok(MergedBody { path: format!("{folder}/{name}{stem}_1.nif"), shapes: merged.shapes })
+    };
+    let female: Vec<String> = models.iter().map(|m| m.female.clone()).collect();
+    let male: Vec<String> = models.iter().map(|m| m.male.clone()).collect();
+    let same = female == male;
+    let f = body(female, "")?;
+    let m = if same { MergedBody { path: f.path.clone(), shapes: f.shapes.clone() } } else { body(male, "_m")? };
+    Ok((GroupModel { female: Some(f), male: Some(m) }, files))
+}
+
+/// A group as what `skyplug-core` writes.
+fn group_spec(g: &crate::groups::Group) -> skyplug_core::armour::GroupSpec {
+    use skyplug_core::armour::{FormKey, GroupSpec};
+    GroupSpec {
+        slots: g.slots,
+        model: None,
+        object_id: g.object_id,
+        editor_id: g.editor_id.clone(),
+        name: g.name.clone(),
+        pieces: g.pieces.iter().map(|p| FormKey { plugin: p.plugin.clone(), id: p.id }).collect(),
+        value: g.value,
+        weight: g.weight,
+        armour_rating: g.rating,
+        enchantment: g.enchantment.as_ref().map(|e| skyplug_core::armour::GroupEnchantment {
+            object_id: e.object_id,
+            editor_id: format!("{}Ench", g.editor_id),
+            name: e.name.clone(),
+            effects: e
+                .effects
+                .iter()
+                .map(|f| skyplug_core::armour::GroupEffect { effect: FormKey { plugin: f.plugin.clone(), id: f.id }, magnitude: f.magnitude, area: f.area, duration: f.duration })
+                .collect(),
+        }),
+        recipe: g.recipe.as_ref().map(|r| skyplug_core::armour::GroupRecipe {
+            object_id: r.object_id,
+            editor_id: format!("{}Recipe", g.editor_id),
+            ingredients: r.ingredients.iter().map(|i| skyplug_core::armour::GroupIngredient { item: FormKey { plugin: i.plugin.clone(), id: i.id }, count: i.count }).collect(),
+        }),
+        tempering: g.tempering.as_ref().map(|r| skyplug_core::armour::GroupRecipe {
+            object_id: r.object_id,
+            editor_id: format!("{}Temper", g.editor_id),
+            ingredients: r.ingredients.iter().map(|i| skyplug_core::armour::GroupIngredient { item: FormKey { plugin: i.plugin.clone(), id: i.id }, count: i.count }).collect(),
+        }),
     }
-    specs
 }
 
 fn plan_file(resolver: &AssetResolver, skeleton: Option<&Skeleton>, model: &str, from: &str, shapes: &[(String, Vec<(usize, [f32; 3])>)]) -> Result<Option<PlannedFile>> {
@@ -299,6 +377,10 @@ pub fn stage(stage: &Path, plan: &Plan) -> Result<Written> {
     }
     for file in &plan.group_files {
         done.group_plugins.push(put(stage, &file.file, &file.bytes)?);
+        for (path, bytes) in &file.meshes {
+            put(stage, path, bytes)?;
+            done.meshes += 1;
+        }
     }
     Ok(done)
 }
@@ -337,12 +419,20 @@ pub fn write(data_dir: &Path, plugins_txt: &Path, dir: &Path, plan: &Plan) -> Re
     let mut before: Vec<String> = old.as_ref().map(|o| o["group_plugins"].as_array().cloned().unwrap_or_default().iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
     before.push(crate::groups::LEGACY_PLUGIN.to_string());
     for name in before.iter().filter(|n| !wanted.iter().any(|w| w.eq_ignore_ascii_case(n))) {
+        drop_file(data_dir, &archive_name(name));
         if drop_file(data_dir, name) {
             skyplug_core::plugins::set_plugin_enabled(plugins_txt, name, false)?;
         }
     }
     for file in &plan.group_files {
         done.group_plugins.push(put(data_dir, &file.file, &file.bytes)?);
+        // The merged models of the package's groups, in an archive named like the plugin; one that is no longer needed is taken away.
+        if file.meshes.is_empty() {
+            drop_file(data_dir, &archive_name(&file.file));
+        } else {
+            skyplug_core::bsa::write_archive(data_dir.join(archive_name(&file.file)), &file.meshes)?;
+            done.meshes += file.meshes.len();
+        }
         skyplug_core::plugins::set_plugin_enabled(plugins_txt, &file.file, true)?;
     }
     let recorded: Vec<_> = plan.files.iter().map(|f| serde_json::json!({ "path": f.path, "moved": f.moved })).collect();
@@ -417,7 +507,8 @@ pub fn restore(data_dir: &Path, plugins_txt: &Path, dir: &Path) -> Result<usize>
     for name in &packages {
         skyplug_core::plugins::set_plugin_enabled(plugins_txt, name, false)?;
     }
-    for name in [PLUGIN, ARCHIVE].into_iter().chain(packages.iter().map(String::as_str)) {
+    let archives: Vec<String> = packages.iter().map(|p| archive_name(p)).collect();
+    for name in [PLUGIN, ARCHIVE].into_iter().chain(packages.iter().map(String::as_str)).chain(archives.iter().map(String::as_str)) {
         if drop_file(data_dir, name) {
             count += 1;
         }
@@ -499,6 +590,7 @@ mod tests {
             recipe: None,
             tempering: None,
             slots: None,
+            merged: false,
             package: "One".into(),
         };
         let resolver = AssetResolver::for_game(&paths).unwrap();
@@ -566,6 +658,58 @@ mod tests {
         assert!(!std::fs::read_to_string(&paths.plugins_txt).unwrap().contains("*Arcanaeum Group"));
     }
 
+
+    /// With a real install: `DATA=<Data dir> PLUGINS=<Plugins.txt> GROUPS=<groups.json> OUT=<folder>`. Plans the saved groups with the one named
+    /// `GROUP` made one merged model, writes what Put in game would write to `OUT` (nothing in the game is touched) and checks the result.
+    #[test]
+    #[ignore = "needs a real install: DATA, PLUGINS, GROUPS, GROUP, OUT"]
+    fn a_real_group_is_merged_into_one_model_and_staged() {
+        use skyplug_core::records::PluginFile;
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} must be set"));
+        let data = PathBuf::from(var("DATA"));
+        let game = data.parent().unwrap().to_path_buf();
+        let paths = skyplug_core::GamePaths {
+            data_dir: data.clone(),
+            plugins_txt: PathBuf::from(var("PLUGINS")),
+            ccc_path: game.join("Skyrim.ccc"),
+            saves_dir: game.join("Saves"),
+            edition: skyplug_core::Edition::Steam,
+            prefix: None,
+        };
+        let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(var("GROUPS")).unwrap()).unwrap();
+        let mut groups: Vec<crate::groups::Group> = serde_json::from_value(json["groups"].clone()).unwrap();
+        for g in &mut groups {
+            if g.package.is_empty() {
+                g.package = g.name.clone();
+            }
+        }
+        let name = var("GROUP");
+        groups.retain(|g| g.name == name);
+        assert_eq!(groups.len(), 1, "no group named {name}");
+        groups[0].merged = true;
+        let resolver = AssetResolver::for_game(&paths).unwrap();
+        let catalog = armour_catalog(&paths).unwrap();
+        let started = std::time::Instant::now();
+        let p = plan(&crate::edits::dir(&data), &resolver, None, &catalog, &groups);
+        println!("planned in {:?}; groups {}; warnings {:?}", started.elapsed(), p.groups, p.warnings);
+        assert_eq!(p.groups, 1, "{:?}", p.warnings);
+        let out = PathBuf::from(var("OUT"));
+        let _ = std::fs::remove_dir_all(&out);
+        let written = stage(&out, &p).unwrap();
+        println!("staged {} package plugin(s), {} merged model file(s)", written.group_plugins.len(), written.meshes);
+        // The plugin has one addon for the group, whose model is a merged file that is in what was staged and that the reader can open.
+        let plugin = PluginFile::open(out.join(crate::groups::plugin_name(&groups[0].package))).unwrap();
+        let addons = plugin.records(b"ARMA").unwrap().records;
+        assert_eq!(addons.len(), 1, "one addon for the whole group");
+        let model = addons[0].subrecords().find(|s| s.is(b"MOD3")).map(|s| s.string()).unwrap();
+        println!("the addon's model: {model}; slots {:#x}", addons[0].subrecords().find(|s| s.is(b"BOD2")).and_then(|s| s.u32()).unwrap());
+        let file = out.join("meshes").join(model.replace('\\', "/").to_lowercase());
+        let merged = nif::parse(&std::fs::read(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()))).unwrap();
+        println!("the merged model has {} shapes; warnings {:?}", merged.meshes.len(), merged.warnings);
+        assert!(merged.warnings.is_empty());
+        let armo = &plugin.records(b"ARMO").unwrap().records[0];
+        assert_eq!(armo.subrecords().filter(|s| s.is(b"MODL")).count(), 1, "the armour lists one addon");
+    }
 
     #[test]
     fn a_plan_with_no_addon_using_the_model_writes_nothing() {

@@ -3080,6 +3080,21 @@ impl Preview {
                 }
                 Ok(json!({ "ok": true, "pieces": pieces, "window": self.group_draft.is_some() }))
             }
+            "group_set" => {
+                // Change a saved group from the control socket: merged=true|false makes it one model or not; save=true saves it.
+                let name = text("name").ok_or("group_set needs name=GROUP")?;
+                let i = self.groups.iter().position(|g| g.name.eq_ignore_ascii_case(name) || g.editor_id.eq_ignore_ascii_case(name)).ok_or_else(|| format!("no group {name:?}"))?;
+                let mut draft = crate::groups::Draft::of(i, &self.groups[i]);
+                if let Some(merged) = flag("merged") {
+                    draft.group.merged = merged;
+                }
+                let group = draft.finish(&self.groups)?;
+                if flag("save").unwrap_or(false) {
+                    self.group_draft = Some(draft);
+                    self.apply_group_outcome(crate::groups::Outcome::Save(group.clone()));
+                }
+                Ok(json!({ "ok": true, "name": group.name, "merged": group.merged, "saved": flag("save").unwrap_or(false) }))
+            }
             "group_change" => {
                 // Open a saved group in the window, as the Change button does.
                 let name = text("name").ok_or("group_change needs name=NAME")?;
