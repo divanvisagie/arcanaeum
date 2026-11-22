@@ -168,6 +168,16 @@ fn plan_groups(plan: &mut Plan, catalog: &ArmourCatalog, groups: &[crate::groups
             value: g.value,
             weight: g.weight,
             armour_rating: g.rating,
+            enchantment: g.enchantment.as_ref().map(|e| skyplug_core::armour::GroupEnchantment {
+                object_id: e.object_id,
+                editor_id: format!("{}Ench", g.editor_id),
+                name: e.name.clone(),
+                effects: e
+                    .effects
+                    .iter()
+                    .map(|f| skyplug_core::armour::GroupEffect { effect: FormKey { plugin: f.plugin.clone(), id: f.id }, magnitude: f.magnitude, area: f.area, duration: f.duration })
+                    .collect(),
+            }),
         };
         match catalog.group_plugin(std::slice::from_ref(&spec), "") {
             Ok(_) => specs.push(spec),
@@ -440,6 +450,7 @@ mod tests {
             value: Some(10),
             weight: None,
             rating: None,
+            enchantment: None,
         };
         let resolver = AssetResolver::for_game(&paths).unwrap();
         // Groups and no edits: the groups plugin alone is made, and switched on.

@@ -70,6 +70,11 @@ impl ItemSort {
     }
 }
 
+/// One effect of an enchantment as the group window holds it.
+fn effect_of(e: &armour::EnchantEffect, from: Option<String>) -> crate::groups::Effect {
+    crate::groups::Effect { plugin: e.effect.plugin.clone(), id: e.effect.id, name: e.name.clone(), magnitude: e.magnitude, area: e.area, duration: e.duration, from }
+}
+
 /// An armour record, as the details name it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Origin {
@@ -2221,9 +2226,41 @@ impl Preview {
         out.into_iter().map(|(p, _)| p).collect()
     }
 
+    /// The enchantments of these pieces as a list of effects, in the order of the pieces.
+    fn piece_effects(&self, pieces: &[crate::groups::Piece]) -> Vec<crate::groups::Effect> {
+        let mut out = Vec::new();
+        for piece in pieces {
+            let mut seen = false;
+            for item in self.items.iter().flat_map(|p| p.items(self.sex)) {
+                let Some(origin) = item.origin.as_ref().filter(|o| o.weapon.is_none() && !seen && o.defined_in.eq_ignore_ascii_case(&piece.plugin) && o.form_id == piece.id) else { continue };
+                seen = true; // one item of a piece stands for the armour: they share a record
+                out.extend(origin.stats.enchantment.iter().flat_map(|e| &e.effects).map(|e| effect_of(e, Some(piece.name.clone()))));
+            }
+        }
+        out
+    }
+
+    /// The effects of every armour in the list, to add to a group by hand (a weapon's are not for an armour).
+    fn available_effects(&self) -> Vec<crate::groups::Effect> {
+        let mut out: Vec<crate::groups::Effect> = Vec::new();
+        for item in self.items.iter().flat_map(|p| p.items(self.sex)) {
+            let Some(origin) = item.origin.as_ref().filter(|o| o.weapon.is_none()) else { continue };
+            let from = item.name.clone().unwrap_or_else(|| origin.editor_id.clone());
+            for e in origin.stats.enchantment.iter().flat_map(|e| &e.effects) {
+                let effect = effect_of(e, Some(from.clone()));
+                if !out.iter().any(|o| o.id == effect.id && o.plugin == effect.plugin && o.magnitude == effect.magnitude && o.duration == effect.duration) {
+                    out.push(effect);
+                }
+            }
+        }
+        out
+    }
+
     /// Open the window for a group of the armours picked.
     fn open_group(&mut self) {
-        match crate::groups::Draft::new(self.group_candidates(), &self.groups) {
+        let pieces = self.group_candidates();
+        let effects = self.piece_effects(&pieces);
+        match crate::groups::Draft::new(pieces, &self.groups, effects) {
             Ok(draft) => self.group_draft = Some(draft),
             Err(e) => self.notices.push(e),
         }
@@ -2231,8 +2268,12 @@ impl Preview {
 
     /// The group window, while it is open.
     fn group_ui(&mut self, ctx: &egui::Context) {
+        if self.group_draft.is_none() {
+            return;
+        }
+        let available = self.available_effects();
         let Some(draft) = &mut self.group_draft else { return };
-        if let Some(outcome) = crate::groups::window(ctx, draft, &self.groups) {
+        if let Some(outcome) = crate::groups::window(ctx, draft, &self.groups, &available) {
             self.apply_group_outcome(outcome);
         }
     }
@@ -4847,7 +4888,7 @@ pub(crate) mod tests {
             weight: 28.5,
             value: 125,
             keywords: ["ArmorMaterialIron", "ArmorCuirass", "VendorItemArmor"].map(String::from).to_vec(),
-            enchantment: Some(Enchantment { name: "Fortify Sneak".into(), effects: vec![EnchantEffect { name: "Fortify Sneak".into(), magnitude: 15.0, duration: 30 }] }),
+            enchantment: Some(Enchantment { name: "Fortify Sneak".into(), effects: vec![EnchantEffect { name: "Fortify Sneak".into(), effect: armour::FormKey { plugin: "Skyrim.esm".into(), id: 1 }, magnitude: 15.0, area: 0, duration: 30 }] }),
         };
         let origin = Origin { editor_id: "ArmorIronCuirass".into(), plugin: "Skyrim.esm".into(), defined_in: "Skyrim.esm".into(), form_id: 0x12E49, stats, survival: false, weapon: None, left_hand: false };
         let item = Item { slots: 1 << 2, origin: Some(origin), ..Item::from("meshes/a.nif") };
