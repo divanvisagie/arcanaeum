@@ -47,6 +47,29 @@ pub struct Item {
     pub origin: Option<Origin>,
 }
 
+/// The order the item list is shown in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ItemSort {
+    /// By the lowest biped slot, the order the game layers armour in.
+    #[default]
+    Slot,
+    Name,
+    /// Edited items first, then by slot.
+    Edited,
+}
+
+impl ItemSort {
+    const ALL: [ItemSort; 3] = [ItemSort::Slot, ItemSort::Name, ItemSort::Edited];
+
+    fn label(self) -> &'static str {
+        match self {
+            ItemSort::Slot => "Slot",
+            ItemSort::Name => "Name",
+            ItemSort::Edited => "Edited",
+        }
+    }
+}
+
 /// An armour record, as the details name it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Origin {
@@ -886,6 +909,9 @@ pub struct Preview {
     /// The items the fit goes over (ticked "Over"): treated as the body is, the surface to sit on, so the item ends outside them and
     /// close to them (ADR-0046).
     over: HashSet<String>,
+    /// How the item list is ordered, and the text its names are filtered by (the list only; nothing is removed).
+    item_sort: ItemSort,
+    item_filter: String,
     wrap_cache: Option<WrapView>,
     /// The thread that measures and fits (ADR-0031): jobs go to it, results come back, and `fit_id` numbers the measurings.
     fit_jobs: Sender<fitjob::Job>,
@@ -1009,6 +1035,8 @@ impl Preview {
             wrap_set: WrapSettings::default(),
             collide: HashSet::new(),
             over: HashSet::new(),
+            item_sort: ItemSort::Slot,
+            item_filter: String::new(),
             move_tool: false,
             scale_tool: false,
             gizmo_drag: None,
@@ -1645,10 +1673,30 @@ impl Preview {
                 // Nothing here is for selecting text (Copy Report has it): labels that took clicks
                 // and showed the text cursor made the rows hard to hit.
                 ui.style_mut().interaction.selectable_labels = false;
-                self.items_ui(ui, paths);
-                self.details_ui(ui);
-                ui.separator();
-                self.report_ui(ui, colours);
+                // Three areas with a bar between each to drag: the list, the details, the textures.
+                let whole = ui.available_height();
+                egui::Panel::top("preview-items")
+                    .frame(egui::Frame::NONE)
+                    .resizable(true)
+                    .default_size(whole * if self.selected.is_some() { 0.3 } else { 0.45 })
+                    .min_size(90.0)
+                    .max_size((whole - 90.0).max(90.0))
+                    .show(ui, |ui| self.items_ui(ui, paths));
+                if self.selected.is_some() {
+                    egui::Panel::top("preview-details")
+                        .frame(egui::Frame::NONE)
+                        .resizable(true)
+                        .default_size(whole * 0.25)
+                        .min_size(60.0)
+                        .max_size((whole - 150.0).max(60.0))
+                        .show(ui, |ui| self.details_ui(ui));
+                } else {
+                    self.details_ui(ui);
+                }
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                    ui.separator();
+                    self.report_ui(ui, colours);
+                });
             });
         self.picture_ui(ui);
     }
@@ -1907,15 +1955,46 @@ impl Preview {
         }
         let mut remove = None;
         let mut toggled = false;
-        let share = if self.selected.is_some() { 0.3 } else { 0.45 };
-        let height = (ui.available_height() * share).max(120.0);
         let (rows, conflicts) = self.rows();
+        // What the list shows: the rows (already by slot) filtered by name, then in the order chosen.
+        let query = self.item_filter.trim().to_lowercase();
+        let mut order: Vec<usize> = (0..rows.len())
+            .filter(|&k| {
+                let (i, n) = rows[k];
+                let item = &self.items[i].items(self.sex)[n];
+                query.is_empty() || Self::label_of(item).to_lowercase().contains(&query) || item.label().to_lowercase().contains(&query)
+            })
+            .collect();
+        let name_of = |k: usize| {
+            let (i, n) = rows[k];
+            Self::label_of(&self.items[i].items(self.sex)[n]).to_lowercase()
+        };
+        match self.item_sort {
+            ItemSort::Slot => {}
+            ItemSort::Name => order.sort_by_cached_key(|&k| name_of(k)),
+            ItemSort::Edited => order.sort_by_key(|&k| {
+                let (i, n) = rows[k];
+                !edited.contains_key(&self.items[i].items(self.sex)[n].path)
+            }),
+        }
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("item-sort").selected_text(format!("Sort: {}", self.item_sort.label())).show_ui(ui, |ui| {
+                for sort in ItemSort::ALL {
+                    ui.selectable_value(&mut self.item_sort, sort, sort.label());
+                }
+            });
+            ui.add(egui::TextEdit::singleline(&mut self.item_filter).hint_text("Filter by name").desired_width(f32::INFINITY));
+        });
         let (error, warn) = (ui.visuals().error_fg_color, ui.visuals().warn_fg_color);
         let mut select = None;
-        egui::ScrollArea::vertical().id_salt("preview-items").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("preview-items").auto_shrink([false, false]).show(ui, |ui| {
             // Rows touch, so the stripes read as a table.
             ui.spacing_mut().item_spacing.y = 0.0;
-            for (stripe, (&(i, n), conflict)) in rows.iter().zip(&conflicts).enumerate() {
+            if order.is_empty() && !rows.is_empty() {
+                ui.weak("No item matches the filter.");
+            }
+            for (stripe, &k) in order.iter().enumerate() {
+                let ((i, n), conflict) = (rows[k], &conflicts[k]);
                 let item = &self.items[i].items(self.sex)[n];
                 let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y + 2.0);
                 let rect = egui::Rect::from_min_size(ui.cursor().min, row);
@@ -2053,8 +2132,7 @@ impl Preview {
             .find(|(&(i, n), _)| self.items[i].items(self.sex)[n].path == path)
             .and_then(|(_, c)| c.clone());
         ui.separator();
-        let height = (ui.available_height() * 0.7).max(120.0);
-        egui::ScrollArea::vertical().id_salt("preview-details").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("preview-details").auto_shrink([false, false]).show(ui, |ui| {
             ui.strong(item.name.as_deref().unwrap_or(&item.label()));
             let stats = stat_rows(item);
             if stats.is_empty() {
