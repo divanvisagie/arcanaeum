@@ -258,7 +258,7 @@ fn merged_model(
     let folder = format!("meshes/{FOLDER}/groups/{}", slug(package));
     let name = slug(&g.editor_id);
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut body = |paths: Vec<String>, stem: &str| -> Result<MergedBody> {
+    let mut body = |paths: Vec<String>, stem: &str| -> Result<Option<MergedBody>> {
         let mut ones: Vec<Vec<u8>> = Vec::new();
         let mut zeros: Vec<Option<Vec<u8>>> = Vec::new();
         for p in &paths {
@@ -268,21 +268,26 @@ fn merged_model(
                 None => None,
             });
         }
-        let merged = nif::merge(&ones.iter().map(Vec::as_slice).collect::<Vec<_>>(), Some(slots)).context("merging the models")?;
+        let merged = match nif::merge(&ones.iter().map(Vec::as_slice).collect::<Vec<_>>(), Some(slots)) {
+            Ok(merged) => merged,
+            // A single model in the older (Skyrim LE) format has nothing to merge and can't be rewritten: the group keeps the piece's own model.
+            Err(e) if ones.len() == 1 && e.downcast_ref::<nif::LegacyFormat>().is_some() => return Ok(None),
+            Err(e) => return Err(e.context("merging the models: an older (Skyrim LE) model can only be in a group of its own")),
+        };
         files.push((format!("{folder}/{name}{stem}_1.nif"), merged.bytes));
         // The lightest weight, when any of the models has one (the game finds it from the other's name); a model with none stands for it.
         if zeros.iter().any(Option::is_some) {
             let lightest: Vec<&[u8]> = zeros.iter().zip(&ones).map(|(z, o)| z.as_deref().unwrap_or(o.as_slice())).collect();
             files.push((format!("{folder}/{name}{stem}_0.nif"), nif::merge(&lightest, Some(slots)).context("merging the lightest weight of the models")?.bytes));
         }
-        Ok(MergedBody { path: format!("{folder}/{name}{stem}_1.nif"), shapes: merged.shapes })
+        Ok(Some(MergedBody { path: format!("{folder}/{name}{stem}_1.nif"), shapes: merged.shapes }))
     };
     let female: Vec<String> = models.iter().map(|m| m.female.clone()).collect();
     let male: Vec<String> = models.iter().map(|m| m.male.clone()).collect();
     let same = female == male;
     let f = body(female, "")?;
-    let m = if same { MergedBody { path: f.path.clone(), shapes: f.shapes.clone() } } else { body(male, "_m")? };
-    Ok((GroupModel { female: Some(f), male: Some(m) }, files))
+    let m = if same { f.clone() } else { body(male, "_m")? };
+    Ok((GroupModel { female: f, male: m }, files))
 }
 
 /// A group as what `skyplug-core` writes.
