@@ -63,6 +63,11 @@ enum Do {
     /// Give the install being renamed this name.
     RenameTo(String),
     CancelRename,
+    /// Ask before deleting this save.
+    AskDelete(PathBuf),
+    /// Delete the save being asked about, and its SKSE co-save.
+    DeleteSave,
+    CancelDelete,
     Reload,
     /// Read the plugins and Plugins.txt again (the Load Order's Refresh), unapplied switches kept.
     RefreshLoadOrder,
@@ -215,6 +220,8 @@ pub struct App {
     settings: Option<Draft>,
     /// The tab being renamed and the name typed so far.
     renaming: Option<(usize, String)>,
+    /// The save a confirmation dialog is asking about deleting.
+    deleting: Option<PathBuf>,
     error: Option<String>,
     notice: Option<(String, f64)>,
     /// Screenshot mode: where to save, whether it was asked for, and when
@@ -264,6 +271,7 @@ impl App {
             closing: Closing::No,
             settings: None,
             renaming: None,
+            deleting: None,
             error: None,
             notice: None,
             screenshot: std::env::var_os("ARCANAEUM_SCREENSHOT")
@@ -912,6 +920,45 @@ impl App {
                 }
             }
             Do::CancelRename => self.renaming = None,
+            Do::AskDelete(path) => self.deleting = Some(path),
+            Do::CancelDelete => self.deleting = None,
+            Do::DeleteSave => {
+                if let Some(path) = self.deleting.take() {
+                    let mut result = std::fs::remove_file(&path);
+                    // The script extender's co-save belongs to the save.
+                    let _ = std::fs::remove_file(path.with_extension("skse"));
+                    match result.as_mut() {
+                        Ok(()) => {
+                            if self.selection == Selection::Save(path.clone()) {
+                                // Stay on a save: the next one of that character, else the one before.
+                                let next = self.characters.iter().find_map(|(_, saves)| {
+                                    let i = saves.iter().position(|s| s.path == path)?;
+                                    saves
+                                        .get(i + 1)
+                                        .or_else(|| i.checked_sub(1).and_then(|j| saves.get(j)))
+                                        .map(|s| s.path.clone())
+                                });
+                                self.analysis = None;
+                                match next {
+                                    Some(next) => {
+                                        self.loader.send(Command::OpenSave(next.clone()));
+                                        self.last_save = Some(next.clone());
+                                        self.selection = Selection::Save(next);
+                                    }
+                                    None => self.selection = Selection::LoadOrder,
+                                }
+                            }
+                            if self.last_save.as_ref() == Some(&path) {
+                                self.last_save = None;
+                            }
+                            if let Some(folder) = self.folder.clone() {
+                                self.loader.send(Command::ScanFolder(folder));
+                            }
+                        }
+                        Err(e) => self.error = Some(format!("Couldn't delete the save: {e}")),
+                    }
+                }
+            }
             Do::RefreshLoadOrder => {
                 if let Some(paths) = self.paths().cloned() {
                     self.loader.send(Command::ReadSetup(paths));
@@ -1066,6 +1113,12 @@ impl App {
                                 if row.clicked() && !selected {
                                     actions.push(Do::Select(Selection::Save(save.path.clone())));
                                 }
+                                row.context_menu(|ui| {
+                                    if ui.button("Delete Save…").clicked() {
+                                        actions.push(Do::AskDelete(save.path.clone()));
+                                        ui.close();
+                                    }
+                                });
                             }
                         });
                 }
@@ -1515,6 +1568,35 @@ impl App {
         }
     }
 
+    /// Confirmation before a save is deleted for good.
+    fn delete_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Do>) {
+        let Some(path) = &self.deleting else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let modal = egui::Modal::new(egui::Id::new("delete-save")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading("Delete this save?");
+            ui.label(&name);
+            ui.weak("It is deleted for good, with its script extender co-save if it has one.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Delete").clicked() {
+                    actions.push(Do::DeleteSave);
+                }
+                if ui.button("Cancel").clicked() {
+                    actions.push(Do::CancelDelete);
+                }
+            });
+        });
+        if modal.should_close() {
+            actions.push(Do::CancelDelete);
+        }
+    }
+
     /// Screenshot mode: once the first save is shown, save the window and quit.
     fn take_screenshot(&mut self, ctx: &egui::Context) {
         let ready = self.open_save().is_some()
@@ -1579,7 +1661,12 @@ impl App {
         self.closing(&ctx, &mut actions);
         self.settings_window(&ctx, &mut actions);
         self.rename_window(&ctx, &mut actions);
-        if self.closing == Closing::No && self.settings.is_none() && self.renaming.is_none() {
+        self.delete_window(&ctx, &mut actions);
+        if self.closing == Closing::No
+            && self.settings.is_none()
+            && self.renaming.is_none()
+            && self.deleting.is_none()
+        {
             self.shortcuts(&ctx, &mut actions);
         }
         let mut output = Vec::new();
