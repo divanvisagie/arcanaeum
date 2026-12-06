@@ -50,17 +50,30 @@ pub fn read_cuts(dir: &Path, group: &str) -> Vec<serde_json::Value> {
     }
 }
 
+/// The textures a group's pieces use instead of their own (ADR-0055): `{model, shape, slot, path}` in the group's cuts file; none if there is none.
+pub fn read_textures(dir: &Path, group: &str) -> Vec<serde_json::Value> {
+    let json = std::fs::read_to_string(cuts_file(dir, group)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    match json {
+        Some(j) if j["format"] == "arcanaeum-cuts" => j["textures"].as_array().cloned().unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 /// Save what is cut in a group's pieces: `garments` are those of the pieces whose models are in `models` (the ones being looked at now);
 /// what the file has of other models is kept. The file is removed when nothing is left.
 pub fn write_cuts(dir: &Path, group: &str, models: &[String], garments: Vec<serde_json::Value>) -> std::io::Result<()> {
     let mut all: Vec<serde_json::Value> = read_cuts(dir, group).into_iter().filter(|g| !g["model"].as_str().is_some_and(|m| models.iter().any(|x| x == m))).collect();
     all.extend(garments);
-    if all.is_empty() {
+    let textures = read_textures(dir, group);
+    if all.is_empty() && textures.is_empty() {
         let _ = std::fs::remove_file(cuts_file(dir, group));
         return Ok(());
     }
     std::fs::create_dir_all(dir)?;
-    let json = serde_json::json!({ "format": "arcanaeum-cuts", "version": 1, "group": group, "garments": all });
+    let mut json = serde_json::json!({ "format": "arcanaeum-cuts", "version": 1, "group": group, "garments": all });
+    if !textures.is_empty() {
+        json["textures"] = textures.into();
+    }
     std::fs::write(cuts_file(dir, group), serde_json::to_string_pretty(&json).unwrap_or_default())
 }
 

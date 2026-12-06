@@ -120,6 +120,8 @@ struct ShapeEdit {
     /// Triangle numbers, in the order the shape's file lists them, and how many triangles the shape had when they were chosen.
     removed: Vec<usize>,
     triangles: Option<usize>,
+    /// Textures swapped for others: `(slot, path)`, as the game writes the path (ADR-0055).
+    textures: Vec<(usize, String)>,
 }
 
 /// Every saved edit: `(model, shapes)`, from the files in `dir`.
@@ -169,6 +171,22 @@ fn saved_cuts(dir: &Path, group: &str) -> Vec<(String, Vec<ShapeEdit>)> {
             None => out.push((model, vec![edit])),
         }
     }
+    // Swapped textures (ADR-0055), put with the shape's cuts if it has some.
+    for t in crate::edits::read_textures(dir, group) {
+        let (Some(model), Some(shape), Some(slot), Some(path)) = (t["model"].as_str(), t["shape"].as_str(), t["slot"].as_u64(), t["path"].as_str()) else { continue };
+        let model = model.to_ascii_lowercase().replace('\\', "/");
+        let at = match out.iter().position(|(m, _)| *m == model) {
+            Some(at) => at,
+            None => {
+                out.push((model, Vec::new()));
+                out.len() - 1
+            }
+        };
+        match out[at].1.iter_mut().find(|s| s.shape == shape) {
+            Some(s) => s.textures.push((slot as usize, path.to_string())),
+            None => out[at].1.push(ShapeEdit { shape: shape.to_string(), textures: vec![(slot as usize, path.to_string())], ..ShapeEdit::default() }),
+        }
+    }
     out
 }
 
@@ -188,6 +206,7 @@ fn with_cuts(edits: &[(String, Vec<ShapeEdit>)], cuts: Vec<(String, Vec<ShapeEdi
                 Some(s) => {
                     s.removed = cut.removed;
                     s.triangles = cut.triangles;
+                    s.textures = cut.textures;
                 }
                 None => out[at].1.push(cut),
             }
@@ -394,7 +413,8 @@ fn plan_file(resolver: &AssetResolver, skeleton: Option<&Skeleton>, model: &str,
     let mut moved = 0;
     let mut cut = 0;
     let mut touched = 0;
-    for ShapeEdit { shape, offsets, removed, triangles } in shapes {
+    let mut swaps: Vec<(&str, usize, &str)> = Vec::new();
+    for ShapeEdit { shape, offsets, removed, triangles, textures } in shapes {
         let Some(mesh) = parsed.meshes.iter().find(|m| &m.name == shape) else {
             if from == model {
                 bail!("it has no shape named '{shape}'");
@@ -420,6 +440,7 @@ fn plan_file(resolver: &AssetResolver, skeleton: Option<&Skeleton>, model: &str,
             cuts.push((shape.as_str(), removed.as_slice()));
             cut += removed.len();
         }
+        swaps.extend(textures.iter().map(|(slot, path)| (shape.as_str(), *slot, path.as_str())));
         touched += 1;
     }
     if touched == 0 {
@@ -429,6 +450,9 @@ fn plan_file(resolver: &AssetResolver, skeleton: Option<&Skeleton>, model: &str,
     let mut bytes = if edits.is_empty() { original } else { nif::replace_positions(&original, &edits)? };
     if !cuts.is_empty() {
         bytes = nif::remove_triangles(&bytes, &cuts)?;
+    }
+    if !swaps.is_empty() {
+        bytes = nif::replace_textures(&bytes, &swaps)?;
     }
     Ok(Some(PlannedFile { from: from.to_string(), path: new_path(from), model: model.to_string(), shapes: touched, moved, cut, bytes }))
 }

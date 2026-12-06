@@ -68,6 +68,7 @@ mechanics of adding one.
 | [0052](0052-a-package-is-a-standalone-mod-of-groups-with-its-own-meshes.md) | A package is a standalone mod of groups, with its own meshes | Accepted |
 | [0053](0053-a-group-is-one-merged-model.md) | A group is one merged model | Accepted |
 | [0054](0054-cut-triangles-away-in-the-editor-and-write-the-model-without-them.md) | Cut triangles away in the editor, and write the model without them | Accepted |
+| [0055](0055-swap-a-groups-textures-in-its-own-copy-of-the-model.md) | Swap a group's textures in its own copy of the model | Accepted |
 
 ## Decision Relationship
 
@@ -135,6 +136,7 @@ flowchart TD
 - Clothes need to be judged against the body, or points of a garment need adjusting by hand → [ADR-0022](0022-show-how-far-clothes-stand-from-the-body.md).
 - A garment's points need moving by hand, the brush needs a mirror or selection, or the edits file's format changes → [ADR-0023](0023-move-points-of-a-garment-by-hand-with-a-brush.md).
 - Parts of a garment need deleting, or the editor needs more of Blender's edit mode (vertices, merge, separate) → [ADR-0054](0054-cut-triangles-away-in-the-editor-and-write-the-model-without-them.md).
+- A group's piece needs other textures, or a texture picker or preview of the swap is wanted → [ADR-0055](0055-swap-a-groups-textures-in-its-own-copy-of-the-model.md).
 - The command's pictures need more than a contact sheet of angles, or the overlay needs a second use → [ADR-0020](0020-draw-an-outfit-from-the-command-line-over-a-staging-folder.md).
 - A hair texture set (`TNAM`) or tint needs drawing, or a second kind of patch is wanted → [ADR-0012](0012-hide-hairs-with-a-patch-plugin.md).
 - Steam's copy or Windows needs a Play menu, or the launch command's arguments need to change → [ADR-0013](0013-start-the-game-through-the-installs-launch-command.md).
