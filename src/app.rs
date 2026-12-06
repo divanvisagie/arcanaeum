@@ -497,6 +497,11 @@ impl App {
                                 let items = models.to_string_lossy().split(';').map(str::to_string).collect();
                                 self.selection = Selection::Preview;
                                 self.preview.show(items, std::env::var_os("ARCANAEUM_PREVIEW_BODY").is_some(), paths);
+                                // `ARCANAEUM_PREVIEW_CUT`: the Cut tool on; its value `x0,y0,x1,y1` (fractions of the picture) chooses a box of the first item.
+                                if let Some(v) = std::env::var_os("ARCANAEUM_PREVIEW_CUT") {
+                                    let nums: Vec<f32> = v.to_string_lossy().split(',').filter_map(|n| n.trim().parse().ok()).collect();
+                                    self.preview.show_cut(<[f32; 4]>::try_from(nums).ok());
+                                }
                                 // `ARCANAEUM_PREVIEW_BRUSH`: the brush on; its value `x,y` (fractions of the picture) puts the pointer there.
                                 if let Some(v) = std::env::var_os("ARCANAEUM_PREVIEW_BRUSH") {
                                     let at = v.to_string_lossy().split_once(',').and_then(|(x, y)| Some([x.trim().parse().ok()?, y.trim().parse().ok()?]));

@@ -346,7 +346,7 @@ fn update(cache: &Cache, gen: u64, set: &WrapSettings) -> Reply {
 
 /// Build a collider mesh from a scene's mesh, for a [`Measure`].
 pub fn mesh_data(scene: &crate::gpu::Scene, part: usize) -> MeshData {
-    MeshData { positions: scene.positions(part), normals: scene.normals(part), indices: scene.indices(part).to_vec() }
+    MeshData { positions: scene.positions(part), normals: scene.normals(part), indices: scene.live_indices(part) }
 }
 
 /// Whether the work for `view` is still out (the window shows a spinner).

@@ -50,12 +50,23 @@ struct Change {
     to: [f32; 3],
 }
 
-/// What the brush has moved in one mesh of the scene.
+/// One step of the history: points moved, or triangles cut away (ADR-0054) or brought back.
+#[derive(Debug, Clone, PartialEq)]
+enum Step {
+    Moves(Vec<Change>),
+    /// Several at once (a reset), undone and redone together.
+    Group(Vec<Step>),
+    Cut { part: usize, tris: Vec<usize>, gone: bool },
+}
+
+/// What has been done to one mesh of the scene.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PartEdit {
     pub part: usize,
     /// `(vertex, offset from where it was loaded)`, only for vertices that moved.
     pub offsets: Vec<(usize, [f32; 3])>,
+    /// The triangles that were cut away, by their number in the mesh as loaded (ADR-0054).
+    pub removed: Vec<usize>,
 }
 
 /// Move the vertices a saved edits file names (see [`Sculpt::to_json`]) in `scene`, for previewing them. Returns how many moved;
@@ -86,6 +97,7 @@ pub fn apply_saved_with(scene: &Scene, items: &[String], json: &serde_json::Valu
             problems.push(format!("{shape} of {model} has {} vertices, the edits were made on {}", pos.len(), g["vertices"]));
             continue;
         }
+
         let moves: Vec<(usize, [f32; 3])> = g["offsets"]
             .as_array()
             .map(Vec::as_slice)
@@ -113,8 +125,8 @@ pub struct Sculpt {
     neighbours: HashMap<usize, Vec<Vec<u32>>>,
     /// The stroke being drawn: for each vertex touched, where it was when the stroke began.
     stroke: HashMap<(usize, usize), [f32; 3]>,
-    undo: Vec<Vec<Change>>,
-    redo: Vec<Vec<Change>>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
     /// A live operation shown but not yet kept (the shrink wrap, ADR-0028): what it moved, so it can be replaced, applied or dropped.
     preview: Option<Vec<Change>>,
     /// Counts every change to the history of kept edits (a stroke, an applied wrap, an undo, a redo, a reset), so a saver knows when to save.
@@ -293,10 +305,24 @@ impl Sculpt {
         }
         self.stroke.clear();
         if !changes.is_empty() {
-            self.undo.push(changes);
+            self.undo.push(Step::Moves(changes));
             self.redo.clear();
             self.revision += 1;
         }
+    }
+
+    /// Cut triangles of mesh `part` away (ADR-0054), as one step to undo. Returns how many were cut (those already gone don't count).
+    pub fn cut(&mut self, scene: &Scene, part: usize, tris: &[usize]) -> usize {
+        self.cancel_preview(scene);
+        self.end_stroke(scene);
+        let changed = scene.set_removed(part, tris, true);
+        let n = changed.len();
+        if n > 0 {
+            self.undo.push(Step::Cut { part, tris: changed, gone: true });
+            self.redo.clear();
+            self.revision += 1;
+        }
+        n
     }
 
     pub fn can_undo(&self) -> bool {
@@ -305,6 +331,21 @@ impl Sculpt {
 
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
+    }
+
+    fn apply_step(scene: &Scene, step: &Step, backwards: bool) {
+        match step {
+            Step::Moves(changes) => Self::apply(scene, changes, backwards),
+            Step::Group(steps) => {
+                let order: Vec<&Step> = if backwards { steps.iter().rev().collect() } else { steps.iter().collect() };
+                for step in order {
+                    Self::apply_step(scene, step, backwards);
+                }
+            }
+            Step::Cut { part, tris, gone } => {
+                scene.set_removed(*part, tris, *gone != backwards);
+            }
+        }
     }
 
     fn apply(scene: &Scene, changes: &[Change], backwards: bool) {
@@ -320,7 +361,7 @@ impl Sculpt {
     pub fn undo(&mut self, scene: &Scene) {
         self.cancel_preview(scene);
         if let Some(step) = self.undo.pop() {
-            Self::apply(scene, &step, true);
+            Self::apply_step(scene, &step, true);
             self.redo.push(step);
             self.revision += 1;
         }
@@ -329,7 +370,7 @@ impl Sculpt {
     pub fn redo(&mut self, scene: &Scene) {
         self.cancel_preview(scene);
         if let Some(step) = self.redo.pop() {
-            Self::apply(scene, &step, false);
+            Self::apply_step(scene, &step, false);
             self.undo.push(step);
             self.revision += 1;
         }
@@ -352,18 +393,22 @@ impl Sculpt {
     /// What has been moved, per mesh, as offsets from the positions the models were loaded with.
     pub fn edits(&self, scene: &Scene) -> Vec<PartEdit> {
         let mut out = Vec::new();
-        let mut parts: Vec<&usize> = self.base.keys().collect();
-        parts.sort();
-        for &part in parts {
-            let (base, now) = (&self.base[&part], scene.positions(part));
-            let offsets: Vec<(usize, [f32; 3])> = (0..base.len())
-                .filter_map(|i| {
-                    let d = [now[i][0] - base[i][0], now[i][1] - base[i][1], now[i][2] - base[i][2]];
-                    (d[0].abs().max(d[1].abs()).max(d[2].abs()) > 1e-6).then_some((i, d))
-                })
-                .collect();
-            if !offsets.is_empty() {
-                out.push(PartEdit { part, offsets });
+        for part in 0..scene.part_count() {
+            let offsets: Vec<(usize, [f32; 3])> = match self.base.get(&part) {
+                Some(base) => {
+                    let now = scene.positions(part);
+                    (0..base.len())
+                        .filter_map(|i| {
+                            let d = [now[i][0] - base[i][0], now[i][1] - base[i][1], now[i][2] - base[i][2]];
+                            (d[0].abs().max(d[1].abs()).max(d[2].abs()) > 1e-6).then_some((i, d))
+                        })
+                        .collect()
+                }
+                None => Vec::new(),
+            };
+            let removed = scene.removed(part);
+            if !offsets.is_empty() || !removed.is_empty() {
+                out.push(PartEdit { part, offsets, removed });
             }
         }
         out
@@ -389,7 +434,7 @@ impl Sculpt {
                     return None;
                 }
                 let offsets: Vec<serde_json::Value> = e.offsets.iter().map(|(i, d)| serde_json::json!([i, d[0], d[1], d[2]])).collect();
-                Some(serde_json::json!({ "model": model, "shape": shape, "vertices": scene.positions(e.part).len(), "offsets": offsets }))
+                (!offsets.is_empty()).then(|| serde_json::json!({ "model": model, "shape": shape, "vertices": scene.positions(e.part).len(), "offsets": offsets }))
             })
             .collect();
         serde_json::json!({
@@ -399,6 +444,42 @@ impl Sculpt {
             "lock": self.settings.lock,
             "garments": garments,
         })
+    }
+
+    /// The cuts, kept apart from moved points (ADR-0054): for each mesh with triangles cut away, `(model, garment)` where the garment is
+    /// `{model, shape, triangles, removed}`. Where they are saved (with which group's piece) is the caller's to say.
+    pub fn cut_garments(&self, scene: &Scene, items: &[String]) -> Vec<(String, serde_json::Value)> {
+        self.edits(scene)
+            .into_iter()
+            .filter(|e| !e.removed.is_empty())
+            .filter_map(|e| {
+                let (_, group, shape) = scene.part_info(e.part);
+                let model = items.get(group)?;
+                Some((model.clone(), serde_json::json!({ "model": model, "shape": shape, "triangles": scene.triangle_count(e.part), "removed": e.removed })))
+            })
+            .collect()
+    }
+
+    /// Cut away what saved garments (see [`Self::cut_garments`]) name, for the meshes of `scene` they fit. Returns how many triangles went; a
+    /// garment that isn't in the scene is skipped, and one made on a mesh with another number of triangles is reported in the error text.
+    /// Not a step in the history.
+    pub fn load_cuts(&mut self, scene: &Scene, items: &[String], garments: &[serde_json::Value]) -> Result<usize, String> {
+        let (mut cut, mut problems) = (0, Vec::new());
+        for g in garments {
+            let (model, shape) = (g["model"].as_str().unwrap_or(""), g["shape"].as_str().unwrap_or(""));
+            let found = (0..scene.part_count()).find(|&i| {
+                let (garment, group, name) = scene.part_info(i);
+                garment && name == shape && items.get(group).is_some_and(|m| m == model)
+            });
+            let Some(part) = found else { continue };
+            if g["triangles"].as_u64() != Some(scene.triangle_count(part) as u64) {
+                problems.push(format!("{shape} of {model} has {} triangles, the cuts were made on {}", scene.triangle_count(part), g["triangles"]));
+                continue;
+            }
+            let removed: Vec<usize> = g["removed"].as_array().map(|a| a.iter().filter_map(|t| t.as_u64().map(|t| t as usize)).collect()).unwrap_or_default();
+            cut += scene.set_removed(part, &removed, true).len();
+        }
+        if problems.is_empty() { Ok(cut) } else { Err(problems.join("; ")) }
     }
 
     /// Show where the meshes would be (`(mesh, a position for every vertex)`), replacing any earlier preview. Nothing is kept until
@@ -424,7 +505,7 @@ impl Sculpt {
     /// Keep what the preview shows, as one step to undo.
     pub fn commit_preview(&mut self) {
         if let Some(changes) = self.preview.take() {
-            self.undo.push(changes);
+            self.undo.push(Step::Moves(changes));
             self.redo.clear();
             self.revision += 1;
         }
@@ -474,15 +555,38 @@ impl Sculpt {
                 }
             }
         }
-        if changes.is_empty() {
+        let mut steps = Vec::new();
+        let mut n = changes.len();
+        if !changes.is_empty() {
+            Self::apply(scene, &changes, false);
+            steps.push(Step::Moves(changes));
+        }
+        for part in 0..scene.part_count() {
+            if groups.is_some_and(|g| !g.contains(&scene.part_info(part).1)) {
+                continue;
+            }
+            let tris = scene.set_removed(part, &scene.removed(part), false);
+            if !tris.is_empty() {
+                n += tris.len();
+                steps.push(Step::Cut { part, tris, gone: false });
+            }
+        }
+        if steps.is_empty() {
             return 0;
         }
-        Self::apply(scene, &changes, false);
-        let n = changes.len();
-        self.undo.push(changes);
+        self.undo.push(Step::Group(steps));
         self.redo.clear();
         self.revision += 1;
         n
+    }
+
+    /// How many triangles are cut away, per group (item) of the scene.
+    pub fn removed_by_group(&self, scene: &Scene) -> HashMap<usize, usize> {
+        let mut out: HashMap<usize, usize> = HashMap::new();
+        for e in self.edits(scene) {
+            *out.entry(scene.part_info(e.part).1).or_default() += e.removed.len();
+        }
+        out
     }
 }
 
@@ -782,6 +886,47 @@ mod tests {
         assert!(!s.has_preview() && s.dirty(&scene) && s.can_undo());
         s.undo(&scene);
         assert_eq!(scene.positions(0), before, "kept as one step: one undo takes it all back");
+    }
+
+    #[test]
+    fn cut_triangles_undo_redo_save_come_back_and_reset() {
+        let items = vec!["meshes/cloth.nif".to_string()];
+        let first = scene();
+        let all = first.live_indices(0).len() / 3;
+        let mut s = Sculpt::new();
+        assert_eq!(s.cut(&first, 0, &[3, 4, 4]), 2, "each counts once");
+        assert_eq!(first.live_indices(0).len() / 3, all, "the cuts are kept but not shown until the Cut tool shows them");
+        first.set_cuts_shown(true);
+        assert_eq!(s.cut(&first, 0, &[4]), 0, "already gone");
+        assert_eq!(first.live_indices(0).len() / 3, all - 2);
+        assert!(first.is_removed(0, 3) && !first.is_removed(0, 5));
+        assert!(s.dirty(&first) && s.can_undo());
+        assert_eq!(s.removed_by_group(&first).get(&0), Some(&2));
+        s.undo(&first);
+        assert!(!first.is_removed(0, 3) && !s.dirty(&first));
+        s.redo(&first);
+        assert!(first.is_removed(0, 3));
+        // Saved with the triangle count (apart from the moved points), and applied to a fresh scene.
+        assert!(s.to_json_model(&first, &items, None)["garments"].as_array().unwrap().is_empty(), "cuts are not in the moved points' file");
+        let cuts: Vec<serde_json::Value> = s.cut_garments(&first, &items).into_iter().map(|(model, g)| {
+            assert_eq!(model, "meshes/cloth.nif");
+            g
+        }).collect();
+        assert_eq!(cuts[0]["removed"], serde_json::json!([3, 4]));
+        assert_eq!(cuts[0]["triangles"], serde_json::json!(all));
+        let second = scene();
+        let mut t = Sculpt::new();
+        assert_eq!(t.load_cuts(&second, &items, &cuts), Ok(2));
+        assert_eq!(second.removed(0), [3, 4]);
+        assert!(t.dirty(&second) && !t.can_undo());
+        let mut bad = cuts.clone();
+        bad[0]["triangles"] = serde_json::json!(7);
+        assert!(Sculpt::new().load_cuts(&scene(), &items, &bad).is_err());
+        // Reset brings them back, and one undo takes the reset back.
+        assert_eq!(t.reset(&second, None), 2);
+        assert!(second.removed(0).is_empty() && !t.dirty(&second));
+        t.undo(&second);
+        assert_eq!(second.removed(0), [3, 4]);
     }
 
     #[test]

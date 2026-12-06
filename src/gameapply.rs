@@ -39,6 +39,8 @@ pub struct PlannedFile {
     pub model: String,
     pub shapes: usize,
     pub moved: usize,
+    /// How many triangles it has cut away (ADR-0054).
+    pub cut: usize,
     bytes: Vec<u8>,
 }
 
@@ -110,12 +112,22 @@ fn record_file(dir: &Path) -> PathBuf {
     dir.join("applied.json")
 }
 
-/// Every saved edit: `(model, [(shape, offsets)])`, from the files in `dir`.
-fn saved_edits(dir: &Path) -> Vec<(String, Vec<(String, Vec<(usize, [f32; 3])>)>)> {
+/// What was saved for one shape of a model: points moved, and triangles cut away (ADR-0054).
+#[derive(Debug, Clone, Default)]
+struct ShapeEdit {
+    shape: String,
+    offsets: Vec<(usize, [f32; 3])>,
+    /// Triangle numbers, in the order the shape's file lists them, and how many triangles the shape had when they were chosen.
+    removed: Vec<usize>,
+    triangles: Option<usize>,
+}
+
+/// Every saved edit: `(model, shapes)`, from the files in `dir`.
+fn saved_edits(dir: &Path) -> Vec<(String, Vec<ShapeEdit>)> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".edits.json"))).collect();
     files.sort();
-    let mut out: Vec<(String, Vec<(String, Vec<(usize, [f32; 3])>)>)> = Vec::new();
+    let mut out: Vec<(String, Vec<ShapeEdit>)> = Vec::new();
     for file in files {
         let Some(json) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else { continue };
         if json["format"] != "arcanaeum-edits" {
@@ -127,12 +139,57 @@ fn saved_edits(dir: &Path) -> Vec<(String, Vec<(String, Vec<(usize, [f32; 3])>)>
                 .as_array()
                 .map(|a| a.iter().filter_map(|o| Some((o[0].as_u64()? as usize, [o[1].as_f64()? as f32, o[2].as_f64()? as f32, o[3].as_f64()? as f32]))).collect())
                 .unwrap_or_default();
+            // Cuts are not here: they belong to a group's piece (ADR-0054), see `saved_cuts`.
             if offsets.is_empty() {
                 continue;
             }
+            let edit = ShapeEdit { shape: shape.to_string(), offsets, ..ShapeEdit::default() };
             match out.iter_mut().find(|(m, _)| m == model) {
-                Some((_, shapes)) => shapes.push((shape.to_string(), offsets)),
-                None => out.push((model.to_string(), vec![(shape.to_string(), offsets)])),
+                Some((_, shapes)) => shapes.push(edit),
+                None => out.push((model.to_string(), vec![edit])),
+            }
+        }
+    }
+    out
+}
+
+/// What is cut in the pieces of the group `group` (its editor ID), as `(model, shapes)` with the model as `saved_edits` names it.
+fn saved_cuts(dir: &Path, group: &str) -> Vec<(String, Vec<ShapeEdit>)> {
+    let mut out: Vec<(String, Vec<ShapeEdit>)> = Vec::new();
+    for g in crate::edits::read_cuts(dir, group) {
+        let (Some(model), Some(shape)) = (g["model"].as_str(), g["shape"].as_str()) else { continue };
+        let removed: Vec<usize> = g["removed"].as_array().map(|a| a.iter().filter_map(|t| t.as_u64().map(|t| t as usize)).collect()).unwrap_or_default();
+        if removed.is_empty() {
+            continue;
+        }
+        let model = model.to_ascii_lowercase().replace('\\', "/");
+        let edit = ShapeEdit { shape: shape.to_string(), removed, triangles: g["triangles"].as_u64().map(|n| n as usize), ..ShapeEdit::default() };
+        match out.iter_mut().find(|(m, _)| *m == model) {
+            Some((_, shapes)) => shapes.push(edit),
+            None => out.push((model, vec![edit])),
+        }
+    }
+    out
+}
+
+/// The saved edits with a group's cuts put in: for each model, the moved points and the cuts of the shapes they are for.
+fn with_cuts(edits: &[(String, Vec<ShapeEdit>)], cuts: Vec<(String, Vec<ShapeEdit>)>) -> Vec<(String, Vec<ShapeEdit>)> {
+    let mut out = edits.to_vec();
+    for (model, shapes) in cuts {
+        let at = match out.iter().position(|(m, _)| m.eq_ignore_ascii_case(&model)) {
+            Some(at) => at,
+            None => {
+                out.push((model, Vec::new()));
+                out.len() - 1
+            }
+        };
+        for cut in shapes {
+            match out[at].1.iter_mut().find(|s| s.shape == cut.shape) {
+                Some(s) => {
+                    s.removed = cut.removed;
+                    s.triangles = cut.triangles;
+                }
+                None => out[at].1.push(cut),
             }
         }
     }
@@ -196,6 +253,9 @@ fn plan_groups(plan: &mut Plan, dir: &Path, resolver: &AssetResolver, skeleton: 
         for g in groups.iter().filter(|g| g.package.eq_ignore_ascii_case(&package)) {
             let mut spec = group_spec(g);
             if g.merged {
+                // The moved points of the pieces' models, and what is cut in this group's pieces (ADR-0054): the copy that points an existing
+                // armour at an edited model has no cuts.
+                let edits = with_cuts(&edits, saved_cuts(dir, &g.editor_id));
                 match merged_model(&package, g, catalog, resolver, skeleton, &edits) {
                     Ok((model, files)) => {
                         spec.model = Some(model);
@@ -237,7 +297,7 @@ fn merged_model(
     catalog: &ArmourCatalog,
     resolver: &AssetResolver,
     skeleton: Option<&Skeleton>,
-    edits: &[(String, Vec<(String, Vec<(usize, [f32; 3])>)>)],
+    edits: &[(String, Vec<ShapeEdit>)],
 ) -> Result<(skyplug_core::armour::GroupModel, Vec<(String, Vec<u8>)>)> {
     use skyplug_core::armour::{FormKey, GroupModel, MergedBody};
     let keys: Vec<FormKey> = g.pieces.iter().map(|p| FormKey { plugin: p.plugin.clone(), id: p.id }).collect();
@@ -326,12 +386,15 @@ fn group_spec(g: &crate::groups::Group) -> skyplug_core::armour::GroupSpec {
     }
 }
 
-fn plan_file(resolver: &AssetResolver, skeleton: Option<&Skeleton>, model: &str, from: &str, shapes: &[(String, Vec<(usize, [f32; 3])>)]) -> Result<Option<PlannedFile>> {
+fn plan_file(resolver: &AssetResolver, skeleton: Option<&Skeleton>, model: &str, from: &str, shapes: &[ShapeEdit]) -> Result<Option<PlannedFile>> {
     let Some(original) = resolver.read_asset(from)? else { return Ok(None) };
     let parsed = nif::parse(&original).map_err(|e| anyhow::anyhow!("reading it: {e:#}"))?;
     let mut changed: Vec<(String, Vec<[f32; 3]>)> = Vec::new();
+    let mut cuts: Vec<(&str, &[usize])> = Vec::new();
     let mut moved = 0;
-    for (shape, offsets) in shapes {
+    let mut cut = 0;
+    let mut touched = 0;
+    for ShapeEdit { shape, offsets, removed, triangles } in shapes {
         let Some(mesh) = parsed.meshes.iter().find(|m| &m.name == shape) else {
             if from == model {
                 bail!("it has no shape named '{shape}'");
@@ -342,19 +405,32 @@ fn plan_file(resolver: &AssetResolver, skeleton: Option<&Skeleton>, model: &str,
         if let Some((bad, _)) = offsets.iter().find(|(v, _)| *v >= n) {
             bail!("'{shape}' has {n} vertices but the edit moves vertex {bad}: it was made on a different mesh");
         }
-        let mut deltas = vec![[0.0f32; 3]; n];
-        for (v, d) in offsets {
-            deltas[*v] = *d;
+        if !removed.is_empty() && *triangles != Some(mesh.triangles.len()) {
+            bail!("'{shape}' has {} triangles but the edit cut some of {}: it was made on a different mesh", mesh.triangles.len(), triangles.map_or("an unknown number".to_string(), |t| t.to_string()));
         }
-        changed.push((shape.clone(), mesh.moved_in_file(skeleton, &deltas)?));
-        moved += offsets.len();
+        if !offsets.is_empty() {
+            let mut deltas = vec![[0.0f32; 3]; n];
+            for (v, d) in offsets {
+                deltas[*v] = *d;
+            }
+            changed.push((shape.clone(), mesh.moved_in_file(skeleton, &deltas)?));
+            moved += offsets.len();
+        }
+        if !removed.is_empty() {
+            cuts.push((shape.as_str(), removed.as_slice()));
+            cut += removed.len();
+        }
+        touched += 1;
     }
-    if changed.is_empty() {
+    if touched == 0 {
         return Ok(None);
     }
     let edits: Vec<(&str, &[[f32; 3]])> = changed.iter().map(|(s, p)| (s.as_str(), p.as_slice())).collect();
-    let bytes = nif::replace_positions(&original, &edits)?;
-    Ok(Some(PlannedFile { from: from.to_string(), path: new_path(from), model: model.to_string(), shapes: changed.len(), moved, bytes }))
+    let mut bytes = if edits.is_empty() { original } else { nif::replace_positions(&original, &edits)? };
+    if !cuts.is_empty() {
+        bytes = nif::remove_triangles(&bytes, &cuts)?;
+    }
+    Ok(Some(PlannedFile { from: from.to_string(), path: new_path(from), model: model.to_string(), shapes: touched, moved, cut, bytes }))
 }
 
 /// Where a game path is in `Data`, reusing the folders and file that are there whatever their case (the file system tells `Meshes` from
@@ -459,7 +535,7 @@ pub fn write(data_dir: &Path, plugins_txt: &Path, dir: &Path, plan: &Plan) -> Re
         }
         skyplug_core::plugins::set_plugin_enabled(plugins_txt, &file.file, true)?;
     }
-    let recorded: Vec<_> = plan.files.iter().map(|f| serde_json::json!({ "path": f.path, "moved": f.moved })).collect();
+    let recorded: Vec<_> = plan.files.iter().map(|f| serde_json::json!({ "path": f.path, "moved": f.moved, "cut": f.cut })).collect();
     std::fs::create_dir_all(dir)?;
     let json = serde_json::json!({
         "format": "arcanaeum-applied", "version": 3, "plugin": PLUGIN, "archive": ARCHIVE, "addons": plan.addons, "files": recorded,
@@ -567,7 +643,7 @@ mod tests {
     fn updating_the_mod_rewrites_the_archive_and_takes_away_what_version_two_wrote_loose() {
         let paths = fixture_install("gameapply_update");
         let (data, dir) = (paths.data_dir.clone(), crate::edits::dir(&paths.data_dir));
-        let file = |name: &str| PlannedFile { from: format!("meshes/{name}.nif"), path: format!("meshes/arcanaeum/{name}.nif"), model: format!("meshes/{name}.nif"), shapes: 1, moved: 1, bytes: name.as_bytes().to_vec() };
+        let file = |name: &str| PlannedFile { from: format!("meshes/{name}.nif"), path: format!("meshes/arcanaeum/{name}.nif"), model: format!("meshes/{name}.nif"), shapes: 1, moved: 1, cut: 0, bytes: name.as_bytes().to_vec() };
         let plan = |names: &[&str]| Plan { files: names.iter().map(|n| file(n)).collect(), plugin: vec![9; 8], addons: 1, ..Plan::default() };
         let listed = || {
             let a = skyplug_core::bsa::Archive::open(data.join(ARCHIVE)).unwrap();
@@ -683,6 +759,74 @@ mod tests {
     }
 
 
+    /// With a real install: `DATA=<Data dir> PLUGINS=<Plugins.txt>`. Cuts triangles from real armour models (some loose, some in the
+    /// game's archives) the way a saved edit does, and checks with the reader that exactly those are gone. Nothing is written.
+    #[test]
+    #[ignore = "needs a real install: DATA, PLUGINS"]
+    fn real_models_lose_the_triangles_a_saved_edit_cut() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} must be set"));
+        let data = PathBuf::from(var("DATA"));
+        let game = data.parent().unwrap().to_path_buf();
+        let paths = skyplug_core::GamePaths {
+            data_dir: data,
+            plugins_txt: PathBuf::from(var("PLUGINS")),
+            ccc_path: game.join("Skyrim.ccc"),
+            saves_dir: game.join("Saves"),
+            edition: skyplug_core::Edition::Steam,
+            prefix: None,
+        };
+        let resolver = AssetResolver::for_game(&paths).unwrap();
+        for model in ["meshes/northgirl/boots_1.nif", "meshes/armor/iron/f/cuirass_1.nif", "meshes/armor/ebony/f/boots_1.nif", "meshes/clothes/monkcloth/f/monkrobes_1.nif"] {
+            let Some(bytes) = resolver.read_asset(model).unwrap() else {
+                println!("{model}: not in this install");
+                continue;
+            };
+            let before = nif::parse(&bytes).unwrap();
+            let mesh = before.meshes.iter().find(|m| m.triangles.len() > 4 && before.meshes.iter().filter(|o| o.name == m.name).count() == 1).expect("a shape");
+            let edit = ShapeEdit { shape: mesh.name.clone(), removed: vec![0, 3, mesh.triangles.len() - 1], triangles: Some(mesh.triangles.len()), ..ShapeEdit::default() };
+            let planned = plan_file(&resolver, None, model, model, std::slice::from_ref(&edit)).unwrap().expect("planned");
+            assert_eq!(planned.cut, 3);
+            let after = nif::parse(&planned.bytes).unwrap();
+            let got = after.meshes.iter().find(|m| m.name == mesh.name).unwrap();
+            let want: Vec<_> = mesh.triangles.iter().enumerate().filter(|(i, _)| ![0, 3, mesh.triangles.len() - 1].contains(i)).map(|(_, t)| *t).collect();
+            assert_eq!(got.triangles, want, "{model}");
+            assert_eq!(got.positions, mesh.positions);
+            println!("{model}: '{}' went from {} to {} triangles", mesh.name, mesh.triangles.len(), got.triangles.len());
+            // An edit made on a mesh with a different number of triangles is refused.
+            let wrong = ShapeEdit { triangles: Some(7), ..edit };
+            assert!(plan_file(&resolver, None, model, model, &[wrong]).is_err());
+        }
+    }
+
+    /// With a real install (`DATA`, `PLUGINS`): the Druid Branches circlet with every shape but the strap cut away entirely becomes a merged model
+    /// of the strap alone.
+    #[test]
+    #[ignore = "needs a real install: DATA, PLUGINS"]
+    fn the_druid_circlet_keeps_its_strap_when_the_branches_and_leaves_are_cut_away() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} must be set"));
+        let data = PathBuf::from(var("DATA"));
+        let game = data.parent().unwrap().to_path_buf();
+        let paths = skyplug_core::GamePaths { data_dir: data, plugins_txt: PathBuf::from(var("PLUGINS")), ccc_path: game.join("Skyrim.ccc"), saves_dir: game.join("Saves"), edition: skyplug_core::Edition::Steam, prefix: None };
+        let resolver = AssetResolver::for_game(&paths).unwrap();
+        let model = "meshes/dx/druid/dx_druid_horns.nif";
+        let bytes = resolver.read_asset(model).unwrap().unwrap();
+        let parsed = nif::parse(&bytes).unwrap();
+        let shapes: Vec<ShapeEdit> = parsed
+            .meshes
+            .iter()
+            .filter(|m| m.name != "Strap")
+            .map(|m| ShapeEdit { shape: m.name.clone(), removed: (0..m.triangles.len()).collect(), triangles: Some(m.triangles.len()), ..ShapeEdit::default() })
+            .collect();
+        let planned = plan_file(&resolver, None, model, model, &shapes).unwrap().expect("planned");
+        let merged = nif::merge(&[planned.bytes.as_slice()], Some(1 << 12)).unwrap();
+        let names: Vec<&str> = merged.shapes.iter().map(|s| s.name.as_str()).collect();
+        println!("shapes left after the merge: {names:?}");
+        assert_eq!(names, ["Strap"]);
+        let back = nif::parse(&merged.bytes).unwrap();
+        assert_eq!(back.meshes.len(), 1);
+        assert_eq!(back.meshes[0].triangles.len(), parsed.meshes.iter().find(|m| m.name == "Strap").unwrap().triangles.len());
+    }
+
     /// With a real install: `DATA=<Data dir> PLUGINS=<Plugins.txt> GROUPS=<groups.json> OUT=<folder>`. Plans the saved groups with the one named
     /// `GROUP` made one merged model, writes what Put in game would write to `OUT` (nothing in the game is touched) and checks the result.
     #[test]
@@ -756,5 +900,39 @@ mod tests {
         assert!(p.files.is_empty() && p.addons == 0, "{p:?}");
         assert!(p.warnings.iter().any(|w| w.contains("no armour addon uses")), "{:?}", p.warnings);
         assert!(write(&paths.data_dir, &paths.plugins_txt, &dir, &p).is_err());
+    }
+
+    #[test]
+    fn cuts_belong_to_a_groups_piece_and_are_left_out_of_every_other_use_of_the_model() {
+        let paths = fixture_install("gameapply_cuts");
+        let dir = crate::edits::dir(&paths.data_dir);
+        let model = "meshes/fixture/quad.nif";
+        let nif = nif::parse(&std::fs::read(paths.data_dir.join(model)).unwrap()).unwrap();
+        let (shape, tris) = (nif.meshes[0].name.clone(), nif.meshes[0].triangles.len());
+        assert!(tris >= 2, "the fixture quad has {tris} triangles");
+        crate::edits::write_cuts(&dir, "ArcGroupOne", &[model.to_string()], vec![serde_json::json!({ "model": model, "shape": shape, "triangles": tris, "removed": [0] })]).unwrap();
+        let resolver = AssetResolver::for_game(&paths).unwrap();
+        // Nothing of it is in the moved points, so the plan for existing armours has nothing to write, not even a warning.
+        assert!(saved_edits(&dir).is_empty());
+        let catalog = ArmourCatalog::open(&paths.data_dir, &[]);
+        let p = plan(&dir, &resolver, None, &catalog, &[]);
+        assert!(p.files.is_empty() && p.warnings.is_empty(), "{p:?}");
+        // Another group has no cuts of that model; this one's are put in the edits its merge uses.
+        assert!(saved_cuts(&dir, "ArcGroupTwo").is_empty());
+        let edits = with_cuts(&saved_edits(&dir), saved_cuts(&dir, "ArcGroupOne"));
+        assert_eq!(edits[0].1[0].removed, [0]);
+        let cut = plan_file(&resolver, None, model, model, &edits[0].1).unwrap().expect("planned");
+        assert_eq!(cut.cut, 1);
+        assert_eq!(nif::parse(&cut.bytes).unwrap().meshes[0].triangles.len(), tris - 1);
+        // Moved points and cuts of one shape are in one entry.
+        let moved = vec![("meshes/fixture/quad.nif".to_string(), vec![ShapeEdit { shape: shape.clone(), offsets: vec![(0, [0.0, 0.0, 1.0])], ..ShapeEdit::default() }])];
+        let both = with_cuts(&moved, saved_cuts(&dir, "ArcGroupOne"));
+        assert_eq!(both.len(), 1);
+        assert_eq!((both[0].1.len(), both[0].1[0].offsets.len(), both[0].1[0].removed.len()), (1, 1, 1));
+        // Writing the cuts of other models keeps what is there; none left removes the file.
+        crate::edits::write_cuts(&dir, "ArcGroupOne", &["meshes/other.nif".to_string()], vec![]).unwrap();
+        assert_eq!(crate::edits::read_cuts(&dir, "ArcGroupOne").len(), 1);
+        crate::edits::write_cuts(&dir, "ArcGroupOne", &[model.to_string()], vec![]).unwrap();
+        assert!(!crate::edits::cuts_file(&dir, "ArcGroupOne").exists());
     }
 }

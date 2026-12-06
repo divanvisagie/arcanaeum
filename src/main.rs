@@ -19,6 +19,7 @@ mod groups;
 mod hair;
 #[cfg(target_os = "linux")]
 mod launch;
+mod meshedit;
 mod loader;
 mod mod_search;
 mod preview;

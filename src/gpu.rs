@@ -10,7 +10,7 @@
 //! the result without a window.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::sync::Arc;
 
@@ -70,7 +70,10 @@ struct ScenePart {
     vertices: Mutex<Vec<Vertex>>,
     /// The mesh's name in its file, which is what a saved edit is keyed by.
     shape: String,
+    /// Every triangle the mesh was loaded with, three indices each, in the file's order (a saved edit numbers triangles by this).
     indices: Vec<u32>,
+    /// Which triangles have been cut away (ADR-0054), one flag for each triangle of `indices`.
+    gone: Mutex<Vec<bool>>,
     diffuse: Option<Arc<Texture>>,
     normal: Option<Arc<Texture>>,
     uniform: PartUniform,
@@ -112,6 +115,11 @@ pub struct Scene {
     id: u64,
     /// Bumped whenever a vertex moves: the GPU copy of the vertices is rewritten when it differs.
     version: AtomicU64,
+    /// Bumped whenever a triangle is cut away or brought back: the GPU copy of the triangles and edges is rebuilt when it differs.
+    topology: AtomicU64,
+    /// Whether the cuts are shown (ADR-0054): the Cut tool shows them, everything else draws every triangle the model has, so a model that
+    /// is a piece of a group is seen whole when it is looked at for itself. The cuts are kept either way.
+    cuts_shown: AtomicBool,
     body: Option<Arc<crate::clearance::Body>>,
     parts: Vec<ScenePart>,
     center: [f32; 3],
@@ -213,6 +221,7 @@ impl Scene {
             parts.push(ScenePart {
                 vertices: Mutex::new(vertices),
                 shape: m.name.clone(),
+                gone: Mutex::new(vec![false; m.triangles.len()]),
                 indices,
                 diffuse: p.diffuse,
                 normal: p.normal_map,
@@ -246,7 +255,7 @@ impl Scene {
         let center = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
         let d = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
         let radius = ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / 2.0).max(1e-3);
-        Scene { id: NEXT.fetch_add(1, Ordering::Relaxed), version: AtomicU64::new(0), body: body_out, parts, center, radius }
+        Scene { id: NEXT.fetch_add(1, Ordering::Relaxed), version: AtomicU64::new(0), topology: AtomicU64::new(0), cuts_shown: AtomicBool::new(false), body: body_out, parts, center, radius }
     }
     // ---------------------------------------------------------------- editing (ADR-0023)
 
@@ -273,8 +282,78 @@ impl Scene {
         self.parts[i].vertices.lock().unwrap().iter().map(|v| v.nrm).collect()
     }
 
+    /// Every triangle mesh `i` was loaded with, three indices each, whether cut away or not: a triangle's number is its place here.
     pub fn indices(&self, i: usize) -> &[u32] {
         &self.parts[i].indices
+    }
+
+    /// The triangles of mesh `i` that are still there, three indices each.
+    pub fn live_indices(&self, i: usize) -> Vec<u32> {
+        self.shown(&self.parts[i])
+    }
+
+    /// The triangles of `part` that are drawn: all of them, unless the cuts are shown (see [`Self::set_cuts_shown`]).
+    fn shown(&self, part: &ScenePart) -> Vec<u32> {
+        if self.cuts_shown.load(Ordering::Acquire) { live(&part.indices, &part.gone.lock().unwrap()) } else { part.indices.clone() }
+    }
+
+    /// Show the cuts (the Cut tool) or draw every triangle (every other tool). The cuts themselves are not changed.
+    pub fn set_cuts_shown(&self, on: bool) {
+        if self.cuts_shown.swap(on, Ordering::AcqRel) == on {
+            return;
+        }
+        for part in &self.parts {
+            let mut vs = part.vertices.lock().unwrap();
+            let pos: Vec<[f32; 3]> = vs.iter().map(|v| v.pos).collect();
+            for (v, n) in vs.iter_mut().zip(smooth_normals_indexed(&pos, &self.shown(part))) {
+                v.nrm = n;
+            }
+        }
+        self.version.fetch_add(1, Ordering::Release);
+        self.topology.fetch_add(1, Ordering::Release);
+    }
+
+    /// How many triangles mesh `i` was loaded with.
+    pub fn triangle_count(&self, i: usize) -> usize {
+        self.parts[i].indices.len() / 3
+    }
+
+    /// The triangles of mesh `i` that have been cut away, in order.
+    pub fn removed(&self, i: usize) -> Vec<usize> {
+        self.parts[i].gone.lock().unwrap().iter().enumerate().filter(|(_, g)| **g).map(|(t, _)| t).collect()
+    }
+
+    /// Whether triangle `tri` of mesh `i` has been cut away.
+    pub fn is_removed(&self, i: usize, tri: usize) -> bool {
+        self.parts[i].gone.lock().unwrap().get(tri).copied().unwrap_or(false)
+    }
+
+    /// Cut triangles of mesh `i` away (`gone`), or bring them back. Returns the ones whose state changed. The picture, the picking and the
+    /// shading normals follow; the vertices stay where they are.
+    pub fn set_removed(&self, i: usize, tris: &[usize], gone: bool) -> Vec<usize> {
+        let part = &self.parts[i];
+        let mut changed = Vec::new();
+        {
+            let mut flags = part.gone.lock().unwrap();
+            for &t in tris {
+                if let Some(f) = flags.get_mut(t).filter(|f| **f != gone) {
+                    *f = gone;
+                    changed.push(t);
+                }
+            }
+        }
+        if !changed.is_empty() {
+            let live = self.live_indices(i);
+            let mut vs = part.vertices.lock().unwrap();
+            let pos: Vec<[f32; 3]> = vs.iter().map(|v| v.pos).collect();
+            for (v, n) in vs.iter_mut().zip(smooth_normals_indexed(&pos, &live)) {
+                v.nrm = n;
+            }
+            drop(vs);
+            self.version.fetch_add(1, Ordering::Release);
+            self.topology.fetch_add(1, Ordering::Release);
+        }
+        changed
     }
 
     /// The body the garments are measured against (see [`Self::from_model_clearance`]), if there is one.
@@ -297,7 +376,7 @@ impl Scene {
                 }
             }
             let pos: Vec<[f32; 3]> = vs.iter().map(|v| v.pos).collect();
-            let nrm = smooth_normals_indexed(&pos, &part.indices);
+            let nrm = smooth_normals_indexed(&pos, &self.shown(part));
             for (v, n) in vs.iter_mut().zip(nrm) {
                 v.nrm = n;
             }
@@ -354,7 +433,12 @@ impl Scene {
                 continue;
             }
             let vs = part.vertices.lock().unwrap();
+            let gone = part.gone.lock().unwrap();
+            let shown = self.cuts_shown.load(Ordering::Acquire);
             for (ti, t) in part.indices.chunks_exact(3).enumerate() {
+                if gone[ti] && shown {
+                    continue;
+                }
                 let (a, b, c) = (vs[t[0] as usize].pos, vs[t[1] as usize].pos, vs[t[2] as usize].pos);
                 if let Some((d, u, v)) = ray_triangle(origin, dir, a, b, c) {
                     if best.as_ref().is_none_or(|h| d < h.distance) && part.visible_at([vs[t[0] as usize].uv, vs[t[1] as usize].uv, vs[t[2] as usize].uv], u, v) {
@@ -371,6 +455,25 @@ impl Scene {
         }
         best
     }
+}
+
+/// The triangles of `indices` (three each) whose flag in `gone` is not set.
+fn live(indices: &[u32], gone: &[bool]) -> Vec<u32> {
+    indices.chunks_exact(3).zip(gone).filter(|(_, g)| !**g).flat_map(|(t, _)| t.iter().copied()).collect()
+}
+
+/// Each edge of the triangles in `indices` once, as pairs of vertex numbers (a mesh shares most of its edges between two triangles).
+fn edges_of(indices: &[u32]) -> Vec<u32> {
+    let mut seen = std::collections::HashSet::new();
+    let mut wire: Vec<u32> = Vec::new();
+    for t in indices.chunks_exact(3) {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            if seen.insert((a.min(b), a.max(b))) {
+                wire.extend([a, b]);
+            }
+        }
+    }
+    wire
 }
 
 /// Where a pick ray hit.
@@ -456,6 +559,8 @@ struct Uploaded {
     id: u64,
     /// The [`Scene::version`] of the vertices uploaded.
     version: u64,
+    /// The [`Scene::topology`] of the triangles uploaded.
+    topology: u64,
     parts: Vec<GpuPart>,
 }
 
@@ -756,6 +861,18 @@ impl GpuResources {
                 }
                 u.version = version;
             }
+            let topology = scene.topology.load(Ordering::Acquire);
+            if u.topology != topology {
+                for (gpu, p) in u.parts.iter_mut().zip(&scene.parts) {
+                    let indices = scene.shown(p);
+                    let wire = edges_of(&indices);
+                    gpu.ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("indices"), contents: bytemuck::cast_slice(&indices), usage: wgpu::BufferUsages::INDEX });
+                    gpu.count = indices.len() as u32;
+                    gpu.wire = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("edges"), contents: bytemuck::cast_slice(&wire), usage: wgpu::BufferUsages::INDEX });
+                    gpu.wire_count = wire.len() as u32;
+                }
+                u.topology = topology;
+            }
             return;
         }
         if !self.keep_textures || self.textures.len() > 800 {
@@ -788,20 +905,12 @@ impl GpuResources {
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 ],
             });
-            // Each edge once (a triangle mesh shares most of its edges between two triangles).
-            let mut seen = std::collections::HashSet::new();
-            let mut wire: Vec<u32> = Vec::new();
-            for t in p.indices.chunks_exact(3) {
-                for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-                    if seen.insert((a.min(b), a.max(b))) {
-                        wire.extend([a, b]);
-                    }
-                }
-            }
+            let indices = scene.shown(p);
+            let wire = edges_of(&indices);
             parts.push(GpuPart {
                 vbuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("vertices"), contents: bytemuck::cast_slice(&p.vertices.lock().unwrap()), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST }),
-                ibuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("indices"), contents: bytemuck::cast_slice(&p.indices), usage: wgpu::BufferUsages::INDEX }),
-                count: p.indices.len() as u32,
+                ibuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("indices"), contents: bytemuck::cast_slice(&indices), usage: wgpu::BufferUsages::INDEX }),
+                count: indices.len() as u32,
                 bind,
                 blend: p.blend,
                 double_sided: p.double_sided,
@@ -812,7 +921,7 @@ impl GpuResources {
                 wire_count: wire.len() as u32,
             });
         }
-        self.uploaded = Some(Uploaded { id: scene.id, version: scene.version.load(Ordering::Acquire), parts });
+        self.uploaded = Some(Uploaded { id: scene.id, version: scene.version.load(Ordering::Acquire), topology: scene.topology.load(Ordering::Acquire), parts });
     }
 
     fn ensure_target(&mut self, device: &wgpu::Device, size: [u32; 2]) {
@@ -890,6 +999,9 @@ impl GpuResources {
         blended.sort_by(|a, b| depth(a).total_cmp(&depth(b)));
         opaque.extend(blended);
         for p in opaque {
+            if p.count == 0 {
+                continue; // every triangle cut away (ADR-0054): there is nothing to draw, and an empty buffer can't be bound
+            }
             pass.set_pipeline(&self.pipelines[usize::from(p.blend) * 2 + usize::from(p.double_sided)]);
             pass.set_bind_group(1, &p.bind, &[]);
             pass.set_vertex_buffer(0, p.vbuf.slice(..));
@@ -899,7 +1011,7 @@ impl GpuResources {
         // The mesh view: the edges of the chosen items' garment meshes, over what was drawn.
         if let Some(groups) = wire {
             pass.set_pipeline(&self.wire_pipeline);
-            for p in up.parts.iter().filter(|p| !p.underlay && !hidden.contains(&p.group) && groups.contains(&p.group)) {
+            for p in up.parts.iter().filter(|p| !p.underlay && p.wire_count > 0 && !hidden.contains(&p.group) && groups.contains(&p.group)) {
                 pass.set_bind_group(1, &p.bind, &[]);
                 pass.set_vertex_buffer(0, p.vbuf.slice(..));
                 pass.set_index_buffer(p.wire.slice(..), wgpu::IndexFormat::Uint32);

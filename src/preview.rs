@@ -959,6 +959,15 @@ pub struct Preview {
     /// The scene `sculpt`'s edits are on; a different scene (the models reloaded) starts a fresh `Sculpt`.
     sculpt_for: Option<std::sync::Arc<crate::gpu::Scene>>,
     stroking: bool,
+    /// The Cut tool is the tool (ADR-0054), the triangles chosen to cut, where a box drag began, whether a box takes only what faces the viewer,
+    /// and the picture's place on screen at the last frame (for `ctl`).
+    cut_tool: bool,
+    cut_sel: crate::meshedit::Selection,
+    cut_drag: Option<egui::Pos2>,
+    cut_front: bool,
+    cut_view: Option<(egui::Rect, f32)>,
+    /// Screenshot mode: a box (fractions of the picture) to choose once the picture is drawn.
+    cut_demo: Option<[f32; 4]>,
     /// The shrink wrap tool is the active one (ADR-0028); `brush` is off then.
     wrap: bool,
     /// The Move tool is the active one: arrows on the selected item move it as a whole (ADR-0038).
@@ -1022,6 +1031,14 @@ pub struct Preview {
     dressing: Option<PathBuf>,
     /// What to tell about the models: what an outfit leaves out, or why it couldn't be read.
     notices: Vec<String>,
+}
+
+/// How a click or box changes what the Cut tool has chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CutMode {
+    Replace,
+    Add,
+    Remove,
 }
 
 /// An arrow of the Move tool being dragged: which axis, where every vertex of the item was when the drag began, where the pointer
@@ -1104,6 +1121,12 @@ impl Preview {
             sculpt: Sculpt::new(),
             sculpt_for: None,
             stroking: false,
+            cut_tool: false,
+            cut_sel: Default::default(),
+            cut_drag: None,
+            cut_front: true,
+            cut_view: None,
+            cut_demo: None,
             wrap: false,
             wrap_set: WrapSettings::default(),
             collide: HashSet::new(),
@@ -1179,6 +1202,8 @@ impl Preview {
             .collect();
         let tool = if self.wrap {
             "fit"
+        } else if self.cut_tool {
+            "cut"
         } else if self.scale_tool {
             "scale"
         } else if self.move_tool {
@@ -1224,6 +1249,8 @@ impl Preview {
                     "size": r.size, "bend_mean": r.bend_mean, "bend_p95": r.bend_p95, "bend_max": r.bend_max, "seam_max": r.seam_max,
                 })),
             },
+            "picker": { "open": self.picker.is_some(), "ready": self.picker_ready() },
+            "cut": { "selected": crate::meshedit::count(&self.cut_sel), "front_only": self.cut_front, "removed": self.sculpt_scene().map(|scene| self.sculpt.removed_by_group(&scene).values().sum::<usize>()).unwrap_or(0) },
             "items": items,
             "notices": self.notices,
         })
@@ -1273,6 +1300,13 @@ impl Preview {
         self.brush = true;
         self.clearance = true;
         self.brush_probe = probe;
+    }
+
+    /// Start with the Cut tool on the first item, and a box of it chosen (`x0,y0,x1,y1` as fractions of the picture), for screenshot mode.
+    pub fn show_cut(&mut self, boxed: Option<[f32; 4]>) {
+        self.selected = self.items.first().and_then(|p| p.items(self.sex).first().map(|i| i.path.clone()));
+        self.cut_tool = true;
+        self.cut_demo = boxed;
     }
 
     /// Set what to show, for screenshot mode.
@@ -1993,7 +2027,8 @@ impl Preview {
                 ui.label(format!("{} armour addon{} will use the edited meshes. Every item that uses one of these models changes, at both body weights where a _0 file exists.", plan.addons, if plan.addons == 1 { "" } else { "s" }));
             }
             for file in &plan.files {
-                ui.label(format!("{}  ({} points of {} shape{})", file.path, file.moved, file.shapes, if file.shapes == 1 { "" } else { "s" }));
+                let cut = if file.cut > 0 { format!(", {} triangles cut", file.cut) } else { String::new() };
+                ui.label(format!("{}  ({} points{cut} of {} shape{})", file.path, file.moved, file.shapes, if file.shapes == 1 { "" } else { "s" }));
             }
             if plan.groups > 0 {
                 ui.label(format!("{} group{} will be new armours: {}.", plan.groups, if plan.groups == 1 { "" } else { "s" }, group_names.join(", ")));
@@ -2169,10 +2204,10 @@ impl Preview {
                         ui.add_space(ui.spacing().interact_size.y);
                     }
                     if let Some(&moved) = edited.get(&item.path) {
-                        if n == 0 && ui.small_button("Reset").on_hover_text(format!("Put this item back as it was loaded ({moved} points moved). It can be undone.")).clicked() {
+                        if n == 0 && ui.small_button("Reset").on_hover_text(format!("Put this item back as it was loaded ({moved} points moved or triangles cut). It can be undone.")).clicked() {
                             reset_one = Some(item.path.clone());
                         }
-                        ui.colored_label(egui::Color32::from_rgb(80, 200, 255), "●").on_hover_text(format!("Edited with the brush: {moved} points moved"));
+                        ui.colored_label(egui::Color32::from_rgb(80, 200, 255), "●").on_hover_text(format!("Edited: {moved} points moved or triangles cut"));
                     }
                     if self.wrap && n == 0 && self.selected.as_deref() != Some(item.path.as_str()) {
                         let mut collide = self.collide.contains(&item.path);
@@ -2709,7 +2744,7 @@ impl Preview {
                             None => !self.brush,
                             Some(mode) => self.brush && self.sculpt.settings.mode == mode,
                         };
-                        let active = active && !self.wrap && !self.move_tool && !self.scale_tool;
+                        let active = active && !self.wrap && !self.move_tool && !self.scale_tool && !self.cut_tool;
                         if ui.add_sized([76.0, 24.0], egui::Button::new(name).selected(active)).on_hover_text(tip).clicked() {
                             if self.wrap {
                                 self.leave_wrap();
@@ -2745,6 +2780,14 @@ impl Preview {
                         self.scale_tool = true;
                         self.clearance = true;
                     }
+                    if ui.add_sized([76.0, 24.0], egui::Button::new("Cut").selected(self.cut_tool)).on_hover_text("Choose triangles of the selected item and delete them, as in Blender's edit mode. Only for the pieces of the groups you build (merged groups): an existing armour is never cut. Click a triangle, drag a box (Shift adds, Ctrl takes away), L takes the whole connected piece under the pointer, A all, I the inverse, Esc none; Delete or X cuts them away. One cut is one step to undo. They are left out of the group's merged model when you Put in game.").clicked() && !self.cut_tool {
+                        if self.wrap {
+                            self.leave_wrap();
+                        }
+                        self.leave_move();
+                        self.brush = false;
+                        self.cut_tool = true;
+                    }
                     if ui.add_sized([76.0, 24.0], egui::Button::new("Fit").selected(self.wrap)).on_hover_text(tip).clicked() && !self.wrap {
                         self.leave_move();
                         self.brush = false;
@@ -2769,7 +2812,7 @@ impl Preview {
     fn edited_items(&self) -> HashMap<String, usize> {
         let (Some(scene), Some(Ok(loaded))) = (self.sculpt_scene(), &self.loaded) else { return HashMap::new() };
         let mut out: HashMap<String, usize> = HashMap::new();
-        for (group, moved) in self.sculpt.moved_by_group(&scene) {
+        for (group, moved) in self.sculpt.moved_by_group(&scene).into_iter().chain(self.sculpt.removed_by_group(&scene)) {
             if let Some(path) = loaded.items.get(group) {
                 *out.entry(path.clone()).or_default() += moved;
             }
@@ -2793,6 +2836,8 @@ impl Preview {
         self.sculpt = Sculpt::new();
         self.sculpt_for = Some(scene.clone());
         self.stroking = false;
+        self.cut_sel.clear();
+        self.cut_drag = None;
         self.wrap_cache = None;
         self.saved_revision = 0;
         self.edit_conflicts.clear();
@@ -2810,6 +2855,19 @@ impl Preview {
                     self.edit_conflicts.insert(model.clone());
                     problems.push(e);
                 }
+            }
+        }
+        // The cuts of the groups these models are pieces of: seen only with the Cut tool (ADR-0054).
+        let mut seen = HashSet::new();
+        for model in &items {
+            if !seen.insert(model.clone()) {
+                continue;
+            }
+            let Some(group) = self.group_of_piece(model) else { continue };
+            let garments: Vec<serde_json::Value> = crate::edits::read_cuts(&dir, &group).into_iter().filter(|g| g["model"].as_str() == Some(model.as_str())).collect();
+            if let Err(e) = self.sculpt.load_cuts(scene, &items, &garments) {
+                self.edit_conflicts.insert(model.clone());
+                problems.push(e);
             }
         }
         self.notices.retain(|n| !n.starts_with("Saved edits"));
@@ -2841,6 +2899,24 @@ impl Preview {
                 failed.push(format!("{}: {e}", crate::edits::file_for(&dir, model).display()));
             }
         }
+        // What is cut goes with the group the piece is in, not with the model (ADR-0054).
+        let mut groups: std::collections::BTreeMap<String, (Vec<String>, Vec<serde_json::Value>)> = std::collections::BTreeMap::new();
+        let mut seen = HashSet::new();
+        for model in items.iter().filter(|m| seen.insert((*m).clone()) && !self.edit_conflicts.contains(*m)) {
+            if let Some(group) = self.group_of_piece(model) {
+                groups.entry(group).or_default().0.push(model.clone());
+            }
+        }
+        for (model, garment) in self.sculpt.cut_garments(scene, &items) {
+            if let Some(entry) = self.group_of_piece(&model).and_then(|g| groups.get_mut(&g)) {
+                entry.1.push(garment);
+            }
+        }
+        for (group, (models, garments)) in groups {
+            if let Err(e) = crate::edits::write_cuts(&dir, &group, &models, garments) {
+                failed.push(format!("{}: {e}", crate::edits::cuts_file(&dir, &group).display()));
+            }
+        }
         self.saved_revision = revision;
         self.notices.retain(|n| !n.starts_with("Edits could not be saved"));
         if !failed.is_empty() {
@@ -2856,6 +2932,9 @@ impl Preview {
         }
         self.move_tool = false;
         self.scale_tool = false;
+        self.cut_tool = false;
+        self.cut_sel.clear();
+        self.cut_drag = None;
     }
 
     fn leave_wrap(&mut self) {
@@ -3110,16 +3189,46 @@ impl Preview {
                 self.apply_group_outcome(crate::groups::Outcome::Remove(i));
                 Ok(json!({ "ok": true, "groups": self.groups.len() }))
             }
+            "picker" => {
+                // Open the "Add Armour from a Plugin" window on a plugin, as the button does; `filter=` fills its filter box.
+                if flag("close") == Some(true) {
+                    self.picker = None;
+                    return Ok(json!({ "ok": true, "open": false }));
+                }
+                let plugin = text("plugin").ok_or("picker needs plugin=NAME.esp (or close=true)")?;
+                self.show_picker(plugin, text("filter").unwrap_or(""), paths);
+                Ok(json!({ "ok": true, "plugin": plugin }))
+            }
+            "pick" => {
+                // Click an armour in the open picker, by its editor ID (or its name): it is added to the list, as a click on its row does.
+                let want = text("armour").ok_or("pick needs armour=EDITOR_ID_OR_NAME")?.to_lowercase();
+                let Some(Ok(rows)) = self.picker.as_ref().and_then(|p| p.armours.as_ref()) else { return Err("the picker is not open on a plugin, or has not read its armours yet (see state.preview.picker)".into()) };
+                let row = rows.iter().find(|r| r.editor_id.to_lowercase() == want).or_else(|| rows.iter().find(|r| r.label.to_lowercase() == want)).ok_or_else(|| format!("no armour {want:?} in that plugin"))?;
+                if row.models(self.sex).is_empty() {
+                    return Err("that armour has no models".into());
+                }
+                let piece = row.piece();
+                self.add_all(&[piece], paths);
+                Ok(json!({ "ok": true, "items": self.items.len() }))
+            }
             "select" => {
                 let path = self.find_item(text("item").ok_or("select needs item=NAME")?)?;
                 self.selected = Some(path.clone());
                 Ok(json!({ "ok": true, "selected": path }))
             }
             "tool" => {
-                let name = text("name").ok_or("tool needs name=orbit|move|scale|push|pull|smooth|fit")?;
+                let name = text("name").ok_or("tool needs name=orbit|move|scale|cut|push|pull|smooth|fit")?;
                 self.leave_move();
                 let brush = match name.to_lowercase().as_str() {
                     "orbit" => None,
+                    "cut" => {
+                        if self.wrap {
+                            self.leave_wrap();
+                        }
+                        self.brush = false;
+                        self.cut_tool = true;
+                        return Ok(json!({ "ok": true, "tool": "cut" }));
+                    }
                     "move" | "scale" => {
                         if self.wrap {
                             self.leave_wrap();
@@ -3142,7 +3251,7 @@ impl Preview {
                         }
                         return Ok(json!({ "ok": true, "tool": "fit" }));
                     }
-                    other => return Err(format!("no tool {other:?}; the tools are orbit, move, scale, push, pull, smooth, fit")),
+                    other => return Err(format!("no tool {other:?}; the tools are orbit, move, scale, cut, push, pull, smooth, fit")),
                 };
                 if self.wrap {
                     self.leave_wrap();
@@ -3365,6 +3474,50 @@ impl Preview {
                 if let Some(v) = num("strength") { b.strength = (v as f32).clamp(0.05, 10.0); }
                 if let Some(v) = flag("keep_clear") { b.lock = v; }
                 Ok(json!({ "ok": true, "brush": { "radius": b.radius, "strength": b.strength, "keep_clear": b.lock } }))
+            }
+            "cut" => {
+                // Drive the Cut tool like the user: `select=all|none|invert|linked`, `x= y=` (a click) or `x0= y0= x1= y1=` (a box), all
+                // as fractions of the picture from its top-left, `add=true` / `remove=true` (Shift / Ctrl), `front=BOOL`, `delete=true`.
+                let scene = self.sculpt_scene().ok_or("nothing is drawn yet")?;
+                if !self.cut_tool {
+                    return Err("the cut tool is not the tool: `ctl tool name=cut` first".into());
+                }
+                scene.set_cuts_shown(true);
+                if self.cut_parts(&scene).is_empty() {
+                    return Err("nothing to cut: the selected item must be shown and be a piece of a group worn as one merged model".into());
+                }
+                let mode = if flag("add") == Some(true) {
+                    CutMode::Add
+                } else if flag("remove") == Some(true) {
+                    CutMode::Remove
+                } else {
+                    CutMode::Replace
+                };
+                if let Some(v) = flag("front") {
+                    self.cut_front = v;
+                }
+                let (rect, ppp) = self.cut_view.ok_or("the picture has not been drawn yet")?;
+                let size = [(rect.width() * ppp).round().max(1.0), (rect.height() * ppp).round().max(1.0)];
+                let at = |x: f64, y: f64| egui::pos2(rect.min.x + rect.width() * x as f32, rect.min.y + rect.height() * y as f32);
+                match text("select") {
+                    Some("all") => self.cut_all(&scene),
+                    Some("none") => self.cut_sel.clear(),
+                    Some("invert") => self.cut_invert(&scene),
+                    Some("linked") => self.cut_link(&scene),
+                    Some(other) => return Err(format!("select is all, none, invert or linked, not {other:?}")),
+                    None => {}
+                }
+                if let (Some(x), Some(y)) = (num("x"), num("y")) {
+                    self.cut_click(&scene, ppp, rect, size, at(x, y), mode);
+                }
+                if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (num("x0"), num("y0"), num("x1"), num("y1")) {
+                    self.cut_box(&scene, ppp, rect, size, at(x0, y0), at(x1, y1), mode);
+                }
+                let mut cut = 0;
+                if flag("delete") == Some(true) {
+                    cut = self.cut_delete(&scene);
+                }
+                Ok(json!({ "ok": true, "selected": crate::meshedit::count(&self.cut_sel), "cut": cut }))
             }
             "view" => {
                 let mut reload = false;
@@ -3662,6 +3815,279 @@ impl Preview {
         }
     }
 
+    // ---------------------------------------------------------------- the Cut tool (ADR-0054)
+
+    /// Whether the armour behind the model at `path` is a piece of a group worn as one merged model (ADR-0053): the new armours Arcanaeum
+    /// builds. Only those can be cut (ADR-0054); an existing armour is never changed by a cut.
+    fn in_merged_group(&self, path: &str) -> bool {
+        self.group_of_piece(path).is_some()
+    }
+
+    /// The editor ID of the merged group the armour behind the model at `path` is a piece of (the first, if it is in several): what its cuts are
+    /// saved under (ADR-0054), so they are that group's and not the model's.
+    fn group_of_piece(&self, path: &str) -> Option<String> {
+        let origin = self.items.iter().flat_map(|p| p.items(self.sex)).find(|i| i.path == path).and_then(|i| i.origin.as_ref())?;
+        self.groups.iter().filter(|g| g.merged).find(|g| g.pieces.iter().any(|p| p.plugin.eq_ignore_ascii_case(&origin.defined_in) && p.id == origin.form_id)).map(|g| g.editor_id.clone())
+    }
+
+    /// The meshes of the selected item that can be cut: its garment meshes, when it is shown and is a piece of a merged group.
+    fn cut_parts(&self, scene: &crate::gpu::Scene) -> Vec<usize> {
+        if !self.selected.as_deref().is_some_and(|p| self.in_merged_group(p)) {
+            return Vec::new();
+        }
+        let editable = self.editable_groups();
+        (0..scene.part_count()).filter(|&i| {
+            let (garment, group, _) = scene.part_info(i);
+            garment && editable.contains(&group)
+        })
+        .collect()
+    }
+
+    /// Change what is chosen: replace it, add to it, or take from it.
+    fn cut_choose(&mut self, mode: CutMode, picked: Vec<(usize, std::collections::BTreeSet<usize>)>) {
+        if mode == CutMode::Replace {
+            self.cut_sel.clear();
+        }
+        for (part, tris) in picked {
+            let set = self.cut_sel.entry(part).or_default();
+            match mode {
+                CutMode::Remove => set.retain(|t| !tris.contains(t)),
+                _ => set.extend(tris),
+            }
+        }
+        self.cut_sel.retain(|_, s| !s.is_empty());
+    }
+
+    /// A click at `pos` (in points): the triangle of the item under it.
+    fn cut_click(&mut self, scene: &crate::gpu::Scene, ppp: f32, rect: egui::Rect, size: [f32; 2], pos: egui::Pos2, mode: CutMode) {
+        let at = [(pos.x - rect.min.x) * ppp, (pos.y - rect.min.y) * ppp];
+        let (origin, dir) = scene.pick_ray(&self.camera, self.pan, size, at);
+        let editable = self.editable_groups();
+        let hit = scene.pick_only(origin, dir, &editable, &self.hidden_groups()).filter(|h| h.garment);
+        let picked = hit.map(|h| vec![(h.part, std::iter::once(h.tri).collect())]).unwrap_or_default();
+        if picked.is_empty() && mode != CutMode::Replace {
+            return;
+        }
+        self.cut_choose(mode, picked);
+    }
+
+    /// A box from `a` to `b` (in points): the triangles of the item whose middle is in it.
+    fn cut_box(&mut self, scene: &crate::gpu::Scene, ppp: f32, rect: egui::Rect, size: [f32; 2], a: egui::Pos2, b: egui::Pos2, mode: CutMode) {
+        let (_, dir) = scene.pick_ray(&self.camera, self.pan, size, [size[0] / 2.0, size[1] / 2.0]);
+        let toward = [-dir[0], -dir[1], -dir[2]];
+        let project = |p: [f32; 3]| {
+            let q = scene.project(&self.camera, self.pan, size, p);
+            [rect.min.x + q[0] / ppp, rect.min.y + q[1] / ppp]
+        };
+        let (lo, hi) = ([a.x.min(b.x), a.y.min(b.y)], [a.x.max(b.x), a.y.max(b.y)]);
+        let picked = self.cut_parts(scene).into_iter().map(|part| (part, crate::meshedit::in_box(scene, part, &project, toward, self.cut_front, lo, hi))).collect();
+        self.cut_choose(mode, picked);
+    }
+
+    /// Every triangle of the item.
+    fn cut_all(&mut self, scene: &crate::gpu::Scene) {
+        let picked = self.cut_parts(scene).into_iter().map(|part| (part, crate::meshedit::all(scene, part))).collect();
+        self.cut_choose(CutMode::Replace, picked);
+    }
+
+    /// What is not chosen, of the item.
+    fn cut_invert(&mut self, scene: &crate::gpu::Scene) {
+        let picked = self
+            .cut_parts(scene)
+            .into_iter()
+            .map(|part| {
+                let now = self.cut_sel.get(&part);
+                (part, crate::meshedit::all(scene, part).into_iter().filter(|t| !now.is_some_and(|n| n.contains(t))).collect())
+            })
+            .collect();
+        self.cut_choose(CutMode::Replace, picked);
+    }
+
+    /// Grow what is chosen to every piece it touches.
+    fn cut_link(&mut self, scene: &crate::gpu::Scene) {
+        let mut picked = Vec::new();
+        for (&part, chosen) in &self.cut_sel {
+            let mut left = chosen.clone();
+            let mut all = std::collections::BTreeSet::new();
+            while let Some(&t) = left.iter().next() {
+                let piece = crate::meshedit::linked(scene, part, t);
+                if piece.is_empty() {
+                    left.remove(&t);
+                }
+                for p in &piece {
+                    left.remove(p);
+                }
+                all.extend(piece);
+            }
+            picked.push((part, all));
+        }
+        self.cut_choose(CutMode::Add, picked);
+    }
+
+    /// Cut away what is chosen, as one step to undo each mesh. Returns how many triangles went.
+    fn cut_delete(&mut self, scene: &crate::gpu::Scene) -> usize {
+        let chosen = std::mem::take(&mut self.cut_sel);
+        let mut parts: Vec<_> = chosen.into_iter().collect();
+        parts.sort_by_key(|(p, _)| *p);
+        let mut n = 0;
+        for (part, tris) in parts {
+            let tris: Vec<usize> = tris.into_iter().collect();
+            n += self.sculpt.cut(scene, part, &tris);
+        }
+        n
+    }
+
+    /// The Cut tool, every frame it is the tool: the chosen triangles tinted, the one under the pointer outlined, a box being dragged,
+    /// the keys and a small panel.
+    fn cut_ui(&mut self, ui: &mut egui::Ui, response: &egui::Response, rect: egui::Rect, ppp: f32, scene: &std::sync::Arc<crate::gpu::Scene>, size: [f32; 2]) {
+        self.sync_sculpt(scene);
+        self.cut_view = Some((rect, ppp));
+        let parts = self.cut_parts(scene);
+        if parts.is_empty() {
+            self.cut_sel.clear();
+            self.cut_drag = None;
+            let hint = match &self.selected {
+                None => "Select an item in the list to cut it",
+                Some(p) if !self.in_merged_group(p) => "Cut is for the pieces of the groups you build: this item is not in one",
+                Some(_) => "The selected item is hidden: show it to cut it",
+            };
+            ui.painter().text(rect.center_top() + egui::vec2(0.0, 14.0), egui::Align2::CENTER_TOP, hint, egui::FontId::proportional(15.0), egui::Color32::from_rgb(255, 200, 90));
+            return;
+        }
+        if let Some(b) = self.cut_demo.take() {
+            let at = |x: f32, y: f32| egui::pos2(rect.min.x + rect.width() * x, rect.min.y + rect.height() * y);
+            self.cut_box(scene, ppp, rect, size, at(b[0], b[1]), at(b[2], b[3]), CutMode::Replace);
+        }
+        // An undo or redo can bring back or take away triangles that were chosen.
+        for (part, tris) in self.cut_sel.iter_mut() {
+            tris.retain(|&t| !scene.is_removed(*part, t));
+        }
+        self.cut_sel.retain(|_, s| !s.is_empty());
+
+        let mods = ui.input(|i| i.modifiers);
+        let mode = if mods.shift {
+            CutMode::Add
+        } else if mods.command {
+            CutMode::Remove
+        } else {
+            CutMode::Replace
+        };
+        let pointer = response.hover_pos().or_else(|| response.interact_pointer_pos());
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            self.cut_drag = ui.input(|i| i.pointer.press_origin());
+        }
+        if response.clicked_by(egui::PointerButton::Primary) {
+            if let Some(pos) = response.interact_pointer_pos() {
+                self.cut_click(scene, ppp, rect, size, pos, mode);
+            }
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary) {
+            if let (Some(a), Some(b)) = (self.cut_drag.take(), response.interact_pointer_pos()) {
+                self.cut_box(scene, ppp, rect, size, a, b, mode);
+            }
+        }
+        if !response.dragged_by(egui::PointerButton::Primary) {
+            self.cut_drag = None;
+        }
+
+        // What is chosen, over the picture.
+        let painter = ui.painter_at(rect);
+        let to_screen = |p: [f32; 3]| {
+            let q = scene.project(&self.camera, self.pan, size, p);
+            egui::pos2(rect.min.x + q[0] / ppp, rect.min.y + q[1] / ppp)
+        };
+        let tint = egui::Color32::from_rgba_unmultiplied(255, 140, 30, 120);
+        for (&part, tris) in &self.cut_sel {
+            let (positions, indices) = (scene.positions(part), scene.indices(part));
+            let mut mesh = egui::Mesh::default();
+            for &t in tris {
+                let base = mesh.vertices.len() as u32;
+                for k in 0..3 {
+                    mesh.colored_vertex(to_screen(positions[indices[t * 3 + k] as usize]), tint);
+                }
+                mesh.add_triangle(base, base + 1, base + 2);
+            }
+            painter.add(egui::Shape::mesh(mesh));
+        }
+        // The triangle under the pointer, outlined.
+        let mut hovered: Option<(usize, usize)> = None;
+        if let Some(pos) = response.hover_pos().filter(|_| self.cut_drag.is_none()) {
+            let at = [(pos.x - rect.min.x) * ppp, (pos.y - rect.min.y) * ppp];
+            let (origin, dir) = scene.pick_ray(&self.camera, self.pan, size, at);
+            if let Some(hit) = scene.pick_only(origin, dir, &self.editable_groups(), &self.hidden_groups()).filter(|h| h.garment) {
+                hovered = Some((hit.part, hit.tri));
+                let (positions, indices) = (scene.positions(hit.part), scene.indices(hit.part));
+                let corners: Vec<egui::Pos2> = (0..3).map(|k| to_screen(positions[indices[hit.tri * 3 + k] as usize])).collect();
+                painter.add(egui::Shape::closed_line(corners, egui::Stroke::new(1.5, egui::Color32::WHITE)));
+            }
+        }
+        // A box being dragged.
+        if let (Some(a), Some(b)) = (self.cut_drag, ui.input(|i| i.pointer.interact_pos())) {
+            let r = egui::Rect::from_two_pos(a, b);
+            painter.rect_filled(r, 0.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 25));
+            painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, egui::Color32::WHITE), egui::StrokeKind::Inside);
+        }
+
+        // Keys, when no text is being typed.
+        if !ui.ctx().egui_wants_keyboard_input() && (response.hovered() || pointer.is_some()) {
+            let key = |k: egui::Key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+            if key(egui::Key::Delete) || key(egui::Key::X) {
+                self.cut_delete(scene);
+            }
+            if key(egui::Key::A) {
+                self.cut_all(scene);
+            }
+            if key(egui::Key::Escape) {
+                self.cut_sel.clear();
+            }
+            if key(egui::Key::I) {
+                self.cut_invert(scene);
+            }
+            if key(egui::Key::L) {
+                if let Some((part, tri)) = hovered {
+                    let piece = crate::meshedit::linked(scene, part, tri);
+                    self.cut_choose(CutMode::Add, vec![(part, piece)]);
+                }
+            }
+        }
+        let redo = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z));
+        let undo = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z));
+        if redo {
+            self.sculpt.redo(scene);
+        } else if undo {
+            self.sculpt.undo(scene);
+        }
+
+        // The panel: how many are chosen and the same actions as the keys.
+        let chosen = crate::meshedit::count(&self.cut_sel);
+        egui::Area::new(ui.id().with("cut panel"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.left_top() + egui::vec2(100.0, 8.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label(format!("{chosen} triangle{} chosen", if chosen == 1 { "" } else { "s" }));
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(chosen > 0, egui::Button::new("Delete")).on_hover_text("Cut the chosen triangles away (Delete or X). Ctrl+Z takes it back.").clicked() {
+                            self.cut_delete(scene);
+                        }
+                        if ui.button("All").on_hover_text("A").clicked() {
+                            self.cut_all(scene);
+                        }
+                        if ui.button("None").on_hover_text("Esc").clicked() {
+                            self.cut_sel.clear();
+                        }
+                        if ui.button("Invert").on_hover_text("I").clicked() {
+                            self.cut_invert(scene);
+                        }
+                        if ui.add_enabled(chosen > 0, egui::Button::new("Linked")).on_hover_text("Grow the choice to every connected piece it touches (L takes the piece under the pointer)").clicked() {
+                            self.cut_link(scene);
+                        }
+                    });
+                    ui.checkbox(&mut self.cut_front, "Box takes only what faces you").on_hover_text("Off: a box also takes the triangles on the far side");
+                });
+            });
+    }
+
     fn picture_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             for (label, azimuth) in VIEWS {
@@ -3712,7 +4138,7 @@ impl Preview {
         }
         // Right drag turns the view with any tool, middle drag pans it, the wheel zooms. With Orbit the left button turns it too;
         // with a brush tool the left button paints (ADR-0024).
-        let orbit = if self.brush || self.gizmo_drag.is_some() {
+        let orbit = if self.brush || self.cut_tool || self.gizmo_drag.is_some() {
             response.dragged_by(egui::PointerButton::Secondary)
         } else {
             response.dragged_by(egui::PointerButton::Primary) || response.dragged_by(egui::PointerButton::Secondary)
@@ -3753,6 +4179,8 @@ impl Preview {
             }
 
             self.sync_sculpt(&scene);
+            // The cuts are seen only with the Cut tool: every other tool draws the model whole.
+            scene.set_cuts_shown(self.cut_tool);
             if self.wrap {
                 self.wrap_update(&scene);
             } else if self.wrap_cache.is_some() {
@@ -3764,6 +4192,9 @@ impl Preview {
             // After the picture, so the brush's dots and ring are drawn over it, not under.
             if self.move_tool || self.scale_tool {
                 self.move_ui(ui, rect, ppp, &scene, [size_px[0] as f32, size_px[1] as f32]);
+            }
+            if self.cut_tool {
+                self.cut_ui(ui, &response, rect, ppp, &scene, [size_px[0] as f32, size_px[1] as f32]);
             }
             if self.brush {
                 self.brush_ui(ui, &response, rect, ppp, &scene, [size_px[0] as f32, size_px[1] as f32]);
@@ -4555,6 +4986,97 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_cut_tool_chooses_triangles_of_the_selected_item_and_cuts_them_in_one_step_to_undo() {
+        let mut model = render::Model::from_meshes(vec![(flat(6, 10.0, "Belt"), None), (flat(6, 1.0, "Pants"), None)]);
+        model.merge_underlay(render::Model::from_meshes(vec![(flat(30, 0.0, "Body"), None)]));
+        let scene = std::sync::Arc::new(crate::gpu::Scene::from_model_clearance(&model, &[0, 1], &[]));
+        let ctx = egui::Context::default();
+        let mut preview = Preview::start(&ctx);
+        preview.items = vec![Piece::file(Item::from("meshes/belt.nif")), Piece::file(Item::from("meshes/pants.nif"))];
+        preview.loaded = Some(Ok(Loaded {
+            items: vec!["meshes/belt.nif".into(), "meshes/pants.nif".into()],
+            covers: vec![0, 0],
+            defaults: vec![],
+            meshes: 3,
+            pose: None,
+            textures: vec![],
+            warnings: vec![],
+            scene: Some(scene.clone()),
+        }));
+        // The belt is a piece of a merged group; the pants are an existing armour on their own.
+        let origin = |id: u32| Origin { editor_id: "Fixture".into(), plugin: "Fixture.esp".into(), defined_in: "Fixture.esp".into(), form_id: id, stats: armour::ArmourStats::default(), survival: false, weapon: None, left_hand: false, recipe: None, tempering: None };
+        for (item, id) in preview.items.iter_mut().zip([0x801, 0x802]) {
+            for i in item.female.iter_mut().chain(item.male.iter_mut()) {
+                i.origin = Some(origin(id));
+            }
+        }
+        let piece = |id: u32, merged: bool| crate::groups::Group {
+            object_id: 0x800,
+            editor_id: "Arc".into(),
+            name: "Arc".into(),
+            pieces: vec![crate::groups::Piece { plugin: "Fixture.esp".into(), id, name: "p".into(), slots: 0, value: 0, weight: 0.0, rating: 0.0 }],
+            value: None,
+            weight: None,
+            rating: None,
+            enchantment: None,
+            recipe: None,
+            tempering: None,
+            slots: None,
+            merged,
+            package: "One".into(),
+        };
+        use serde_json::json;
+        let paths = fixture_install("remote-cut");
+        let run = |p: &mut Preview, request: serde_json::Value| -> serde_json::Value {
+            let cmd = request["cmd"].as_str().unwrap().to_string();
+            match p.remote(&cmd, &request, &paths) {
+                Ok(v) => v,
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        };
+        let live = |part: usize| scene.live_indices(part).len() / 3;
+        let (belt, pants) = (live(0), live(1));
+        assert_eq!(run(&mut preview, json!({"cmd": "cut", "select": "all"}))["ok"], false, "not the tool yet");
+        // Not in any group: nothing can be cut. A group of the old kind (not merged) does not count either.
+        preview.selected = Some("meshes/belt.nif".into());
+        assert_eq!(run(&mut preview, json!({"cmd": "tool", "name": "cut"}))["tool"], "cut");
+        preview.sync_sculpt(&scene);
+        preview.cut_view = Some((egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0)), 1.0));
+        assert_eq!(run(&mut preview, json!({"cmd": "cut", "select": "all"}))["ok"], false);
+        preview.groups = vec![piece(0x801, false)];
+        assert_eq!(run(&mut preview, json!({"cmd": "cut", "select": "all"}))["ok"], false);
+        // The pants' own group is not the belt's.
+        preview.groups = vec![piece(0x802, true)];
+        assert_eq!(run(&mut preview, json!({"cmd": "cut", "select": "all"}))["ok"], false);
+        preview.groups = vec![piece(0x801, true)];
+        preview.selected = Some("meshes/pants.nif".into());
+        assert_eq!(run(&mut preview, json!({"cmd": "cut", "select": "all"}))["ok"], false, "the selected item is the one that must be in a group");
+        preview.selected = Some("meshes/belt.nif".into());
+        // All of the item, and only the item.
+        let r = run(&mut preview, json!({"cmd": "cut", "select": "all"}));
+        assert_eq!(r["selected"], belt, "{r}");
+        assert_eq!(run(&mut preview, json!({"cmd": "cut", "select": "none"}))["selected"], 0);
+        // A box over the whole picture, through the item.
+        let r = run(&mut preview, json!({"cmd": "cut", "x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0, "front": false}));
+        assert_eq!(r["selected"], belt, "{r}");
+        assert_eq!(run(&mut preview, json!({"cmd": "cut", "select": "invert"}))["selected"], 0, "inverting all leaves none");
+        run(&mut preview, json!({"cmd": "cut", "select": "all"}));
+        // Cutting takes them out of the picture and the picking, and is one step to undo.
+        let r = run(&mut preview, json!({"cmd": "cut", "delete": true}));
+        assert_eq!(r["cut"], belt, "{r}");
+        assert_eq!((live(0), live(1)), (0, pants), "only the selected item is cut");
+        assert_eq!(preview.describe()["cut"]["removed"], belt);
+        assert_eq!(preview.describe()["cut"]["selected"], 0);
+        assert!(preview.edited_items().get("meshes/belt.nif").is_some_and(|&n| n == belt), "the list marks it as edited");
+        preview.sculpt.undo(&scene);
+        assert_eq!(live(0), belt, "one undo brings them all back");
+        // Leaving the tool drops what was chosen.
+        run(&mut preview, json!({"cmd": "cut", "select": "all"}));
+        run(&mut preview, json!({"cmd": "tool", "name": "orbit"}));
+        assert!(!preview.cut_tool && preview.cut_sel.is_empty());
+    }
+
+    #[test]
     fn the_move_tool_moves_the_selected_item_as_a_whole_in_one_step_to_undo() {
         let mut model = render::Model::from_meshes(vec![(flat(6, 10.0, "Belt"), None), (flat(6, 1.0, "Pants"), None)]);
         model.merge_underlay(render::Model::from_meshes(vec![(flat(30, 0.0, "Body"), None)]));
@@ -4883,6 +5405,76 @@ pub(crate) mod tests {
         let moved = [c[0] - middle[0], c[1] - middle[1], c[2] - middle[2]];
         assert!((moved[2] - 2.0).abs() < 1e-4, "up is up at elevation 0: {moved:?}");
         assert!(((moved[0] * moved[0] + moved[1] * moved[1]).sqrt() - 3.0).abs() < 1e-4, "right is across: {moved:?}");
+    }
+
+    #[test]
+    fn cuts_are_saved_with_the_group_of_the_piece_and_seen_only_with_the_cut_tool() {
+        let build = || {
+            let mut model = render::Model::from_meshes(vec![(flat(6, 4.0, "Belt"), None)]);
+            model.merge_underlay(render::Model::from_meshes(vec![(flat(30, 0.0, "Body"), None)]));
+            std::sync::Arc::new(crate::gpu::Scene::from_model_clearance(&model, &[0], &[]))
+        };
+        let loaded = |scene: &std::sync::Arc<crate::gpu::Scene>| {
+            Some(Ok(Loaded { items: vec!["meshes/belt.nif".into()], covers: vec![0], defaults: vec![], meshes: 2, pose: None, textures: vec![], warnings: vec![], scene: Some(scene.clone()) }))
+        };
+        let dir = std::env::temp_dir().join(format!("arcanaeum-cuts-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = egui::Context::default();
+        let origin = Origin { editor_id: "Fixture".into(), plugin: "Fixture.esp".into(), defined_in: "Fixture.esp".into(), form_id: 0x801, stats: armour::ArmourStats::default(), survival: false, weapon: None, left_hand: false, recipe: None, tempering: None };
+        let group = crate::groups::Group {
+            object_id: 0x800,
+            editor_id: "ArcGroupBelt".into(),
+            name: "Belt group".into(),
+            pieces: vec![crate::groups::Piece { plugin: "Fixture.esp".into(), id: 0x801, name: "p".into(), slots: 0, value: 0, weight: 0.0, rating: 0.0 }],
+            value: None,
+            weight: None,
+            rating: None,
+            enchantment: None,
+            recipe: None,
+            tempering: None,
+            slots: None,
+            merged: true,
+            package: "One".into(),
+        };
+        let start = |scene: &std::sync::Arc<crate::gpu::Scene>| {
+            let mut preview = Preview::start(&ctx);
+            preview.edits_dir = Some(dir.clone());
+            let mut item = Item::from("meshes/belt.nif");
+            item.origin = Some(origin.clone());
+            preview.items = vec![Piece::file(item)];
+            preview.groups = vec![group.clone()];
+            preview.loaded = loaded(scene);
+            preview.sync_sculpt(scene);
+            preview
+        };
+        let scene = build();
+        let all = scene.triangle_count(0);
+        let mut preview = start(&scene);
+        preview.sculpt.cut(&scene, 0, &[0, 1, 2]);
+        preview.persist_edits(&scene);
+        assert!(!crate::edits::file_for(&dir, "meshes/belt.nif").exists(), "not with the model");
+        let saved = crate::edits::read_cuts(&dir, "ArcGroupBelt");
+        assert_eq!((saved.len(), saved[0]["removed"].as_array().map(Vec::len)), (1, Some(3)), "with the group");
+        // Loaded again: the cuts are on the mesh, drawn only when the Cut tool shows them.
+        let again = build();
+        let mut preview = start(&again);
+        assert_eq!(again.removed(0), [0, 1, 2]);
+        assert_eq!(again.live_indices(0).len() / 3, all, "the model is whole for every other tool");
+        again.set_cuts_shown(true);
+        assert_eq!(again.live_indices(0).len() / 3, all - 3, "and cut for the Cut tool");
+        // The same model with no group (the armour is not a piece of one) has no cuts.
+        let alone = build();
+        let mut other = Preview::start(&ctx);
+        other.edits_dir = Some(dir.clone());
+        other.items = vec![Piece::file(Item::from("meshes/belt.nif"))];
+        other.loaded = loaded(&alone);
+        other.sync_sculpt(&alone);
+        assert!(alone.removed(0).is_empty(), "the model on its own is whole");
+        // Reset takes the cuts away, from the file too.
+        preview.reset_edits(Some("meshes/belt.nif"));
+        preview.persist_edits(&again);
+        assert!(!crate::edits::cuts_file(&dir, "ArcGroupBelt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

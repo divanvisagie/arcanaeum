@@ -34,6 +34,36 @@ pub fn remove(dir: &Path, model: &str) {
     let _ = std::fs::remove_file(file_for(dir, model));
 }
 
+/// The file a group's cuts are in (ADR-0054): `<group's editor ID>.cuts.json`, named by the group and not the model, so a piece cut for one
+/// group is whole in every other place its model is seen.
+pub fn cuts_file(dir: &Path, group: &str) -> PathBuf {
+    let name: String = group.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+    dir.join(format!("{name}.cuts.json"))
+}
+
+/// The garments (`{model, shape, triangles, removed}`) saved in a group's cuts file; none if there is no file.
+pub fn read_cuts(dir: &Path, group: &str) -> Vec<serde_json::Value> {
+    let json = std::fs::read_to_string(cuts_file(dir, group)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    match json {
+        Some(j) if j["format"] == "arcanaeum-cuts" => j["garments"].as_array().cloned().unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Save what is cut in a group's pieces: `garments` are those of the pieces whose models are in `models` (the ones being looked at now);
+/// what the file has of other models is kept. The file is removed when nothing is left.
+pub fn write_cuts(dir: &Path, group: &str, models: &[String], garments: Vec<serde_json::Value>) -> std::io::Result<()> {
+    let mut all: Vec<serde_json::Value> = read_cuts(dir, group).into_iter().filter(|g| !g["model"].as_str().is_some_and(|m| models.iter().any(|x| x == m))).collect();
+    all.extend(garments);
+    if all.is_empty() {
+        let _ = std::fs::remove_file(cuts_file(dir, group));
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    let json = serde_json::json!({ "format": "arcanaeum-cuts", "version": 1, "group": group, "garments": all });
+    std::fs::write(cuts_file(dir, group), serde_json::to_string_pretty(&json).unwrap_or_default())
+}
+
 /// Bring files in the old naming (the Save edits button named them after the first mesh, e.g. `belt.edits.json`, and a file could hold
 /// several models) into the per-model files. Each model's shapes go to its own file, merged with what that file already has (a shape
 /// already there is kept); the old file is renamed to `<name>.migrated`, never deleted. Returns how many old files were brought in.
