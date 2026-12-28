@@ -14,7 +14,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime};
 
 use skyplug_core::armour::{self, AltTexture, ArmourCatalog, BodySex};
-use skyplug_core::hair::{HairCatalog, PartKind};
+use skyplug_core::hair::{HairCatalog, PartKind, ShapeFiles};
 use crate::sculpt::{Mode as BrushMode, Sculpt};
 use crate::fitjob::{self, FitMethod, WrapKey, WrapSettings, WrapView};
 use skyplug_core::assets::{AssetResolver, Source};
@@ -352,6 +352,9 @@ pub struct Head {
     pub parts: Vec<HeadPart>,
     pub skin: [u8; 3],
     pub hair: Option<[u8; 3]>,
+    /// The name of the race's shape, and the shapes of the sliders and presets with how strongly (ADR-0057).
+    pub race: String,
+    pub shapes: Vec<(String, f32)>,
 }
 
 /// One head part: a model and the texture set put on it.
@@ -361,6 +364,8 @@ pub struct HeadPart {
     pub kind: PartKind,
     /// Paths by NIF texture slot; "" keeps the model's own. Empty for none.
     pub textures: Vec<String>,
+    /// The files of shapes its model can take.
+    pub files: ShapeFiles,
 }
 
 /// The skeleton node the head parts that aren't skinned hang on.
@@ -614,8 +619,9 @@ fn read_asset(resolver: &AssetResolver, path: &str, alts: &[AltTexture]) -> Resu
     Ok(Some(Model::load_shaded(resolver, &nif, MAX_TEXTURE_SIDE)))
 }
 
-/// A head part's model with its texture set applied to every shape.
-fn read_head_part(resolver: &AssetResolver, part: &HeadPart) -> Result<Option<Model>, String> {
+/// A head part's model with its texture set applied to every shape, pulled into the character's face. `thin` is for the lightest
+/// body, whose neck is narrower.
+fn read_head_part(resolver: &AssetResolver, head: &Head, part: &HeadPart, thin: bool) -> Result<Option<Model>, String> {
     let Some(bytes) = resolver.read_asset(&part.path).map_err(|e| format!("{e:#}"))? else { return Ok(None) };
     let mut nif = skyplug_core::nif::parse(&bytes).map_err(|e| format!("{e:#}"))?;
     for mesh in &mut nif.meshes {
@@ -626,7 +632,26 @@ fn read_head_part(resolver: &AssetResolver, part: &HeadPart) -> Result<Option<Mo
             mesh.textures[slot] = path.clone();
         }
     }
-    Ok(Some(Model::load_shaded(resolver, &nif, MAX_TEXTURE_SIDE)))
+    let mut problems = Vec::new();
+    let race = [(head.race.clone(), 1.0)];
+    let neck = [(skyplug_core::face::THIN_SHAPE.to_string(), 1.0)];
+    let strengths = [(&part.files.race, &race[..]), (&part.files.expressions, if thin { &neck[..] } else { &[] }), (&part.files.sliders, &head.shapes[..])];
+    for (file, strengths) in strengths.into_iter().filter(|(file, strengths)| !file.is_empty() && !strengths.is_empty()) {
+        // A file the game hasn't got changes nothing there either.
+        let Some(bytes) = resolver.read_asset(file).map_err(|e| format!("{e:#}"))? else { continue };
+        match skyplug_core::tri::parse(&bytes) {
+            Ok(tri) => {
+                let moves = tri.sum(strengths.iter().map(|(name, strength)| (name.as_str(), *strength)));
+                if !nif.meshes.iter_mut().fold(false, |any, mesh| mesh.shift(&moves) || any) {
+                    problems.push(format!("{file}: its shapes are for another model, so they aren't applied"));
+                }
+            }
+            Err(e) => problems.push(format!("{file}: {e:#}, so its shapes aren't applied")),
+        }
+    }
+    let mut model = Model::load_shaded(resolver, &nif, MAX_TEXTURE_SIDE);
+    model.warnings.extend(problems);
+    Ok(Some(model))
 }
 
 /// A model file on disk, with its textures resolved through the game's files.
@@ -755,9 +780,9 @@ impl Worker {
         let head = request.head.as_deref().filter(|h| h.sex == request.sex);
         if let Some(head) = head.filter(|_| request.show_head) {
             for (k, part) in head.parts.iter().enumerate() {
-                let key = format!("head|{}|{:?}", part.path, part.textures);
+                let key = format!("head|{part:?}|{}|{:?}|{}", head.race, head.shapes, request.weight_zero);
                 used.insert(key.clone());
-                match cached(cache, resolver, key, &Watch::Asset(part.path.clone()), || read_head_part(resolver, part)) {
+                match cached(cache, resolver, key, &Watch::Asset(part.path.clone()), || read_head_part(resolver, head, part, request.weight_zero)) {
                     Ok(Some((mut m, files))) => {
                         if let Some(sk) = skeleton {
                             m.attach(sk, HEAD_NODE);
@@ -953,10 +978,12 @@ impl Worker {
             let own = part.texture_set.as_ref();
             let set = if part.kind == PartKind::Face { face.skin_texture.as_ref().or(own) } else { own };
             let textures = set.and_then(|key| armours.texture_set(key)).map(<[String]>::to_vec).unwrap_or_default();
-            parts.push(HeadPart { path: part.model.clone(), kind: part.kind, textures });
+            parts.push(HeadPart { path: part.model.clone(), kind: part.kind, textures, files: part.shapes.clone() });
         }
         parts.sort_by_key(|p| p.kind != PartKind::Face);
-        Ok(Some(Head { sex, parts, skin: face.skin_tone, hair: face.hair_colour.and_then(|key| catalog.colour(&key)) }))
+        let race = skyplug_core::face::race_shape(&face.race).to_string();
+        let shapes = skyplug_core::face::shapes(&face.race, &face.sliders, &face.presets);
+        Ok(Some(Head { sex, parts, skin: face.skin_tone, hair: face.hair_colour.and_then(|key| catalog.colour(&key)), race, shapes }))
     }
 
     /// The id of the loaded model if a file it uses has changed since last looked.
@@ -1744,7 +1771,7 @@ impl Preview {
             if self.character.as_ref().is_some_and(|c| c.sex == self.sex) {
                 changed_body |= ui
                     .checkbox(&mut self.head, "Head")
-                    .on_hover_text("Draw the character's own face, hair, eyes and brows, as the save has them. The sliders that shape the face aren't applied yet. A helmet or hood hides what it hides in the game.")
+                    .on_hover_text("Draw the character's own face, hair, eyes and brows, shaped as the save has them. Makeup, warpaint and RaceMenu sculpting aren't drawn. A helmet or hood hides what it hides in the game.")
                     .changed();
                 if self.head && ui.button("Face").on_hover_text("Look at the face from close by, from the front").clicked() {
                     self.camera = Camera::default();
@@ -4884,13 +4911,27 @@ pub(crate) mod tests {
     #[test]
     fn a_head_is_drawn_on_its_own_body_only_and_can_be_left_out() {
         let paths = fixture_install("preview_head");
-        let part = |kind| HeadPart { path: "meshes/fixture/quad.nif".into(), kind, textures: vec!["textures/fixture/blue.dds".into()] };
-        let head = Head { sex: BodySex::Female, parts: vec![part(PartKind::Face), part(PartKind::Hair)], skin: [155, 139, 132], hair: Some([16, 18, 18]) };
+        // A file with one shape that lifts every vertex of the quad by 3.
+        let vertices = skyplug_core::nif::parse(QUAD).unwrap().meshes[0].positions.len();
+        let mut tri = b"FRTRI003".to_vec();
+        tri.extend([vertices as u32, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0].iter().flat_map(|n| n.to_le_bytes()));
+        tri.extend(vec![0; vertices * 12]);
+        tri.extend([7, 0, 0, 0]);
+        tri.extend(b"NoseUp\0");
+        tri.extend(1f32.to_le_bytes());
+        tri.extend([0i16, 0, 3].repeat(vertices).iter().flat_map(|n| n.to_le_bytes()));
+        std::fs::write(paths.data_dir.join("meshes/fixture/face.tri"), tri).unwrap();
+        let part = |kind| HeadPart { path: "meshes/fixture/quad.nif".into(), kind, textures: vec!["textures/fixture/blue.dds".into()], files: ShapeFiles { sliders: "meshes/fixture/face.tri".into(), ..Default::default() } };
+        let head = Head { sex: BodySex::Female, parts: vec![part(PartKind::Face), part(PartKind::Hair)], skin: [155, 139, 132], hair: Some([16, 18, 18]), race: "NordRace".into(), shapes: vec![("NoseUp".into(), 0.5)] };
         let request = |sex, show_head| Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex, weight_zero: false, head: Some(std::sync::Arc::new(head.clone())), show_head };
         let mut worker = Worker::new(Duration::from_secs(60));
         let loaded = worker.load(1, &paths, &request(BodySex::Female, true), false).unwrap();
         assert_eq!(loaded.defaults, [(4, HEAD_SLOT), (5, HAIR_SLOT)]);
         assert!(loaded.textures.iter().any(|t| t.path.ends_with("blue.dds")), "the part's texture set replaces the model's own");
+        // The slider's shape moves the head's vertices and not the item, which is the same model.
+        let scene = loaded.scene.unwrap();
+        let (item, face) = (scene.positions(0), scene.positions(1));
+        assert!(item.iter().zip(&face).all(|(a, b)| (b[2] - a[2] - 1.5).abs() < 1e-4 && a[..2] == b[..2]), "{item:?} {face:?}");
         assert!(worker.load(2, &paths, &request(BodySex::Female, false), false).unwrap().defaults.is_empty());
         assert!(worker.load(3, &paths, &request(BodySex::Male, true), false).unwrap().defaults.is_empty());
     }

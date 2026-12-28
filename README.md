@@ -16,7 +16,7 @@ Arcanaeum is a Skyrim mod tool for Linux and Windows. It tells you which mods yo
 
 ![Divan's outfit drawn from the save, with the textures the game would use listed beside it](docs/screenshot-outfit.png)
 
-**Preview Character** (on a save's page) shows that character in what they are wearing, on a male or female body to match, with their own face parts, hair, eyes, skin tone and hair colour. Untick **Head** to leave the head out, or press **Face** to look at it up close. The sliders that shape the face, makeup, warpaint and body paint aren't drawn yet, and Argonians and Khajiit are drawn without their head. Picking armours yourself, you can switch between **Female** and **Male** at the top; with an outfit from a save it starts on the character's body, and you can switch it. **Clear**, in the Items panel, empties the list to start again by hand.
+**Preview Character** (on a save's page) shows that character in what they are wearing, on a male or female body to match, with their own face, hair, eyes, skin tone and hair colour. Untick **Head** to leave the head out, or press **Face** to look at it up close. Makeup, warpaint, body paint and RaceMenu's sculpting aren't drawn yet, and Argonians and Khajiit are drawn without their head. Picking armours yourself, you can switch between **Female** and **Male** at the top; with an outfit from a save it starts on the character's body, and you can switch it. **Clear**, in the Items panel, empties the list to start again by hand.
 
 **From a Plugin…** lets you pick armours from any plugin in your load order.
 
