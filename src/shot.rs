@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use skyplug_core::armour::BodySex;
 use skyplug_core::saves;
 
+use crate::character::Who;
 use crate::config::Config;
 use crate::game;
 use crate::preview::{render_shot, ShotOptions};
@@ -29,6 +30,7 @@ const USAGE: &str = "usage: arcanaeum shot --out FILE.png [options]
   --install NAME        which install of the config to read (default: the tab shown)
   --outfit              draw what the newest save's character wears (the armour, on the character)
   --character NAME      draw what that character wears in their newest save
+  --npc NAME            draw a character of the game or a mod, by editor ID or exact name (ADR-0060)
   --save FILE           draw what the character wears in that save (a path, or part of a save's file name)
   --model PATH          also draw this model, as a game path (meshes/...); repeatable
   --replace OLD=NEW     draw the model OLD of the outfit from NEW instead; repeatable
@@ -56,6 +58,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut out: Option<PathBuf> = None;
     let mut install_name: Option<String> = None;
     let (mut outfit, mut character, mut save_query): (bool, Option<String>, Option<String>) = (false, None, None);
+    let mut npc: Option<String> = None;
     let mut models: Vec<String> = Vec::new();
     let mut replace: Vec<(String, String)> = Vec::new();
     let mut overlays: Vec<PathBuf> = Vec::new();
@@ -75,6 +78,7 @@ pub fn run(args: &[String]) -> i32 {
                 "--install" => install_name = Some(value("--install")?),
                 "--outfit" => outfit = true,
                 "--character" => character = Some(value("--character")?),
+                "--npc" => npc = Some(value("--npc")?),
                 "--save" => save_query = Some(value("--save")?),
                 "--model" => models.push(value("--model")?),
                 "--replace" => {
@@ -168,9 +172,21 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
     }
+    let mut who = save.map(Who::Save);
+    if let Some(want) = &npc {
+        let all = match skyplug_core::npc::NpcCatalog::for_game(&paths).and_then(|c| Ok(c.all(Some(&skyplug_core::assets::AssetResolver::for_game(&paths)?)))) {
+            Ok(all) => all,
+            Err(e) => return fail(&format!("{e:#}")),
+        };
+        let found = all.iter().find(|n| n.editor_id.eq_ignore_ascii_case(want)).or_else(|| all.iter().rev().find(|n| n.name.as_ref().is_some_and(|t| t.eq_ignore_ascii_case(want))));
+        match found {
+            Some(n) => who = Some(Who::Npc(n.key.clone())),
+            None => return fail(&format!("no character called {want:?} in the load order")),
+        }
+    }
     let options = ShotOptions {
         paths,
-        save,
+        who,
         models,
         replace,
         overlays,

@@ -73,6 +73,7 @@ mechanics of adding one.
 | [0057](0057-shape-the-face-as-the-game-does-from-its-tri-files.md) | Shape the face as the game does, from its .tri files | Accepted |
 | [0058](0058-draw-face-and-body-paint-into-the-skin-texture.md) | Draw face and body paint into the skin's texture | Accepted |
 | [0059](0059-edit-body-paint-in-a-character-tab-and-save-it-as-a-new-save.md) | Edit body paint in a Character tab, and save it as a new save | Accepted |
+| [0060](0060-a-character-comes-from-a-source-a-save-or-a-plugin.md) | A character comes from a source, a save or a plugin | Accepted |
 
 ## Decision Relationship
 

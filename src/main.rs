@@ -7,6 +7,7 @@
 
 mod analysis;
 mod app;
+mod character;
 mod clearance;
 mod config;
 mod control;
@@ -22,6 +23,7 @@ mod hair;
 mod launch;
 mod meshedit;
 mod loader;
+mod lookedit;
 mod mod_search;
 mod paintedit;
 mod preview;

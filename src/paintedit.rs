@@ -46,8 +46,9 @@ pub struct PaintEditor {
 
 impl PaintEditor {
     /// Start on a character: the save it is from and the paint it has.
-    pub fn open(&mut self, save: &Path, layers: Vec<Overlay>) {
-        *self = PaintEditor { save: Some(save.to_path_buf()), before: layers.clone(), layers, offer: self.offer.take(), ..Self::default() };
+    /// Without a save (a plugin's character) the paint is kept with the rest of the look, not by a button here.
+    pub fn open(&mut self, save: Option<&Path>, layers: Vec<Overlay>) {
+        *self = PaintEditor { save: save.map(Path::to_path_buf), before: layers.clone(), layers, offer: self.offer.take(), ..Self::default() };
     }
 
     /// No character.
@@ -203,8 +204,8 @@ impl PaintEditor {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let on = self.is_changed() && !self.saving;
-                asked.save = ui.add_enabled(on, egui::Button::new("Save as New Save")).on_hover_text("Write a copy of this save with the paint on it, numbered after the character's last save. This save isn't changed.").clicked();
-                if ui.add_enabled(on, egui::Button::new("Revert")).on_hover_text("Go back to the paint the save has").clicked() {
+                asked.save = self.save.is_some() && ui.add_enabled(on, egui::Button::new("Save as New Save")).on_hover_text("Write a copy of this save with the paint on it, numbered after the character's last save. This save isn't changed.").clicked();
+                if ui.add_enabled(on, egui::Button::new("Revert")).on_hover_text("Go back to the paint the character had when opened").clicked() {
                     self.layers = self.before.clone();
                     self.picking = None;
                     asked.changed = true;
@@ -349,7 +350,7 @@ mod tests {
         let designs = vec![design(Area::Body, "Stripes", "Overlays\\stripes.dds"), design(Area::Body, "Dots", "Overlays\\dots.dds"), design(Area::Hands, "Dots", "Overlays\\hands.dds")];
         let mut e = PaintEditor { offer: Some(Offer { designs, missing: 0, counts: Some([2, 1, 1, 1]) }), ..Default::default() };
         let has = Overlay { area: Area::Body, layer: 1, texture: "textures/overlays/STRIPES.dds".into(), colour: None, alpha: 0.5 };
-        e.open(Path::new("/saves/Save1_A.ess"), vec![has]);
+        e.open(Some(Path::new("/saves/Save1_A.ess")), vec![has]);
         e
     }
 
@@ -395,7 +396,7 @@ mod tests {
         e.saved(&from, layers, Ok("/saves/Save2_A.ess".into()));
         assert!(e.is_changed());
         assert_eq!(e.start_save().unwrap().0, Path::new("/saves/Save2_A.ess"));
-        e.open(Path::new("/saves/other.ess"), Vec::new());
+        e.open(Some(Path::new("/saves/other.ess")), Vec::new());
         e.saved(Path::new("/saves/Save2_A.ess"), Vec::new(), Ok("/saves/Save3_A.ess".into()));
         assert_eq!(e.save.as_deref(), Some(Path::new("/saves/other.ess")), "another character's result is not this one's");
     }

@@ -19,11 +19,16 @@ use crate::sculpt::{Mode as BrushMode, Sculpt};
 use crate::fitjob::{self, FitMethod, WrapKey, WrapSettings, WrapView};
 use skyplug_core::assets::{AssetResolver, Source};
 use skyplug_core::dds::Rgba;
+use skyplug_core::armour::FormKey;
 use skyplug_core::nif::Skeleton;
+use skyplug_core::npc::{NpcCatalog, NpcEntry};
+use skyplug_core::outfit::WornItem;
 use skyplug_core::paint::{self, Area, Layer, Overlay, TintMask};
 use skyplug_core::render::{self, Camera, Model, Options, PoseReport, TextureResult, TextureStatus, Tint};
 use skyplug_core::GamePaths;
 
+use crate::character::{Looks, Who};
+use crate::lookedit::{Adjusted, LookEditor, Opened};
 use crate::paintedit::{Offer, PaintEditor};
 use crate::table::Colours;
 
@@ -400,6 +405,8 @@ pub struct HeadPart {
     pub files: ShapeFiles,
 }
 
+const BEAST_NOTE: &str = "Argonians and Khajiit are drawn with the human models and body, without their head";
+
 /// The skeleton node the head parts that aren't skinned hang on.
 const HEAD_NODE: &str = "NPC Head [Head]";
 /// The biped slots that hide the head: 30 the face and what is on it, 31 the hair.
@@ -456,8 +463,12 @@ pub enum Job {
     Plugins { paths: Box<GamePaths>, fresh: bool },
     /// The armours of one plugin; `sex` is whose models are checked for what the game won't draw.
     Armours { plugin: String, sex: BodySex },
-    /// What the character of a save wears, as the models the load order has for `sex`.
-    Outfit { path: PathBuf, paths: Box<GamePaths>, sex: BodySex },
+    /// A character and what they wear, as the models the load order has for their sex, or for `sex` if the source doesn't say.
+    Outfit { who: Who, paths: Box<GamePaths>, sex: BodySex },
+    /// The characters the load order has.
+    Npcs { paths: Box<GamePaths> },
+    /// The head of a character whose look was changed.
+    Look { who: Who, paths: Box<GamePaths>, sex: BodySex, looks: Looks },
     /// The magic effects and ingredients a group's pickers can search (ADR-0051).
     Choices { paths: Box<GamePaths> },
     /// The body paint the installed packs offer (ADR-0059).
@@ -478,6 +489,9 @@ pub struct Dressed {
     pub notes: Vec<String>,
     /// The character's head and colours, if the save has them.
     pub head: Option<Head>,
+    pub sex: BodySex,
+    /// For a character whose look can be adjusted (ADR-0060).
+    pub look: Option<Opened>,
 }
 
 /// One armour as the picker shows it.
@@ -567,7 +581,9 @@ pub enum Reply {
     /// Plugins with armour records and how many; with what couldn't be read.
     Plugins { result: Result<PluginList, String> },
     Armours { plugin: String, result: Result<Vec<ArmourRow>, String> },
-    Outfit { path: PathBuf, result: Result<Dressed, String> },
+    Outfit { who: Who, result: Result<Dressed, String> },
+    Npcs { result: Result<Vec<NpcEntry>, String> },
+    Look { who: Who, result: Result<(Head, Vec<String>), String> },
     Choices { result: Result<std::sync::Arc<crate::groups::Choices>, String> },
     Paints { result: Result<Offer, String> },
     PaintSaved { save: PathBuf, layers: Vec<Overlay>, result: Result<PathBuf, String> },
@@ -1015,6 +1031,12 @@ impl Worker {
         Ok(crate::groups::Choices { effects, enchantments, items })
     }
 
+    /// Everyone in the load order.
+    fn npcs(&mut self, paths: &GamePaths) -> Result<Vec<NpcEntry>, String> {
+        let (resolver, _) = self.resolver(paths, false)?;
+        Ok(NpcCatalog::for_game(paths).map_err(|e| format!("{e:#}"))?.all(Some(resolver)))
+    }
+
     /// The designs of the installed paint packs that have their texture, and how many layers RaceMenu has.
     fn paints(&mut self, paths: &GamePaths) -> Result<Offer, String> {
         let (resolver, _) = self.resolver(paths, false)?;
@@ -1044,9 +1066,12 @@ impl Worker {
             .collect())
     }
 
-    /// The models of what the character in a save wears. Reads the armours too if nothing has yet.
-    fn outfit(&mut self, path: &Path, paths: &GamePaths, sex: BodySex) -> Result<Dressed, String> {
-        let worn = skyplug_core::outfit::read_outfit_from_file(path).map_err(|e| format!("{e:#}"))?;
+    /// A character: the models of what they wear, and their head. Reads the armours too if nothing has yet. `sex` is for a source that
+    /// doesn't say.
+    fn outfit(&mut self, who: &Who, paths: &GamePaths, sex: BodySex) -> Result<Dressed, String> {
+        let source = who.source(paths).map_err(|e| format!("{e:#}"))?;
+        let sex = source.sex().unwrap_or(sex);
+        let worn = source.outfit().map_err(|e| format!("{e:#}"))?;
         self.resolver(paths, false)?;
         if self.catalog.is_none() {
             let catalog = crate::gameapply::armour_catalog(paths).map_err(|e| format!("{e:#}"))?;
@@ -1058,7 +1083,7 @@ impl Worker {
         let keys: Vec<_> = worn.worn.iter().map(|w| w.key.clone()).collect();
         let armours = catalog.armours_for(&keys, resolver);
         let weapons = catalog.weapons_for(&keys, resolver);
-        let mut notes = Vec::new();
+        let mut notes = source.notes();
         if worn.skipped > 0 {
             notes.push(format!("Made in game and not shown: {} (enchanted or renamed copies)", worn.skipped));
         }
@@ -1094,29 +1119,42 @@ impl Worker {
                 origin: Some(Origin::of_weapon(&w, left)),
             };
             // Every kind of weapon has one sheath node, so the off-hand one would sit in the main
-            // one's place: it starts hidden, and can be shown.
-            if left {
+            // one's place: it starts hidden, and can be shown. A plugin's character is opened for their looks, so theirs starts hidden too.
+            if left || matches!(who, Who::Npc(_)) {
                 hidden.push(item.path.clone());
             }
             pieces.push(Piece::file(item));
         }
         // A model that is also the main weapon's (one dagger in each hand) stays shown.
         let main: Vec<String> = pieces.iter().flat_map(|p| p.female.iter()).filter(|i| i.is_weapon() && !i.origin.as_ref().is_some_and(|o| o.left_hand)).map(|i| i.path.clone()).collect();
-        hidden.retain(|p| !main.contains(p));
-        let head = match self.head(path, paths, sex, &mut notes) {
+        if matches!(who, Who::Save(_)) {
+            hidden.retain(|p| !main.contains(p));
+        }
+        let looks = source.looks(sex).map_err(|e| format!("{e:#}"));
+        // Only a plugin's character has their look adjusted here; the player's is the save's.
+        let look = match (&looks, who) {
+            (Ok(Some(l)), Who::Npc(_)) => {
+                let heads = HairCatalog::for_game(paths).map_err(|e| format!("{e:#}"))?;
+                let now = Adjusted { face: l.face.clone(), weight: source.weight().unwrap_or(100.0), worn: worn_of(&pieces), overlays: l.overlays.clone() };
+                Some(Opened { now, tints: l.tints.clone(), choices: crate::lookedit::Choices::read(&heads, sex == BodySex::Female) })
+            }
+            _ => None,
+        };
+        let head = match looks.and_then(|l| l.map(|l| self.head(l, paths, sex, &mut notes)).transpose()) {
             Ok(head) => head,
             Err(e) => {
                 notes.push(format!("The head isn't drawn: {e}"));
                 None
             }
         };
-        Ok(Dressed { pieces, hidden, notes, head })
+        Ok(Dressed { pieces, hidden, notes, head, sex, look })
     }
 
-    /// The head and colours of a save's character (ADR-0056): its head parts, and the extra parts those bring along, as models with
-    /// their texture sets. `None` if the save doesn't say how the character looks.
-    fn head(&self, save: &Path, paths: &GamePaths, sex: BodySex, notes: &mut Vec<String>) -> Result<Option<Head>, String> {
-        let Some(face) = skyplug_core::face::read_face_from_file(save).map_err(|e| format!("{e:#}"))? else { return Ok(None) };
+    /// The head and colours of a character (ADR-0056): the head parts, and the extra parts those bring along, as models with their
+    /// texture sets.
+    fn head(&self, looks: Looks, paths: &GamePaths, sex: BodySex, notes: &mut Vec<String>) -> Result<Head, String> {
+        let Looks { face, tints, overlays, notes: unread } = looks;
+        notes.extend(unread);
         let armours = self.catalog.as_ref().ok_or("the plugins haven't been read yet")?;
         let catalog = HairCatalog::for_game(paths).map_err(|e| format!("{e:#}"))?;
         let mut keys = face.parts.clone();
@@ -1142,11 +1180,6 @@ impl Worker {
         parts.sort_by_key(|p| p.kind != PartKind::Face);
         let race = skyplug_core::face::race_shape(&face.race).to_string();
         let shapes = skyplug_core::face::shapes(&face.race, &face.sliders, &face.presets);
-        // Paint that can't be read leaves the rest of the character to be drawn.
-        let tints = paint::read_tints_from_file(save, face.skin_tone).unwrap_or_else(|e| {
-            notes.push(format!("The face paint isn't drawn: {e:#}"));
-            Vec::new()
-        });
         let masks = armours.tint_masks(&face.race, sex == BodySex::Female);
         let mut makeup = Vec::new();
         for t in tints {
@@ -1155,11 +1188,7 @@ impl Worker {
                 None => notes.push(format!("Face paint {} isn't drawn: the race has no such mask in this load order", t.index)),
             }
         }
-        let overlays = paint::read_overlays_from_file(save, sex == BodySex::Female).unwrap_or_else(|e| {
-            notes.push(format!("RaceMenu's body paint isn't drawn: {e:#}"));
-            Vec::new()
-        });
-        Ok(Some(Head { sex, parts, skin: face.skin_tone, hair: face.hair_colour.and_then(|key| catalog.colour(&key)), race, shapes, makeup, overlays }))
+        Ok(Head { sex, parts, skin: face.skin_tone, hair: face.hair_colour.and_then(|key| catalog.colour(&key)), race, shapes, makeup, overlays })
     }
 
     /// The id of the loaded model if a file it uses has changed since last looked.
@@ -1180,6 +1209,17 @@ impl Worker {
         }
         any.then_some(current.id)
     }
+}
+
+fn matches_npc(n: &NpcEntry, needle: &str) -> bool {
+    let has = |t: &str| t.to_lowercase().contains(needle);
+    n.name.as_deref().is_some_and(has) || has(&n.editor_id) || has(&n.plugin)
+}
+
+/// The armours and weapons among the pieces, as the records they are; models added as files have none.
+fn worn_of(pieces: &[Piece]) -> Vec<WornItem> {
+    let origins = pieces.iter().filter_map(|p| p.female.iter().chain(&p.male).find_map(|i| i.origin.as_ref()));
+    origins.map(|o| WornItem { key: FormKey { plugin: o.defined_in.to_lowercase(), id: o.form_id }, left: o.left_hand }).collect()
 }
 
 /// Keep only the newest `Render` among `jobs`, everything else in order.
@@ -1215,7 +1255,9 @@ fn run(jobs: Receiver<Job>, replies: Sender<Reply>, ctx: egui::Context, poll: Du
                 Job::Load { id, .. } | Job::Render { id, .. } => Reply::Loaded { id: *id, result: Err(crashed) },
                 Job::Plugins { .. } => Reply::Plugins { result: Err("reading the plugins crashed".into()) },
                 Job::Armours { plugin, .. } => Reply::Armours { plugin: plugin.clone(), result: Err("reading the armours crashed".into()) },
-                Job::Outfit { path, .. } => Reply::Outfit { path: path.clone(), result: Err("reading the outfit crashed".into()) },
+                Job::Outfit { who, .. } => Reply::Outfit { who: who.clone(), result: Err("reading the character crashed".into()) },
+                Job::Npcs { .. } => Reply::Npcs { result: Err("reading the characters crashed".into()) },
+                Job::Look { who, .. } => Reply::Look { who: who.clone(), result: Err("reading the head parts crashed".into()) },
                 Job::Choices { .. } => Reply::Choices { result: Err("reading the game's effects and items crashed".into()) },
                 Job::Paints { .. } => Reply::Paints { result: Err("reading the paint packs crashed".into()) },
                 Job::SavePaint { save, layers, .. } => Reply::PaintSaved { save: save.clone(), layers: layers.clone(), result: Err("saving the paint crashed".into()) },
@@ -1246,9 +1288,15 @@ fn run(jobs: Receiver<Job>, replies: Sender<Reply>, ctx: egui::Context, poll: Du
                     let result = worker.armours(&plugin, sex);
                     Some(Reply::Armours { plugin, result })
                 }
-                Job::Outfit { path, paths, sex } => {
-                    let result = worker.outfit(&path, &paths, sex);
-                    Some(Reply::Outfit { path, result })
+                Job::Outfit { who, paths, sex } => {
+                    let result = worker.outfit(&who, &paths, sex);
+                    Some(Reply::Outfit { who, result })
+                }
+                Job::Npcs { paths } => Some(Reply::Npcs { result: worker.npcs(&paths) }),
+                Job::Look { who, paths, sex, looks } => {
+                    let mut notes = Vec::new();
+                    let result = worker.head(looks, &paths, sex, &mut notes).map(|head| (head, notes));
+                    Some(Reply::Look { who, result })
                 }
                 Job::Choices { paths } => Some(Reply::Choices { result: worker.choices(&paths).map(std::sync::Arc::new) }),
             }));
@@ -1293,6 +1341,15 @@ pub struct Preview {
     /// The character's body paint, being edited (ADR-0059).
     painter: PaintEditor,
     paints_asked: bool,
+    /// The look of a plugin's character, being edited (ADR-0060), whether the worker is making a head of it, and whether it changed since.
+    look: Option<LookEditor>,
+    look_busy: bool,
+    look_stale: bool,
+    /// The list of the load order's characters, when it is open, and everyone in it once read.
+    npc_open: bool,
+    npc_filter: String,
+    npcs: Option<Result<Vec<NpcEntry>, String>>,
+    npcs_asked: bool,
     /// Something changed what is drawn while the models were loading: load again once they have.
     stale: bool,
     /// A painted copy was saved: the list of saves needs reading again.
@@ -1388,7 +1445,7 @@ pub struct Preview {
     /// The hair picker (ADR-0012), which has its own worker.
     hair: crate::hair::HairPicker,
     /// The save whose outfit is being read.
-    dressing: Option<PathBuf>,
+    dressing: Option<Who>,
     /// What to tell about the models: what an outfit leaves out, or why it couldn't be read.
     notices: Vec<String>,
 }
@@ -1477,6 +1534,13 @@ impl Preview {
             tab: SideTab::default(),
             painter: PaintEditor::default(),
             paints_asked: false,
+            look: None,
+            look_busy: false,
+            look_stale: false,
+            npc_open: false,
+            npc_filter: String::new(),
+            npcs: None,
+            npcs_asked: false,
             stale: false,
             save_made: false,
             beast: false,
@@ -1552,12 +1616,110 @@ impl Preview {
         self.character.as_ref().filter(|c| c.sex == self.sex)
     }
 
+    /// The look, clothes or paint of a plugin's character differ from what is saved.
+    fn look_changed(&self) -> bool {
+        self.look.as_ref().is_some_and(|l| l.is_changed(worn_of(&self.items), self.painter.layers()))
+    }
+
     /// Draw the paint as it is now edited.
     fn repaint(&mut self) {
         if let Some(character) = &mut self.character {
             std::sync::Arc::make_mut(character).overlays = self.painter.layers().to_vec();
             self.paint = true;
             self.stale = true;
+        }
+    }
+
+    /// Draw the shapes and colours of the look as it is now edited. Its head parts need the worker ([`Self::ask_look`]).
+    fn reshape(&mut self) {
+        let (Some(look), Some(character)) = (&self.look, &mut self.character) else { return };
+        let head = std::sync::Arc::make_mut(character);
+        head.shapes = skyplug_core::face::shapes(&look.face.race, &look.face.sliders, &look.face.presets);
+        head.skin = look.face.skin_tone;
+        head.hair = look.face.hair_colour.as_ref().and_then(|k| look.colour(k));
+        self.stale = true;
+    }
+
+    /// Have the worker find the models of the look's head parts; while it does, later changes wait.
+    fn ask_look(&mut self, paths: &GamePaths) {
+        let Some(look) = &self.look else { return };
+        if self.look_busy {
+            self.look_stale = true;
+            return;
+        }
+        let looks = Looks { face: look.face.clone(), tints: look.tints.clone(), overlays: self.painter.layers().to_vec(), notes: Vec::new() };
+        self.look_busy = self.jobs.send(Job::Look { who: Who::Npc(look.key.clone()), paths: Box::new(paths.clone()), sex: self.sex, looks }).is_ok();
+    }
+
+    /// Do what the look editor, or the control socket, asked for.
+    fn look_asked(&mut self, asked: crate::lookedit::Asked, paths: &GamePaths) -> Result<(), String> {
+        if asked.shapes {
+            self.reshape();
+        }
+        if asked.parts {
+            self.ask_look(paths);
+        }
+        let worn = worn_of(&self.items);
+        let Some(look) = &mut self.look else { return Err("no plugin's character is open: open_npc first".into()) };
+        if asked.weight {
+            let zero = look.weight < 50.0;
+            self.stale |= zero != self.weight_zero;
+            self.weight_zero = zero;
+        }
+        let file = crate::character::look_file(&crate::edits::dir(&paths.data_dir), &look.key);
+        if asked.save {
+            look.save(&file, worn, self.painter.layers())?;
+        }
+        if asked.reset {
+            if let Err(e) = std::fs::remove_file(&file).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) {
+                return Err(format!("{}: {e}", file.display()));
+            }
+        }
+        if asked.reset || asked.revert {
+            let key = look.key.clone();
+            self.show_npc(key, paths);
+        }
+        Ok(())
+    }
+
+    /// The list of the load order's characters to open one from.
+    fn npcs_ui(&mut self, ctx: &egui::Context, paths: &GamePaths) {
+        if !self.npc_open {
+            return;
+        }
+        self.ask_npcs(paths);
+        let mut open = true;
+        let mut choose = None;
+        egui::Window::new("Open a Character").id(egui::Id::new("npc-picker")).default_size([560.0, 480.0]).default_pos(ctx.content_rect().center() - egui::vec2(280.0, 240.0)).collapsible(false).open(&mut open).show(ctx, |ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.npc_filter).hint_text("Filter by name, editor ID or plugin").desired_width(f32::INFINITY));
+            ui.add_space(4.0);
+            match &self.npcs {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak("Reading the load order…");
+                    });
+                }
+                Some(Err(e)) => drop(ui.colored_label(ui.visuals().error_fg_color, e)),
+                Some(Ok(all)) => {
+                    let needle = self.npc_filter.to_lowercase();
+                    // Last loaded first, as in the armour picker: the mods are what's being looked for.
+                    let rows: Vec<_> = all.iter().rev().filter(|n| matches_npc(n, &needle)).collect();
+                    let height = ui.spacing().interact_size.y;
+                    egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, height, rows.len(), |ui, range| {
+                        for n in &rows[range] {
+                            let label = format!("{}   {}   {}", n.name.as_deref().unwrap_or("(no name)"), n.editor_id, n.plugin);
+                            if ui.add(egui::Button::selectable(false, label).truncate()).clicked() {
+                                choose = Some(n.key.clone());
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        self.npc_open = open;
+        if let Some(key) = choose {
+            self.show_npc(key, paths);
         }
     }
 
@@ -1580,7 +1742,7 @@ impl Preview {
 
     /// Anything being read or drawn, for the status bar's spinner.
     pub fn busy(&self) -> bool {
-        self.loading || self.in_flight.is_some() || self.dressing.is_some() || self.hair.busy()
+        self.loading || self.in_flight.is_some() || self.dressing.is_some() || self.look_busy || self.hair.busy()
     }
 
     /// The hair picker, for opening it and for what it changed.
@@ -1665,6 +1827,7 @@ impl Preview {
                     "size": r.size, "bend_mean": r.bend_mean, "bend_p95": r.bend_p95, "bend_max": r.bend_max, "seam_max": r.seam_max,
                 })),
             },
+            "look": self.look.as_ref().map(|l| l.describe(worn_of(&self.items), self.painter.layers())),
             "picker": { "open": self.picker.is_some(), "ready": self.picker_ready() },
             "cut": { "selected": crate::meshedit::count(&self.cut_sel), "front_only": self.cut_front, "removed": self.sculpt_scene().map(|scene| self.sculpt.removed_by_group(&scene).values().sum::<usize>()).unwrap_or(0) },
             "items": items,
@@ -1702,6 +1865,10 @@ impl Preview {
         self.clothes = true;
         self.painter = PaintEditor::default();
         self.paints_asked = false;
+        self.look = None;
+        self.npc_open = false;
+        self.npcs = None;
+        self.npcs_asked = false;
         self.stale = false;
         self.sex = BodySex::Female;
         self.pose = true;
@@ -1740,6 +1907,7 @@ impl Preview {
         self.character = None;
         self.clothes = true;
         self.painter.close();
+        self.look = None;
         self.body = body;
         self.load(paths, false);
     }
@@ -1760,6 +1928,22 @@ impl Preview {
     /// nothing is written to the save); `beast` is for an Argonian or a Khajiit,
     /// who are drawn with the human models.
     pub fn show_outfit(&mut self, save: &Path, sex: BodySex, beast: bool, paths: &GamePaths) {
+        self.open_character(Who::Save(save.to_path_buf()), sex, paths);
+        self.beast = beast;
+        if beast {
+            self.notices.push(BEAST_NOTE.to_string());
+        }
+    }
+
+    /// Show a plugin's character as the load order has them, with what was adjusted here (ADR-0060).
+    pub fn show_npc(&mut self, key: FormKey, paths: &GamePaths) {
+        self.open_character(Who::Npc(key), self.sex, paths);
+        self.tab = SideTab::Character;
+        self.npc_open = false;
+    }
+
+    /// Empty the list and have the worker read a character into it.
+    fn open_character(&mut self, who: Who, sex: BodySex, paths: &GamePaths) {
         self.items.clear();
         self.hidden.clear();
         self.selected = None;
@@ -1767,21 +1951,30 @@ impl Preview {
         self.character = None;
         self.clothes = true;
         self.painter.close();
-        self.beast = beast;
+        self.look = None;
+        self.beast = false;
         self.sex = sex;
-        self.notices = if beast { vec!["Argonians and Khajiit are drawn with the human models and body, without their head".to_string()] } else { Vec::new() };
-        self.dressing = Some(save.to_path_buf());
+        self.notices.clear();
+        self.dressing = Some(who.clone());
         self.load(paths, false);
-        let job = Job::Outfit { path: save.to_path_buf(), paths: Box::new(paths.clone()), sex };
-        if self.jobs.send(job).is_err() {
+        if self.jobs.send(Job::Outfit { who, paths: Box::new(paths.clone()), sex }).is_err() {
             self.dressing = None;
             self.notices.push("the preview worker stopped".to_string());
+        }
+    }
+
+    /// Have the worker list the load order's characters, once.
+    fn ask_npcs(&mut self, paths: &GamePaths) {
+        if !self.npcs_asked {
+            self.npcs = None;
+            self.npcs_asked = self.jobs.send(Job::Npcs { paths: Box::new(paths.clone()) }).is_ok();
         }
     }
 
     /// Read everything again, archives included.
     pub fn reload(&mut self, paths: &GamePaths) {
         self.paints_asked = false;
+        self.npcs_asked = false;
         if !self.items.is_empty() {
             self.load(paths, true);
         }
@@ -1845,6 +2038,7 @@ impl Preview {
         self.character = None;
         self.clothes = true;
         self.painter.close();
+        self.look = None;
         self.load(paths, false);
     }
 
@@ -1939,20 +2133,53 @@ impl Preview {
                         picker.plugins = Some(result);
                     }
                 }
-                Reply::Outfit { path, result } if self.dressing.as_ref() == Some(&path) => {
+                Reply::Outfit { who, result } if self.dressing.as_ref() == Some(&who) => {
                     self.dressing = None;
                     match result {
                         Ok(dressed) => {
+                            self.sex = dressed.sex;
+                            if let (Who::Npc(key), Some(opened)) = (&who, dressed.look) {
+                                self.beast = crate::character::is_beast_race(&opened.now.face.race);
+                                if self.beast {
+                                    self.notices.push(BEAST_NOTE.to_string());
+                                }
+                                self.weight_zero = opened.now.weight < 50.0;
+                                let entry = self.npcs.iter().flatten().flatten().find(|n| n.key == *key);
+                                let name = entry.map_or_else(|| format!("{:06X}", key.id), |n| n.name.clone().unwrap_or_else(|| n.editor_id.clone()));
+                                self.look = Some(LookEditor::new(key.clone(), name, opened));
+                            }
                             self.items = dressed.pieces;
                             self.hidden.extend(dressed.hidden);
                             self.notices.extend(dressed.notes);
                             self.character = dressed.head.filter(|_| !self.beast).map(std::sync::Arc::new);
                             if let Some(character) = &self.character {
-                                self.painter.open(&path, character.overlays.clone());
+                                let save = match &who {
+                                    Who::Save(path) => Some(path.as_path()),
+                                    Who::Npc(_) => None,
+                                };
+                                self.painter.open(save, character.overlays.clone());
                             }
                             self.load(paths, false);
                         }
                         Err(e) => self.notices.push(format!("Couldn't read what the character wears: {e}")),
+                    }
+                }
+                Reply::Npcs { result } => self.npcs = Some(result),
+                Reply::Look { who, result } => {
+                    self.look_busy = false;
+                    if self.look.as_ref().is_some_and(|l| Who::Npc(l.key.clone()) == who) {
+                        match result {
+                            Ok((head, notes)) => {
+                                self.character = Some(std::sync::Arc::new(head));
+                                self.notices.extend(notes.into_iter().filter(|n| !self.notices.contains(n)).collect::<Vec<_>>());
+                                self.stale = true;
+                                self.reshape(); // what was changed meanwhile
+                            }
+                            Err(e) => self.notices.push(format!("Couldn't change the look: {e}")),
+                        }
+                    }
+                    if std::mem::take(&mut self.look_stale) {
+                        self.ask_look(paths);
                     }
                 }
                 Reply::Paints { result } => match result {
@@ -2019,6 +2246,7 @@ impl Preview {
         }
 
         self.picker_ui(ui.ctx(), paths, colours);
+        self.npcs_ui(ui.ctx(), paths);
         self.install_ui(ui.ctx(), paths);
         // Whichever way the group window was opened (a new group, or Change on a saved one), it can search the whole game.
         if self.group_draft.is_some() {
@@ -2333,6 +2561,9 @@ impl Preview {
             if ui.button("Hair…").on_hover_text("Choose which hairs the character creation screen offers").clicked() {
                 self.hair.open(paths);
             }
+            if ui.button("Open NPC…").on_hover_text("Show a character of the game or a mod, and adjust how they look").clicked() {
+                self.npc_open = true;
+            }
         });
         ui.separator();
         if !drawn {
@@ -2341,10 +2572,24 @@ impl Preview {
             } else if self.beast && !self.items.is_empty() {
                 "Argonians and Khajiit aren't drawn with their own skin, so their paint can't be changed here."
             } else {
-                "To change a character's body paint, open one of their saves on the Characters tab and choose Preview Character."
+                "To change a character's body paint, open one of their saves on the Characters tab and choose Preview Character. Open NPC… shows someone else."
             };
             ui.add(egui::Label::new(egui::RichText::new(why).weak()).wrap());
             return;
+        }
+        if self.look.is_some() {
+            let changed = self.look_changed();
+            let mut asked = Default::default();
+            if let Some(look) = &mut self.look {
+                ui.heading(&look.name);
+                let most = (ui.available_height() - 160.0).max(120.0);
+                egui::Panel::top("look").frame(egui::Frame::NONE).resizable(true).default_size(most * 0.7).min_size(100.0).max_size(most).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("look").auto_shrink(false).show(ui, |ui| asked = look.ui(ui, changed));
+                });
+            }
+            if let Err(e) = self.look_asked(asked, paths) {
+                self.notices.push(e);
+            }
         }
         ui.heading("Body Paint");
         self.ask_paints(paths);
@@ -4063,6 +4308,37 @@ impl Preview {
                 self.tab = SideTab::ALL.into_iter().find(|t| t.label().eq_ignore_ascii_case(name)).ok_or_else(|| format!("no tab {name:?}"))?;
                 Ok(json!({ "ok": true, "tab": self.tab.label().to_lowercase() }))
             }
+            // The load order's characters: name=TEXT finds them, open_npc opens the one that is exactly that, or the only one that has it.
+            "npcs" | "open_npc" => {
+                self.ask_npcs(paths);
+                let want = text("name").or_else(|| text("search")).ok_or("needs name=TEXT")?.to_lowercase();
+                let all = match &self.npcs {
+                    None => return Err("the characters are still being read: try again".into()),
+                    Some(Err(e)) => return Err(e.clone()),
+                    Some(Ok(all)) => all,
+                };
+                let found: Vec<&NpcEntry> = all.iter().filter(|n| matches_npc(n, &want)).collect();
+                if cmd == "npcs" {
+                    let list: Vec<_> = found.iter().take(100).map(|n| json!({ "name": n.name, "editor_id": n.editor_id, "plugin": n.plugin, "id": format!("{:06X}", n.key.id) })).collect();
+                    return Ok(json!({ "ok": true, "count": found.len(), "characters": list }));
+                }
+                let exact = |n: &&&NpcEntry| n.editor_id.to_lowercase() == want || n.name.as_ref().is_some_and(|t| t.to_lowercase() == want);
+                let same: Vec<_> = found.iter().filter(exact).collect();
+                let pick = match (&same[..], &found[..]) {
+                    ([one], _) => (**one).clone(),
+                    ([], [one]) => (*one).clone(),
+                    _ => return Err(format!("{} characters match {want:?}: give the editor ID (npcs name=TEXT lists them)", found.len())),
+                };
+                self.show_npc(pick.key.clone(), paths);
+                Ok(json!({ "ok": true, "name": pick.name, "editor_id": pick.editor_id, "plugin": pick.plugin }))
+            }
+            // The look of the open character: see LookEditor::remote; save=true, revert=true and reset=true as the buttons do.
+            "look" => {
+                let mut asked = self.look.as_mut().ok_or("no plugin's character is open: open_npc first")?.remote(args)?;
+                (asked.save, asked.revert, asked.reset) = (flag("save") == Some(true), flag("revert") == Some(true), flag("reset") == Some(true));
+                self.look_asked(asked, paths)?;
+                Ok(json!({ "ok": true, "look": self.look.as_ref().map(|l| l.describe(worn_of(&self.items), self.painter.layers())) }))
+            }
             // The body paint: search=TEXT lists designs; area= layer= with design=, color=, strength= or remove=true changes a layer;
             // save=true saves the painted copy, as the button does. With none of them, what is there.
             "paint" => {
@@ -4085,6 +4361,9 @@ impl Preview {
                     self.repaint();
                 }
                 if flag("save") == Some(true) {
+                    if self.look.is_some() {
+                        return Err("a plugin's character has no save: use look save=true".into());
+                    }
                     if !self.painter.is_changed() {
                         return Err("the paint is as the save has it: nothing to save".into());
                     }
@@ -4124,7 +4403,7 @@ impl Preview {
                 }
                 Ok(json!({ "ok": true, "reloading": reload }))
             }
-            other => Err(format!("unknown command {other:?} (ping state snapshot wait characters open_outfit select tool fit apply cancel move scale install uninstall collide over visibility camera focus reset undo redo brush view tab paint)")),
+            other => Err(format!("unknown command {other:?} (ping state snapshot wait characters open_outfit select tool fit apply cancel move scale install uninstall collide over visibility camera focus reset undo redo brush view tab paint npcs open_npc look)")),
         }
     }
 
@@ -4834,7 +5113,7 @@ pub const CLEARANCE_MARGIN: f32 = 0.15;
 pub struct ShotOptions {
     pub paths: GamePaths,
     /// A save whose character's outfit is drawn first: armour only, the weapons are left out.
-    pub save: Option<PathBuf>,
+    pub who: Option<Who>,
     /// Models drawn after the outfit's, as game paths.
     pub models: Vec<String>,
     /// `(old, new)`: every drawn model with the path `old` is drawn from `new` instead, without the swaps
@@ -4903,12 +5182,15 @@ pub fn render_shot(o: &ShotOptions) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
     let mut items: Vec<Item> = Vec::new();
     let mut head = None;
-    if let Some(save) = &o.save {
-        let dressed = worker.outfit(save, &o.paths, o.sex)?;
+    let (mut sex, mut weight_zero) = (o.sex, false);
+    if let Some(who) = &o.who {
+        let dressed = worker.outfit(who, &o.paths, o.sex)?;
+        sex = dressed.sex;
+        weight_zero = dressed.look.as_ref().is_some_and(|l| l.now.weight < 50.0);
         head = dressed.head.map(std::sync::Arc::new);
         notes.extend(dressed.notes.iter().cloned());
         for piece in &dressed.pieces {
-            items.extend(piece.items(o.sex).iter().filter(|i| !i.is_weapon()).cloned());
+            items.extend(piece.items(sex).iter().filter(|i| !i.is_weapon()).cloned());
         }
     }
     items.extend(o.models.iter().map(|m| Item::from(m.as_str())));
@@ -4928,7 +5210,7 @@ pub fn render_shot(o: &ShotOptions) -> Result<Vec<String>, String> {
     if items.is_empty() {
         return Err("nothing to draw: give a save or a model".into());
     }
-    let request = Request { items, body: o.body, pose: true, sex: o.sex, weight_zero: false, head, show_head: o.head, show_paint: o.paint };
+    let request = Request { items, body: o.body, pose: true, sex, weight_zero, head, show_head: o.head, show_paint: o.paint };
     let loaded = worker.load(1, &o.paths, &request, true)?;
     notes.extend(loaded.warnings.iter().cloned());
     let covered = loaded.covered_defaults(|_| false);
@@ -5057,7 +5339,7 @@ pub(crate) mod tests {
             prefix: None,
         };
         let mut worker = Worker::new(Duration::from_secs(60));
-        let dressed = worker.outfit(Path::new(&var("ARCANAEUM_TIME_SAVE")), &paths, BodySex::Female).expect("the outfit reads");
+        let dressed = worker.outfit(&Who::Save(var("ARCANAEUM_TIME_SAVE").into()), &paths, BodySex::Female).expect("the outfit reads");
         let all: Vec<Item> = dressed.pieces.iter().flat_map(|p| p.female.clone()).collect();
         let request = |items: &[Item]| Request { items: items.to_vec(), body: true, pose: true, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false };
         let time = |worker: &mut Worker, what: &str, items: &[Item], fresh: bool| {
@@ -5288,9 +5570,9 @@ pub(crate) mod tests {
         let (jobs, replies) = start(10_000);
         let save = paths.data_dir.join("not-a-save.ess");
         std::fs::write(&save, b"not a save").unwrap();
-        jobs.send(Job::Outfit { path: save.clone(), paths: Box::new(paths), sex: BodySex::Female }).unwrap();
-        let Reply::Outfit { path, result: Err(e) } = next(&replies) else { panic!() };
-        assert_eq!(path, save);
+        jobs.send(Job::Outfit { who: Who::Save(save.clone()), paths: Box::new(paths), sex: BodySex::Female }).unwrap();
+        let Reply::Outfit { who, result: Err(e) } = next(&replies) else { panic!() };
+        assert_eq!(who, Who::Save(save));
         assert!(e.contains("not a Skyrim save") || e.contains("unexpected end"), "{e}");
     }
 
@@ -5322,7 +5604,7 @@ pub(crate) mod tests {
         let head = Head { sex: BodySex::Female, parts: vec![], skin: [155, 139, 132], hair: None, race: "NordRace".into(), shapes: vec![], makeup: vec![], overlays: vec![] };
         preview.items = vec![Piece::file(Item::from("meshes/fixture/quad.nif"))];
         preview.character = Some(std::sync::Arc::new(head));
-        preview.painter.open(Path::new("/saves/Save1_A.ess"), vec![]);
+        preview.painter.open(Some(Path::new("/saves/Save1_A.ess")), vec![]);
         let design = skyplug_core::paintpacks::Design { area: Area::Body, name: "Red".into(), texture: "fixture/red.dds".into(), script: "pack".into(), found: true };
         preview.painter.offer = Some(Offer { designs: vec![design], missing: 0, counts: Some([6, 3, 3, 3]) });
         preview.paints_asked = true;
@@ -5520,6 +5802,8 @@ pub(crate) mod tests {
                 Job::Render { view, .. } => format!("render {}", view.camera.azimuth),
                 Job::Plugins { .. } => "plugins".to_string(),
                 Job::Outfit { .. } => "outfit".to_string(),
+                Job::Npcs { .. } => "npcs".to_string(),
+                Job::Look { .. } => "look".to_string(),
                 Job::Armours { plugin, .. } => format!("armours {plugin}"),
                 Job::Choices { .. } => "choices".to_string(),
                 Job::Paints { .. } => "choices".to_string(),

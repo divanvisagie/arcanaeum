@@ -1,0 +1,142 @@
+//! Where a character comes from (ADR-0060). The preview draws a head, an outfit and paint; a [`Source`] is what says how they are, and
+//! nothing past it knows whether that was read from a save or from a plugin. Another place to read characters from is one more
+//! implementation and one more [`Who`].
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use skyplug_core::armour::{BodySex, FormKey};
+use skyplug_core::face::Face;
+use skyplug_core::hair::HairCatalog;
+use skyplug_core::npc::{NpcCatalog, NpcLook};
+use skyplug_core::outfit::Outfit;
+use skyplug_core::paint::{self, Overlay, TintLayer};
+use skyplug_core::GamePaths;
+
+/// Which character: the player's own of a save, or one a plugin has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Who {
+    Save(PathBuf),
+    Npc(FormKey),
+}
+
+/// How a character looks above the clothes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Looks {
+    pub face: Face,
+    pub tints: Vec<TintLayer>,
+    pub overlays: Vec<Overlay>,
+    /// What couldn't be read and why.
+    pub notes: Vec<String>,
+}
+
+pub trait Source {
+    /// The character's sex, if it says; a save's is known before it is opened.
+    fn sex(&self) -> Option<BodySex>;
+    fn outfit(&self) -> Result<Outfit>;
+    /// `None` if it doesn't say how the character looks.
+    fn looks(&self, sex: BodySex) -> Result<Option<Looks>>;
+    /// The body weight, 0 to 100, if it says.
+    fn weight(&self) -> Option<f32> {
+        None
+    }
+    /// What there is to know about what it read.
+    fn notes(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+impl Who {
+    pub fn source(&self, paths: &GamePaths) -> Result<Box<dyn Source>> {
+        Ok(match self {
+            Who::Save(path) => Box::new(SaveSource(path.clone())),
+            Who::Npc(key) => Box::new(NpcSource::read(key, paths)?),
+        })
+    }
+}
+
+/// The player, as a save and RaceMenu's file beside it have them.
+struct SaveSource(PathBuf);
+
+impl Source for SaveSource {
+    fn sex(&self) -> Option<BodySex> {
+        None
+    }
+
+    fn outfit(&self) -> Result<Outfit> {
+        skyplug_core::outfit::read_outfit_from_file(&self.0)
+    }
+
+    fn looks(&self, sex: BodySex) -> Result<Option<Looks>> {
+        let Some(face) = skyplug_core::face::read_face_from_file(&self.0)? else { return Ok(None) };
+        let mut notes = Vec::new();
+        // Paint that can't be read leaves the rest of the character to be drawn.
+        let tints = paint::read_tints_from_file(&self.0, face.skin_tone).unwrap_or_else(|e| {
+            notes.push(format!("The face paint isn't drawn: {e:#}"));
+            Vec::new()
+        });
+        let overlays = paint::read_overlays_from_file(&self.0, sex == BodySex::Female).unwrap_or_else(|e| {
+            notes.push(format!("RaceMenu's body paint isn't drawn: {e:#}"));
+            Vec::new()
+        });
+        Ok(Some(Looks { face, tints, overlays, notes }))
+    }
+}
+
+/// A character of the load order, with the adjustments saved for them ([`crate::lookedit`]) on top.
+struct NpcSource {
+    look: NpcLook,
+    overlays: Vec<Overlay>,
+}
+
+impl NpcSource {
+    fn read(key: &FormKey, paths: &GamePaths) -> Result<Self> {
+        let heads = HairCatalog::for_game(paths)?;
+        let mut look = NpcCatalog::for_game(paths)?.look(key, &heads)?;
+        let mut overlays = Vec::new();
+        let file = look_file(&crate::edits::dir(&paths.data_dir), key);
+        if file.is_file() {
+            let text = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+            let saved = crate::lookedit::from_json(&serde_json::from_str(&text)?).with_context(|| format!("{} isn't a saved look", file.display()))?;
+            look.face = Face { race: look.face.race, skin_texture: look.face.skin_texture, ..saved.face };
+            look.weight = saved.weight;
+            look.outfit.worn = saved.worn;
+            overlays = saved.overlays;
+            look.notes = vec!["Shown with your saved adjustments".to_string()];
+        }
+        Ok(NpcSource { look, overlays })
+    }
+}
+
+impl Source for NpcSource {
+    fn sex(&self) -> Option<BodySex> {
+        Some(if self.look.female { BodySex::Female } else { BodySex::Male })
+    }
+
+    fn outfit(&self) -> Result<Outfit> {
+        Ok(self.look.outfit.clone())
+    }
+
+    fn looks(&self, _: BodySex) -> Result<Option<Looks>> {
+        Ok(Some(Looks { face: self.look.face.clone(), tints: self.look.tints.clone(), overlays: self.overlays.clone(), notes: Vec::new() }))
+    }
+
+    fn weight(&self) -> Option<f32> {
+        Some(self.look.weight)
+    }
+
+    fn notes(&self) -> Vec<String> {
+        self.look.notes.clone()
+    }
+}
+
+/// The file a character's adjustments are kept in: `characters/<plugin>-<id>.look.json` in the edits folder.
+pub fn look_file(edits: &Path, key: &FormKey) -> PathBuf {
+    let plugin: String = key.plugin.chars().map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') { c } else { '_' }).collect();
+    edits.join("characters").join(format!("{plugin}-{:06x}.look.json", key.id))
+}
+
+/// A race drawn with the human models, which their heads don't fit.
+pub fn is_beast_race(race: &str) -> bool {
+    race.starts_with("Argonian") || race.starts_with("Khajiit")
+}
