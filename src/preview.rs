@@ -14,12 +14,13 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime};
 
 use skyplug_core::armour::{self, AltTexture, ArmourCatalog, BodySex};
+use skyplug_core::hair::{HairCatalog, PartKind};
 use crate::sculpt::{Mode as BrushMode, Sculpt};
 use crate::fitjob::{self, FitMethod, WrapKey, WrapSettings, WrapView};
 use skyplug_core::assets::{AssetResolver, Source};
 use skyplug_core::dds::Rgba;
 use skyplug_core::nif::Skeleton;
-use skyplug_core::render::{self, Camera, Model, Options, PoseReport, TextureResult, TextureStatus};
+use skyplug_core::render::{self, Camera, Model, Options, PoseReport, TextureResult, TextureStatus, Tint};
 use skyplug_core::GamePaths;
 
 use crate::table::Colours;
@@ -342,6 +343,34 @@ impl Piece {
     }
 }
 
+/// A save's character as far as it can be drawn above the neck, and in colour (ADR-0056).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Head {
+    /// Whose head it is: it isn't drawn on the other body.
+    pub sex: BodySex,
+    /// The head parts that have a model, the face first.
+    pub parts: Vec<HeadPart>,
+    pub skin: [u8; 3],
+    pub hair: Option<[u8; 3]>,
+}
+
+/// One head part: a model and the texture set put on it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeadPart {
+    pub path: String,
+    pub kind: PartKind,
+    /// Paths by NIF texture slot; "" keeps the model's own. Empty for none.
+    pub textures: Vec<String>,
+}
+
+/// The skeleton node the head parts that aren't skinned hang on.
+const HEAD_NODE: &str = "NPC Head [Head]";
+/// The biped slots that hide the head: 30 the face and what is on it, 31 the hair.
+const HEAD_SLOT: u32 = 1;
+const HAIR_SLOT: u32 = 1 << 1;
+/// Where the head parts' groups start after the items': the body, hands and feet come first.
+const HEAD_GROUPS: usize = 3;
+
 /// What to draw: models, as game paths or files on disk, and whether to put
 /// the installed body under them.
 #[derive(Debug, Clone, PartialEq)]
@@ -355,6 +384,9 @@ pub struct Request {
     /// Draw the lightest body weight: each `_1.nif` (full weight) is read as its `_0.nif` sibling, the body too, where there is one. The
     /// items keep their own (`_1`) names, so saved edits still belong to them and are applied to the `_0` mesh (ADR-0042).
     pub weight_zero: bool,
+    /// The character the models are on: its skin tone and hair colour, and its head if `show_head`.
+    pub head: Option<std::sync::Arc<Head>>,
+    pub show_head: bool,
 }
 
 /// The lightest-weight sibling of a full-weight model path (`..._1.nif` becomes `..._0.nif`), if it is named that way.
@@ -399,6 +431,8 @@ pub struct Dressed {
     pub hidden: Vec<String>,
     /// What the picture leaves out and why.
     pub notes: Vec<String>,
+    /// The character's head and colours, if the save has them.
+    pub head: Option<Head>,
 }
 
 /// One armour as the picker shows it.
@@ -441,7 +475,8 @@ pub struct Loaded {
     /// For each item of `items`, the biped slots it covers (bit 0 is slot 30): its armour addon's, or for a model that came from a
     /// file the body parts of its own shapes. A covered slot is not drawn from the default body.
     pub covers: Vec<u32>,
-    /// The default body, hands and feet put under the models: the group their meshes are tagged with, and the slot bit they are.
+    /// The default body, hands and feet put under the models, and the head parts: the group their meshes are tagged with, and the slot
+    /// bit they are.
     pub defaults: Vec<(usize, u32)>,
     pub meshes: usize,
     /// What posing on the skeleton did, or `None` if it was off or the install has no skeleton.
@@ -463,6 +498,19 @@ impl Loaded {
             .filter(|(_, bit)| self.items.iter().zip(&self.covers).any(|(path, c)| !hidden(path) && c & bit != 0))
             .map(|(g, _)| *g)
             .collect()
+    }
+
+    /// Whether a group is a head part other than the face (hair, eyes, brows, mouth): drawn, but not skin that clothes are measured
+    /// against or fitted to.
+    fn is_loose_head_part(&self, group: usize) -> bool {
+        group != crate::gpu::NO_GROUP && group > self.items.len() + HEAD_GROUPS
+    }
+
+    /// The groups to frame for a look at the face: the face alone if it is there, as long hair would push the camera back.
+    fn face_groups(&self) -> Vec<usize> {
+        let face = self.items.len() + HEAD_GROUPS;
+        let head: Vec<usize> = self.defaults.iter().map(|(g, _)| *g).filter(|g| *g >= face).collect();
+        if head.contains(&face) { vec![face] } else { head }
     }
 }
 
@@ -563,6 +611,21 @@ fn read_asset(resolver: &AssetResolver, path: &str, alts: &[AltTexture]) -> Resu
     let Some(bytes) = resolver.read_asset(path).map_err(|e| format!("{e:#}"))? else { return Ok(None) };
     let mut nif = skyplug_core::nif::parse(&bytes).map_err(|e| format!("{e:#}"))?;
     armour::apply_alternate_textures(&mut nif, alts);
+    Ok(Some(Model::load_shaded(resolver, &nif, MAX_TEXTURE_SIDE)))
+}
+
+/// A head part's model with its texture set applied to every shape.
+fn read_head_part(resolver: &AssetResolver, part: &HeadPart) -> Result<Option<Model>, String> {
+    let Some(bytes) = resolver.read_asset(&part.path).map_err(|e| format!("{e:#}"))? else { return Ok(None) };
+    let mut nif = skyplug_core::nif::parse(&bytes).map_err(|e| format!("{e:#}"))?;
+    for mesh in &mut nif.meshes {
+        if mesh.textures.len() < part.textures.len() {
+            mesh.textures.resize(part.textures.len(), String::new());
+        }
+        for (slot, path) in part.textures.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
+            mesh.textures[slot] = path.clone();
+        }
+    }
     Ok(Some(Model::load_shaded(resolver, &nif, MAX_TEXTURE_SIDE)))
 }
 
@@ -688,6 +751,30 @@ impl Worker {
                 }
             }
         }
+        // The character, unless the other body was picked since.
+        let head = request.head.as_deref().filter(|h| h.sex == request.sex);
+        if let Some(head) = head.filter(|_| request.show_head) {
+            for (k, part) in head.parts.iter().enumerate() {
+                let key = format!("head|{}|{:?}", part.path, part.textures);
+                used.insert(key.clone());
+                match cached(cache, resolver, key, &Watch::Asset(part.path.clone()), || read_head_part(resolver, part)) {
+                    Ok(Some((mut m, files))) => {
+                        if let Some(sk) = skeleton {
+                            m.attach(sk, HEAD_NODE);
+                        }
+                        // Face parts sit behind a mask or a hood as the body does behind clothes.
+                        model.merge_underlay(m);
+                        // A face that can't be drawn still keeps its place, so the numbers say what a part is.
+                        let group = request.items.len() + HEAD_GROUPS + k + usize::from(head.parts[0].kind != PartKind::Face);
+                        groups.resize(model.mesh_count(), group);
+                        defaults.push((group, if part.kind == PartKind::Hair { HAIR_SLOT } else { HEAD_SLOT }));
+                        add_watched(&mut watched, files);
+                    }
+                    Ok(None) => problems.push(format!("{}: the game has no such head part", part.path)),
+                    Err(e) => problems.push(format!("{}: {e}", part.path)),
+                }
+            }
+        }
         // Models of items taken out stay for a while, so putting one back costs nothing.
         if cache.len() > CACHE_LIMIT {
             cache.retain(|k, _| used.contains(k));
@@ -695,9 +782,14 @@ impl Worker {
         if model.mesh_count() == 0 {
             return Err(if problems.is_empty() { "nothing to draw: no meshes it can read".into() } else { problems.join("\n") });
         }
+        if let Some(head) = head {
+            model.tint(Some(Tint::skin(head.skin)), head.hair.map(Tint::hair));
+        }
         let pose = if request.pose { skeleton.map(|sk| model.pose(sk)) } else { None };
         // The default body the worn armour covers isn't drawn, so it isn't what the clothes are measured against.
-        let covered_groups: Vec<usize> = defaults.iter().filter(|(_, bit)| covers.iter().any(|c| c & bit != 0)).map(|(g, _)| *g).collect();
+        // Neither are hair, eyes and the like.
+        let first_loose = request.items.len() + HEAD_GROUPS + 1;
+        let covered_groups: Vec<usize> = defaults.iter().filter(|(g, bit)| *g >= first_loose || covers.iter().any(|c| c & bit != 0)).map(|(g, _)| *g).collect();
         let loaded = Loaded {
             items: request.items.iter().map(|i| i.path.clone()).collect(),
             covers,
@@ -827,7 +919,44 @@ impl Worker {
         // A model that is also the main weapon's (one dagger in each hand) stays shown.
         let main: Vec<String> = pieces.iter().flat_map(|p| p.female.iter()).filter(|i| i.is_weapon() && !i.origin.as_ref().is_some_and(|o| o.left_hand)).map(|i| i.path.clone()).collect();
         hidden.retain(|p| !main.contains(p));
-        Ok(Dressed { pieces, hidden, notes })
+        let head = match self.head(path, paths, sex) {
+            Ok(head) => head,
+            Err(e) => {
+                notes.push(format!("The head isn't drawn: {e}"));
+                None
+            }
+        };
+        Ok(Dressed { pieces, hidden, notes, head })
+    }
+
+    /// The head and colours of a save's character (ADR-0056): its head parts, and the extra parts those bring along, as models with
+    /// their texture sets. `None` if the save doesn't say how the character looks.
+    fn head(&self, save: &Path, paths: &GamePaths, sex: BodySex) -> Result<Option<Head>, String> {
+        let Some(face) = skyplug_core::face::read_face_from_file(save).map_err(|e| format!("{e:#}"))? else { return Ok(None) };
+        let armours = self.catalog.as_ref().ok_or("the plugins haven't been read yet")?;
+        let catalog = HairCatalog::for_game(paths).map_err(|e| format!("{e:#}"))?;
+        let mut keys = face.parts.clone();
+        let mut parts: Vec<HeadPart> = Vec::new();
+        let mut at = 0;
+        // An extra part can have extras of its own, so the list grows as it is read; a part is taken once.
+        while let Some(part) = keys.get(at).cloned() {
+            at += 1;
+            let Some(part) = catalog.find(&part) else { continue };
+            for extra in &part.extras {
+                if !keys.contains(extra) {
+                    keys.push(extra.clone());
+                }
+            }
+            if part.model.is_empty() {
+                continue; // "no scar" is a part too
+            }
+            let own = part.texture_set.as_ref();
+            let set = if part.kind == PartKind::Face { face.skin_texture.as_ref().or(own) } else { own };
+            let textures = set.and_then(|key| armours.texture_set(key)).map(<[String]>::to_vec).unwrap_or_default();
+            parts.push(HeadPart { path: part.model.clone(), kind: part.kind, textures });
+        }
+        parts.sort_by_key(|p| p.kind != PartKind::Face);
+        Ok(Some(Head { sex, parts, skin: face.skin_tone, hair: face.hair_colour.and_then(|key| catalog.colour(&key)) }))
     }
 
     /// The id of the loaded model if a file it uses has changed since last looked.
@@ -939,6 +1068,11 @@ pub struct Preview {
     /// The item whose details are shown, by path.
     selected: Option<String>,
     body: bool,
+    /// The save's character (ADR-0056), and whether its head is drawn.
+    character: Option<std::sync::Arc<Head>>,
+    head: bool,
+    /// Argonians and Khajiit are drawn with the human body, which their heads don't fit.
+    beast: bool,
     /// Whose body, models and skeleton are drawn.
     sex: BodySex,
     /// Pose skinned models on the game's skeleton (on unless turned off).
@@ -1110,6 +1244,9 @@ impl Preview {
             hidden: HashSet::new(),
             selected: None,
             body: false,
+            character: None,
+            head: true,
+            beast: false,
             sex: BodySex::Female,
             pose: true,
             clearance: false,
@@ -1216,6 +1353,7 @@ impl Preview {
         serde_json::json!({
             "sex": match self.sex { BodySex::Female => "female", BodySex::Male => "male" },
             "body": self.body,
+            "head": self.head && self.character.as_ref().is_some_and(|c| c.sex == self.sex),
             "pose": self.pose,
             "clearance": self.clearance,
             "clearance_margin": self.clearance_margin,
@@ -1280,6 +1418,8 @@ impl Preview {
         self.selected = None;
         self.input.clear();
         self.body = false;
+        self.character = None;
+        self.head = true;
         self.sex = BodySex::Female;
         self.pose = true;
         self.id += 1;
@@ -1314,6 +1454,7 @@ impl Preview {
         self.hidden.clear();
         self.selected = None;
         self.items = items.iter().map(|i| Piece::file(Item::from(i.as_str()))).collect();
+        self.character = None;
         self.body = body;
         self.load(paths, false);
     }
@@ -1338,8 +1479,10 @@ impl Preview {
         self.hidden.clear();
         self.selected = None;
         self.body = true;
+        self.character = None;
+        self.beast = beast;
         self.sex = sex;
-        self.notices = if beast { vec!["Argonians and Khajiit are drawn with the human models and body".to_string()] } else { Vec::new() };
+        self.notices = if beast { vec!["Argonians and Khajiit are drawn with the human models and body, without their head".to_string()] } else { Vec::new() };
         self.dressing = Some(save.to_path_buf());
         self.load(paths, false);
         let job = Job::Outfit { path: save.to_path_buf(), paths: Box::new(paths.clone()), sex };
@@ -1411,6 +1554,7 @@ impl Preview {
         self.selected = None;
         self.notices.clear();
         self.dressing = None;
+        self.character = None;
         self.load(paths, false);
     }
 
@@ -1454,7 +1598,7 @@ impl Preview {
         let job = Job::Load {
             id: self.id,
             paths: Box::new(paths.clone()),
-            request: Request { items: self.models(), body: self.body, pose: self.pose, sex: self.sex, weight_zero: self.weight_zero },
+            request: Request { items: self.models(), body: self.body, pose: self.pose, sex: self.sex, weight_zero: self.weight_zero, head: self.character.clone(), show_head: self.head },
             fresh,
         };
         if self.jobs.send(job).is_err() {
@@ -1494,6 +1638,7 @@ impl Preview {
                             self.items = dressed.pieces;
                             self.hidden.extend(dressed.hidden);
                             self.notices.extend(dressed.notes);
+                            self.character = dressed.head.filter(|_| !self.beast).map(std::sync::Arc::new);
                             self.load(paths, false);
                         }
                         Err(e) => self.notices.push(format!("Couldn't read what the character wears: {e}")),
@@ -1596,6 +1741,16 @@ impl Preview {
         // The view switches on their own row, which wraps when the window is narrow.
         ui.horizontal_wrapped(|ui| {
             changed_body = ui.checkbox(&mut self.body, "Body").on_hover_text("Draw the installed female body under the model, for scale").changed();
+            if self.character.as_ref().is_some_and(|c| c.sex == self.sex) {
+                changed_body |= ui
+                    .checkbox(&mut self.head, "Head")
+                    .on_hover_text("Draw the character's own face, hair, eyes and brows, as the save has them. The sliders that shape the face aren't applied yet. A helmet or hood hides what it hides in the game.")
+                    .changed();
+                if self.head && ui.button("Face").on_hover_text("Look at the face from close by, from the front").clicked() {
+                    self.camera = Camera::default();
+                    let _ = self.aim_at_head(1.3);
+                }
+            }
             changed_body |= ui
                 .checkbox(&mut self.pose, "Pose")
                 .on_hover_text("Pose skinned models on the game's skeleton, as the game does. Off draws them as stored in the file.")
@@ -2625,6 +2780,22 @@ impl Preview {
         (right, up)
     }
 
+    /// Look at the character's face, from the current angle.
+    fn aim_at_head(&mut self, margin: f32) -> Result<(), String> {
+        let Some(Ok(loaded)) = &self.loaded else { return Err("nothing is drawn yet".into()) };
+        let groups = loaded.face_groups();
+        self.aim_at(&groups, false, margin)
+    }
+
+    /// Centre the camera on the meshes of `groups` and zoom so they fill the picture, from the current angle. `garments` leaves out the
+    /// skin an item brings along.
+    fn aim_at(&mut self, groups: &[usize], garments: bool, margin: f32) -> Result<(), String> {
+        let Some(Ok(loaded)) = &self.loaded else { return Err("nothing is drawn yet".into()) };
+        let scene = loaded.scene.clone().ok_or("nothing is drawn yet")?;
+        (self.pan, self.camera.zoom) = framing(&scene, &self.camera, groups, garments, margin).ok_or("that has no drawn meshes")?;
+        Ok(())
+    }
+
     /// Where the view is looking, in game units: the scene's middle moved by the pan along the screen's right and up.
     fn view_centre(&self, scene: &crate::gpu::Scene) -> [f32; 3] {
         let (centre, _) = scene.extent();
@@ -2995,6 +3166,9 @@ impl Preview {
                         parts.push(fitjob::PartData { part: i, positions: scene.positions(i), neighbours });
                     }
                     continue; // the item itself is not a collider
+                }
+                if matches!(&self.loaded, Some(Ok(l)) if l.is_loose_head_part(group)) {
+                    continue; // hair, eyes and the like give way to clothes
                 }
                 if hidden.contains(&group) {
                     continue; // hidden items, and the body parts a worn item covers, are not colliders
@@ -3416,41 +3590,18 @@ impl Preview {
                 Ok(json!({ "ok": true, "camera": { "azimuth": self.camera.azimuth, "elevation": self.camera.elevation, "zoom": self.camera.zoom, "pan": self.pan } }))
             }
             "focus" => {
-                // Aim the camera at an item: centre it and zoom so it fills the picture, from the current angle.
-                let path = self.find_item(text("item").ok_or("focus needs item=NAME")?)?;
-                let (Some(Ok(loaded)), margin) = (&self.loaded, num("margin").unwrap_or(1.6) as f32) else { return Err("nothing is drawn yet".into()) };
-                let scene = loaded.scene.clone().ok_or("nothing is drawn yet")?;
-                let groups: Vec<usize> = loaded.items.iter().enumerate().filter(|(_, p)| **p == path).map(|(i, _)| i).collect();
-                let (centre, radius) = scene.extent();
-                let (az, el) = (self.camera.azimuth.to_radians(), self.camera.elevation.to_radians());
-                let toward = [az.sin() * el.cos(), az.cos() * el.cos(), el.sin()];
-                let f = [-toward[0], -toward[1], -toward[2]];
-                let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-                let norm = |a: [f32; 3]| {
-                    let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-12);
-                    [a[0] / l, a[1] / l, a[2] / l]
-                };
-                let right = norm(cross(f, [0.0, 0.0, 1.0]));
-                let up = cross(right, f);
-                let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
-                for i in 0..scene.part_count() {
-                    let (garment, group, _) = scene.part_info(i);
-                    if !garment || !groups.contains(&group) {
-                        continue;
+                // Aim the camera at an item, or at the character's face: centre it and zoom so it fills the picture, from the current angle.
+                let what = text("item").ok_or("focus needs item=NAME (or item=face)")?;
+                let margin = num("margin").unwrap_or(1.6) as f32;
+                match self.find_item(what) {
+                    Ok(path) => {
+                        let Some(Ok(loaded)) = &self.loaded else { return Err("nothing is drawn yet".into()) };
+                        let groups: Vec<usize> = loaded.items.iter().enumerate().filter(|(_, p)| **p == path).map(|(i, _)| i).collect();
+                        self.aim_at(&groups, true, margin)?;
                     }
-                    for p in scene.positions(i) {
-                        let q = [p[0] - centre[0], p[1] - centre[1], p[2] - centre[2]];
-                        let (x, y) = (q[0] * right[0] + q[1] * right[1] + q[2] * right[2], q[0] * up[0] + q[1] * up[1] + q[2] * up[2]);
-                        lo = [lo[0].min(x), lo[1].min(y)];
-                        hi = [hi[0].max(x), hi[1].max(y)];
-                    }
+                    Err(_) if what.eq_ignore_ascii_case("face") || what.eq_ignore_ascii_case("head") => self.aim_at_head(margin)?,
+                    Err(e) => return Err(e),
                 }
-                if lo[0] > hi[0] {
-                    return Err("that item has no drawn meshes".into());
-                }
-                let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(0.5);
-                self.pan = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
-                self.camera.zoom = (radius / (0.96 * 0.5 * extent * margin)).clamp(0.3, 40.0);
                 Ok(json!({ "ok": true, "camera": { "azimuth": self.camera.azimuth, "elevation": self.camera.elevation, "zoom": self.camera.zoom, "pan": self.pan } }))
             }
             "reset" => {
@@ -3522,6 +3673,7 @@ impl Preview {
             "view" => {
                 let mut reload = false;
                 if let Some(v) = flag("body") { reload |= v != self.body; self.body = v; }
+                if let Some(v) = flag("head") { reload |= v != self.head; self.head = v; }
                 if let Some(v) = flag("pose") { reload |= v != self.pose; self.pose = v; }
                 if let Some(v) = flag("clearance") { self.clearance = v; }
                 if let Some(v) = flag("solo") { self.solo = v; }
@@ -4261,6 +4413,10 @@ pub struct ShotOptions {
     /// Folders laid over `Data` when looking files up (`AssetResolver::with_overlays`): a build's staging folder.
     pub overlays: Vec<PathBuf>,
     pub body: bool,
+    /// Draw the save's character's head (ADR-0056).
+    pub head: bool,
+    /// Frame the face instead of the whole character.
+    pub face: bool,
     /// The clearance overlay's margin in game units, or 0 for none.
     pub clearance: f32,
     /// Saved brush edits (`Sculpt::to_json`) to apply to the picture before drawing it.
@@ -4273,6 +4429,31 @@ pub struct ShotOptions {
     pub zoom: f32,
     pub elevation: f32,
     pub out: PathBuf,
+}
+
+/// The pan and zoom that centre `camera` on the meshes of `groups` and fill the picture with them; `None` if they have none.
+/// `garments` leaves out the skin among them.
+fn framing(scene: &crate::gpu::Scene, camera: &Camera, groups: &[usize], garments: bool, margin: f32) -> Option<([f32; 2], f32)> {
+    let (centre, radius) = scene.extent();
+    let (right, up) = Preview::camera_axes(camera);
+    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for i in 0..scene.part_count() {
+        let (garment, group, _) = scene.part_info(i);
+        if (garments && !garment) || !groups.contains(&group) {
+            continue;
+        }
+        for p in scene.positions(i) {
+            let q = [p[0] - centre[0], p[1] - centre[1], p[2] - centre[2]];
+            let (x, y) = (q[0] * right[0] + q[1] * right[1] + q[2] * right[2], q[0] * up[0] + q[1] * up[1] + q[2] * up[2]);
+            lo = [lo[0].min(x), lo[1].min(y)];
+            hi = [hi[0].max(x), hi[1].max(y)];
+        }
+    }
+    if lo[0] > hi[0] {
+        return None;
+    }
+    let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(0.5);
+    Some(([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0], (radius / (0.96 * 0.5 * extent * margin)).clamp(0.3, 40.0)))
 }
 
 /// A model's path for comparing two spellings of it: the game's normal form without the leading `meshes\`.
@@ -4289,8 +4470,10 @@ pub fn render_shot(o: &ShotOptions) -> Result<Vec<String>, String> {
     worker.overlays = o.overlays.clone();
     let mut notes = Vec::new();
     let mut items: Vec<Item> = Vec::new();
+    let mut head = None;
     if let Some(save) = &o.save {
         let dressed = worker.outfit(save, &o.paths, o.sex)?;
+        head = dressed.head.map(std::sync::Arc::new);
         notes.extend(dressed.notes.iter().cloned());
         for piece in &dressed.pieces {
             items.extend(piece.items(o.sex).iter().filter(|i| !i.is_weapon()).cloned());
@@ -4313,10 +4496,11 @@ pub fn render_shot(o: &ShotOptions) -> Result<Vec<String>, String> {
     if items.is_empty() {
         return Err("nothing to draw: give a save or a model".into());
     }
-    let request = Request { items, body: o.body, pose: true, sex: o.sex, weight_zero: false };
+    let request = Request { items, body: o.body, pose: true, sex: o.sex, weight_zero: false, head, show_head: o.head };
     let loaded = worker.load(1, &o.paths, &request, true)?;
     notes.extend(loaded.warnings.iter().cloned());
     let covered = loaded.covered_defaults(|_| false);
+    let face = loaded.face_groups();
     let items = loaded.items.clone();
     let scene = loaded.scene.ok_or("nothing could be drawn")?;
     for file in &o.edits {
@@ -4335,7 +4519,12 @@ pub fn render_shot(o: &ShotOptions) -> Result<Vec<String>, String> {
     offscreen.clearance = o.clearance;
     let mut sheet = image::RgbaImage::new(o.size * o.views.len().max(1) as u32, o.size);
     for (i, az) in o.views.iter().enumerate() {
-        let camera = Camera { azimuth: *az, elevation: o.elevation, zoom: o.zoom };
+        let mut camera = Camera { azimuth: *az, elevation: o.elevation, zoom: o.zoom };
+        if o.face {
+            let (pan, zoom) = framing(&scene, &camera, &face, false, 1.3).ok_or("there is no head to look at")?;
+            offscreen.pan = pan;
+            camera.zoom = zoom * o.zoom;
+        }
         let (w, h, pixels) = offscreen.image(&device, &queue, &scene, &camera, [o.size, o.size], [38, 41, 50]);
         let img = image::RgbaImage::from_raw(w, h, pixels).ok_or("the picture has the wrong size")?;
         image::imageops::replace(&mut sheet, &img, i as u32 * o.size, 0);
@@ -4393,7 +4582,7 @@ pub(crate) mod tests {
     }
 
     fn load(jobs: &Sender<Job>, paths: &GamePaths, id: u64, items: &[&str]) {
-        let request = Request { items: items.iter().map(|s| Item::from(*s)).collect(), body: false, pose: true, sex: BodySex::Female, weight_zero: false };
+        let request = Request { items: items.iter().map(|s| Item::from(*s)).collect(), body: false, pose: true, sex: BodySex::Female, weight_zero: false, head: None, show_head: false };
         jobs.send(Job::Load { id, paths: Box::new(paths.clone()), request, fresh: false }).unwrap();
     }
 
@@ -4438,7 +4627,7 @@ pub(crate) mod tests {
         let mut worker = Worker::new(Duration::from_secs(60));
         let dressed = worker.outfit(Path::new(&var("ARCANAEUM_TIME_SAVE")), &paths, BodySex::Female).expect("the outfit reads");
         let all: Vec<Item> = dressed.pieces.iter().flat_map(|p| p.female.clone()).collect();
-        let request = |items: &[Item]| Request { items: items.to_vec(), body: true, pose: true, sex: BodySex::Female, weight_zero: false };
+        let request = |items: &[Item]| Request { items: items.to_vec(), body: true, pose: true, sex: BodySex::Female, weight_zero: false, head: None, show_head: false };
         let time = |worker: &mut Worker, what: &str, items: &[Item], fresh: bool| {
             let started = Instant::now();
             worker.load(1, &paths, &request(items), fresh).expect("loads");
@@ -4483,6 +4672,8 @@ pub(crate) mod tests {
             pose: true,
             sex: BodySex::Female,
             weight_zero: false,
+            head: None,
+            show_head: false,
         };
         let mut worker = Worker::new(Duration::from_secs(60));
         let loaded = worker.load(1, &paths, &request, true).expect("the models load");
@@ -4550,7 +4741,7 @@ pub(crate) mod tests {
         jobs.send(Job::Armours { plugin: "Fixture.esp".into(), sex: BodySex::Female }).unwrap();
         let Reply::Armours { result: Ok(rows), .. } = next(&replies) else { panic!() };
         let centre = |item: Item, id: u64| {
-            let request = Request { items: vec![item], body: false, pose: false, sex: BodySex::Female, weight_zero: false };
+            let request = Request { items: vec![item], body: false, pose: false, sex: BodySex::Female, weight_zero: false, head: None, show_head: false };
             jobs.send(Job::Load { id, paths: Box::new(paths.clone()), request, fresh: false }).unwrap();
             let Reply::Loaded { result: Ok(loaded), .. } = next(&replies) else { panic!() };
             jobs.send(Job::Render { id, view: view(0.0) }).unwrap();
@@ -4570,7 +4761,7 @@ pub(crate) mod tests {
     fn posing_can_be_turned_off() {
         let paths = fixture_install("preview_pose_off");
         let (jobs, replies) = start(10_000);
-        let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex: BodySex::Female, weight_zero: false };
+        let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex: BodySex::Female, weight_zero: false, head: None, show_head: false };
         jobs.send(Job::Load { id: 1, paths: Box::new(paths), request, fresh: false }).unwrap();
         let Reply::Loaded { result: Ok(loaded), .. } = next(&replies) else { panic!() };
         assert_eq!(loaded.pose, None);
@@ -4671,6 +4862,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_hood_hides_the_hair_a_mask_the_face_and_only_the_face_is_skin_to_fit_to() {
+        // One item worn on the hair slot, one on the head slot; then body, hands, feet (2 to 4), the face (5) and hair and eyes.
+        let loaded = Loaded {
+            items: vec!["meshes/hood.nif".into(), "meshes/mask.nif".into()],
+            covers: vec![HAIR_SLOT, HEAD_SLOT],
+            defaults: vec![(2, 1 << 2), (5, HEAD_SLOT), (6, HAIR_SLOT), (7, HEAD_SLOT)],
+            meshes: 6,
+            pose: None,
+            textures: vec![],
+            warnings: vec![],
+            scene: None,
+        };
+        assert_eq!(loaded.covered_defaults(|p| p.ends_with("mask.nif")), [6], "a hood hides the hair and leaves the face");
+        assert_eq!(loaded.covered_defaults(|p| p.ends_with("hood.nif")), [5, 7], "a mask hides the face and the eyes");
+        assert_eq!(loaded.face_groups(), [5]);
+        assert_eq!((0..8).filter(|g| loaded.is_loose_head_part(*g)).collect::<Vec<_>>(), [6, 7]);
+        assert!(!loaded.is_loose_head_part(crate::gpu::NO_GROUP));
+    }
+
+    #[test]
+    fn a_head_is_drawn_on_its_own_body_only_and_can_be_left_out() {
+        let paths = fixture_install("preview_head");
+        let part = |kind| HeadPart { path: "meshes/fixture/quad.nif".into(), kind, textures: vec!["textures/fixture/blue.dds".into()] };
+        let head = Head { sex: BodySex::Female, parts: vec![part(PartKind::Face), part(PartKind::Hair)], skin: [155, 139, 132], hair: Some([16, 18, 18]) };
+        let request = |sex, show_head| Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex, weight_zero: false, head: Some(std::sync::Arc::new(head.clone())), show_head };
+        let mut worker = Worker::new(Duration::from_secs(60));
+        let loaded = worker.load(1, &paths, &request(BodySex::Female, true), false).unwrap();
+        assert_eq!(loaded.defaults, [(4, HEAD_SLOT), (5, HAIR_SLOT)]);
+        assert!(loaded.textures.iter().any(|t| t.path.ends_with("blue.dds")), "the part's texture set replaces the model's own");
+        assert!(worker.load(2, &paths, &request(BodySex::Female, false), false).unwrap().defaults.is_empty());
+        assert!(worker.load(3, &paths, &request(BodySex::Male, true), false).unwrap().defaults.is_empty());
+    }
+
+    #[test]
     fn worn_armour_hides_the_default_body_it_covers_and_hiding_it_brings_the_body_back() {
         // The game draws the default body, hands and feet (slots 32, 33, 37) only where nothing worn covers the slot.
         let loaded = Loaded {
@@ -4734,7 +4959,7 @@ pub(crate) mod tests {
     #[test]
     fn coalescing_keeps_the_newest_render_and_everything_else_in_order() {
         let paths = fixture_install("preview_coalesce_unit");
-        let req = || Request { items: vec![], body: false, pose: true, sex: BodySex::Female, weight_zero: false };
+        let req = || Request { items: vec![], body: false, pose: true, sex: BodySex::Female, weight_zero: false, head: None, show_head: false };
         let load = |id| Job::Load { id, paths: Box::new(paths.clone()), request: req(), fresh: false };
         let render = |id, az| Job::Render { id, view: view(az) };
         let armours = || Job::Armours { plugin: "A.esp".into(), sex: BodySex::Female };
@@ -5601,7 +5826,7 @@ pub(crate) mod tests {
     fn a_model_is_read_once_until_a_file_it_uses_changes() {
         let paths = fixture_install("preview_cache");
         let mut worker = Worker::new(Duration::from_secs(60));
-        let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex: BodySex::Female, weight_zero: false };
+        let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex: BodySex::Female, weight_zero: false, head: None, show_head: false };
         let centre = |worker: &Worker| {
             let options = Options { width: 64, height: 64, supersample: 1, background: [0, 0, 0, 0], ..Options::default() };
             let image = render::render(&worker.current.as_ref().unwrap().model, &Camera::default(), &options);
@@ -5871,7 +6096,7 @@ pub(crate) mod tests {
         let paths = fixture_install("preview_sex_skeleton");
         let (jobs, replies) = start(10_000);
         for (id, sex, posed) in [(1, BodySex::Female, true), (2, BodySex::Male, false)] {
-            let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: true, sex, weight_zero: false };
+            let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: true, sex, weight_zero: false, head: None, show_head: false };
             jobs.send(Job::Load { id, paths: Box::new(paths.clone()), request, fresh: false }).unwrap();
             let Reply::Loaded { result: Ok(loaded), .. } = next(&replies) else { panic!() };
             assert_eq!(loaded.pose.is_some(), posed, "{sex:?}");

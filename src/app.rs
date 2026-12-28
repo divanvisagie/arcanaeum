@@ -1311,8 +1311,8 @@ impl App {
             if h.is_se {
                 ui.add_space(6.0);
                 if ui
-                    .button("Preview Outfit")
-                    .on_hover_text("Draw what this character wears, with the textures the game would use")
+                    .button("Preview Character")
+                    .on_hover_text("Draw this character in what they wear, with the textures the game would use")
                     .clicked()
                 {
                     actions.push(Do::PreviewOutfit(analysis.path.clone(), h.player_sex.into(), is_beast(h)));
@@ -1770,7 +1770,7 @@ impl App {
 
 /// "1 change", "3 changes".
 /// An Argonian or a Khajiit, whose own bodies the preview doesn't have.
-fn is_beast(h: &saves::SaveHeader) -> bool {
+pub(crate) fn is_beast(h: &saves::SaveHeader) -> bool {
     let race = &h.player_race_editor_id;
     race.starts_with("Argonian") || race.starts_with("Khajiit")
 }

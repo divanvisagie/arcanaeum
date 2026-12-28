@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use std::sync::Arc;
 
 use egui_wgpu::{CallbackTrait, ScreenDescriptor};
-use skyplug_core::render::{Camera, Model, Texture};
+use skyplug_core::render::{Camera, Model, Texture, Tint};
 use wgpu::util::DeviceExt;
 
 const MSAA: u32 = 4;
@@ -31,6 +31,8 @@ const FLAG_BROKEN: f32 = 4.0;
 const FLAG_NO_DIFFUSE: f32 = 8.0;
 const FLAG_BLEND: f32 = 16.0;
 const FLAG_MODEL_SPACE: f32 = 32.0;
+const FLAG_SKIN_TINT: f32 = 64.0;
+const FLAG_HAIR_TINT: f32 = 128.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -40,6 +42,8 @@ struct Vertex {
     uv: [f32; 2],
     /// Signed distance to the body under the garment (ADR-0022), `crate::clearance::FAR` where none was measured.
     clear: f32,
+    /// The green of the vertex colour: how much of the hair colour the vertex takes (ADR-0056).
+    hair: f32,
 }
 
 #[repr(C)]
@@ -61,6 +65,8 @@ struct Globals {
 struct PartUniform {
     spec: [f32; 4],
     misc: [f32; 4],
+    /// rgb: the character's skin tone or hair colour, for a mesh with one of the tint flags (ADR-0056).
+    tint: [f32; 4],
 }
 
 // ------------------------------------------------------------------ the scene (CPU side)
@@ -189,8 +195,9 @@ impl Scene {
             }
             let normals = if m.normals.len() == m.positions.len() { m.normals.clone() } else { smooth_normals(&m.positions, &m.triangles) };
             let has_uv = m.uvs.len() == m.positions.len();
+            let has_colour = m.colors.len() == m.positions.len();
             let vertices: Vec<Vertex> = (0..m.positions.len())
-                .map(|i| Vertex { pos: m.positions[i], nrm: normals[i], uv: if has_uv { m.uvs[i] } else { [0.5, 0.5] }, clear: crate::clearance::FAR })
+                .map(|i| Vertex { pos: m.positions[i], nrm: normals[i], uv: if has_uv { m.uvs[i] } else { [0.5, 0.5] }, clear: crate::clearance::FAR, hair: if has_colour { m.colors[i][1] as f32 / 255.0 } else { 1.0 } })
                 .collect();
             let indices = m.triangles.iter().flat_map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
             let (test, blend, threshold) = m.alpha.map_or((false, false, 0.0), |a| (a.test, a.blend, a.threshold as f32));
@@ -216,6 +223,17 @@ impl Scene {
                 }
                 None => ([0.0; 4], 1.0),
             };
+            let tint = match p.tint {
+                Some(Tint::Skin(c)) => {
+                    flags += FLAG_SKIN_TINT;
+                    [c[0], c[1], c[2], 0.0]
+                }
+                Some(Tint::Hair(c)) => {
+                    flags += FLAG_HAIR_TINT;
+                    [c[0], c[1], c[2], 0.0]
+                }
+                None => [0.0; 4],
+            };
             let n = m.positions.len() as f32;
             let centroid = m.positions.iter().fold([0f32; 3], |a, p| [a[0] + p[0] / n, a[1] + p[1] / n, a[2] + p[2] / n]);
             parts.push(ScenePart {
@@ -225,7 +243,7 @@ impl Scene {
                 indices,
                 diffuse: p.diffuse,
                 normal: p.normal_map,
-                uniform: PartUniform { spec, misc: [gloss, if test { threshold } else { -1.0 }, if p.underlay { GARMENT_PUSH } else { 0.0 }, flags] },
+                uniform: PartUniform { spec, misc: [gloss, if test { threshold } else { -1.0 }, if p.underlay { GARMENT_PUSH } else { 0.0 }, flags], tint },
                 blend,
                 double_sided: m.double_sided,
                 centroid,
@@ -772,7 +790,7 @@ impl GpuResources {
             bind_group_layouts: &[Some(&globals_layout), Some(&part_layout)],
             immediate_size: 0,
         });
-        let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32];
+        let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32, 4 => Float32];
         let vertex_layout = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs };
         let make = |blend: bool, double_sided: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1083,11 +1101,13 @@ pub struct Offscreen {
     pub hidden: Vec<usize>,
     /// The clearance overlay's margin (0 is off).
     pub clearance: f32,
+    /// How far the view is moved along the screen's right and up, in game units.
+    pub pan: [f32; 2],
 }
 
 impl Offscreen {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Offscreen {
-        Offscreen { res: GpuResources::new(device, queue, wgpu::TextureFormat::Rgba8Unorm), hidden: Vec::new(), clearance: 0.0 }
+        Offscreen { res: GpuResources::new(device, queue, wgpu::TextureFormat::Rgba8Unorm), hidden: Vec::new(), clearance: 0.0, pan: [0.0, 0.0] }
     }
 
     /// Keep textures on the GPU from one scene to the next (for drawing many scenes that share them).
@@ -1127,13 +1147,13 @@ impl Offscreen {
     /// Render and read back the picture as the target holds it: RGBA, colour already multiplied by alpha.
     fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene, camera: &Camera, size: [u32; 2]) -> (u32, u32, Vec<u8>) {
         let hidden = self.hidden.clone();
-        let clearance = self.clearance;
+        let (clearance, pan) = (self.clearance, self.pan);
         let res = &mut self.res;
         res.ensure_scene(device, queue, scene);
         res.ensure_target(device, size);
         let target_size = res.target.as_ref().expect("made above").size;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("offscreen preview") });
-        res.render(&mut encoder, queue, scene, camera, [0.0, 0.0], &hidden, None, None, clearance);
+        res.render(&mut encoder, queue, scene, camera, pan, &hidden, None, None, clearance);
         let (w, h) = (target_size[0], target_size[1]);
         let padded = (w * 4).div_ceil(256) * 256;
         let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("readback"), size: (padded * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });

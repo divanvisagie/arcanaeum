@@ -27,7 +27,7 @@ const USAGE: &str = "usage: arcanaeum shot --out FILE.png [options]
 
   --out FILE            where to write the picture (required)
   --install NAME        which install of the config to read (default: the tab shown)
-  --outfit              draw what the newest save's character wears (armour only)
+  --outfit              draw what the newest save's character wears (the armour, on the character)
   --character NAME      draw what that character wears in their newest save
   --save FILE           draw what the character wears in that save (a path, or part of a save's file name)
   --model PATH          also draw this model, as a game path (meshes/...); repeatable
@@ -35,6 +35,8 @@ const USAGE: &str = "usage: arcanaeum shot --out FILE.png [options]
   --overlay DIR         look in DIR (laid out like Data) before the install's files; repeatable
   --male | --female     the body (default: the save's, else female)
   --no-body             leave out the body under the clothes
+  --no-head             leave out the character's head
+  --face                frame the character's face
   --edits FILE          apply brush edits saved by the preview (Save edits) before drawing; repeatable
   --clearance MARGIN    tint clothes red where inside the body, orange where nearer than MARGIN game units (try 0.15)
   --views 0,45,90,180   camera angles in degrees, one picture each
@@ -58,6 +60,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut overlays: Vec<PathBuf> = Vec::new();
     let mut sex: Option<BodySex> = None;
     let mut body = true;
+    let (mut head, mut face) = (true, false);
     let mut clearance = 0.0f32;
     let mut edits: Vec<PathBuf> = Vec::new();
     let (mut views, mut size, mut zoom, mut elevation) = (vec![0.0, 45.0, 90.0, 180.0], 520u32, 1.0f32, 6.0f32);
@@ -82,6 +85,8 @@ pub fn run(args: &[String]) -> i32 {
                 "--male" => sex = Some(BodySex::Male),
                 "--female" => sex = Some(BodySex::Female),
                 "--no-body" => body = false,
+                "--no-head" => head = false,
+                "--face" => face = true,
                 "--edits" => edits.push(PathBuf::from(value("--edits")?)),
                 "--clearance" => clearance = value("--clearance")?.parse().map_err(|_| "--clearance takes a number (the margin in game units, e.g. 0.15)")?,
                 "--views" => {
@@ -149,6 +154,7 @@ pub fn run(args: &[String]) -> i32 {
                 Ok(e) => {
                     save = Some(e.path.clone());
                     save_sex = Some(BodySex::from(e.header.player_sex));
+                    head &= !crate::app::is_beast(&e.header); // drawn on the human body, which their head doesn't fit
                 }
                 Err(e) => return fail(&e),
             }
@@ -161,6 +167,8 @@ pub fn run(args: &[String]) -> i32 {
         replace,
         overlays,
         body,
+        head,
+        face,
         clearance,
         edits,
         sex: sex.or(save_sex).unwrap_or(BodySex::Female),

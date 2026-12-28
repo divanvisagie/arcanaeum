@@ -25,6 +25,8 @@ struct Part {
     spec: vec4<f32>,
     // x: glossiness, y: alpha-test threshold 0..255 (negative: none), z: depth push (game units), w: flags.
     misc: vec4<f32>,
+    // rgb: the skin tone or hair colour, for SKIN_TINT and HAIR_TINT.
+    tint: vec4<f32>,
 };
 
 const HAS_NORMAL_MAP: u32 = 1u;
@@ -33,6 +35,8 @@ const BROKEN: u32 = 4u;
 const NO_DIFFUSE: u32 = 8u;
 const BLEND: u32 = 16u;
 const MODEL_SPACE: u32 = 32u;
+const SKIN_TINT: u32 = 64u;
+const HAIR_TINT: u32 = 128u;
 
 const KEY_COLOUR: vec3<f32> = vec3<f32>(1.0, 0.88, 0.72);
 const FILL_COLOUR: vec3<f32> = vec3<f32>(0.62, 0.72, 0.95);
@@ -53,6 +57,7 @@ struct VIn {
     @location(1) nrm: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) clear: f32,
+    @location(4) hair: f32,
 };
 
 struct VOut {
@@ -61,6 +66,7 @@ struct VOut {
     @location(1) nrm: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) clear: f32,
+    @location(4) hair: f32,
 };
 
 @vertex
@@ -74,6 +80,7 @@ fn vs(v: VIn) -> VOut {
     o.nrm = v.nrm;
     o.uv = v.uv;
     o.clear = v.clear;
+    o.hair = v.hair;
     return o;
 }
 
@@ -89,6 +96,7 @@ fn vs_wire(v: VIn) -> VOut {
     o.nrm = v.nrm;
     o.uv = v.uv;
     o.clear = v.clear;
+    o.hair = v.hair;
     return o;
 }
 
@@ -103,6 +111,12 @@ fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, c <= vec3<f32>(0.0031308));
 }
 
+fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
 @fragment
 fn fs(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let flags = u32(part.misc.w);
@@ -114,6 +128,15 @@ fn fs(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     }
     if part.misc.y >= 0.0 && base.a * 255.0 <= part.misc.y {
         discard;
+    }
+
+    // The character's own colours (ADR-0056), worked out in the game's gamma space as its shader does.
+    if (flags & SKIN_TINT) != 0u {
+        let b = srgb_encode(base.rgb);
+        base = vec4<f32>(srgb_decode(clamp(b * b + 2.0 * part.tint.rgb * b * (1.0 - b), vec3<f32>(0.0), vec3<f32>(1.0))), base.a);
+    } else if (flags & HAIR_TINT) != 0u {
+        let b = srgb_encode(base.rgb) * mix(vec3<f32>(1.0), part.tint.rgb, i.hair);
+        base = vec4<f32>(srgb_decode(clamp(b, vec3<f32>(0.0), vec3<f32>(1.0))), base.a);
     }
 
     var n = normalize(i.nrm);
@@ -196,12 +219,6 @@ fn blit_vs(@builtin(vertex_index) k: u32) -> BOut {
     o.clip = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
     o.uv = vec2<f32>(p.x, 1.0 - p.y);
     return o;
-}
-
-fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
-    let lo = c / 12.92;
-    let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
-    return select(hi, lo, c <= vec3<f32>(0.04045));
 }
 
 @fragment
