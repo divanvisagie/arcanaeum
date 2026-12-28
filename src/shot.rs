@@ -36,6 +36,7 @@ const USAGE: &str = "usage: arcanaeum shot --out FILE.png [options]
   --male | --female     the body (default: the save's, else female)
   --no-body             leave out the body under the clothes
   --no-head             leave out the character's head
+  --no-paint            leave out what is painted on the character's skin
   --face                frame the character's face
   --edits FILE          apply brush edits saved by the preview (Save edits) before drawing; repeatable
   --clearance MARGIN    tint clothes red where inside the body, orange where nearer than MARGIN game units (try 0.15)
@@ -60,7 +61,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut overlays: Vec<PathBuf> = Vec::new();
     let mut sex: Option<BodySex> = None;
     let mut body = true;
-    let (mut head, mut face) = (true, false);
+    let (mut head, mut paint, mut face) = (true, true, false);
     let mut clearance = 0.0f32;
     let mut edits: Vec<PathBuf> = Vec::new();
     let (mut views, mut size, mut zoom, mut elevation) = (vec![0.0, 45.0, 90.0, 180.0], 520u32, 1.0f32, 6.0f32);
@@ -86,6 +87,7 @@ pub fn run(args: &[String]) -> i32 {
                 "--female" => sex = Some(BodySex::Female),
                 "--no-body" => body = false,
                 "--no-head" => head = false,
+                "--no-paint" => paint = false,
                 "--face" => face = true,
                 "--edits" => edits.push(PathBuf::from(value("--edits")?)),
                 "--clearance" => clearance = value("--clearance")?.parse().map_err(|_| "--clearance takes a number (the margin in game units, e.g. 0.15)")?,
@@ -135,7 +137,13 @@ pub fn run(args: &[String]) -> i32 {
     if outfit || character.is_some() || save_query.is_some() {
         let dir = install.save_folder(Some(&paths));
         if let Some(q) = save_query.as_deref().filter(|q| std::path::Path::new(q).is_file()) {
+            let header = match saves::read_header_from_file(std::path::Path::new(q)) {
+                Ok(h) => h,
+                Err(e) => return fail(&format!("{q}: {e:#}")),
+            };
             save = Some(PathBuf::from(q));
+            save_sex = Some(BodySex::from(header.player_sex));
+            head &= !crate::app::is_beast(&header);
         } else {
             let list = match saves::list_saves(&dir) {
                 Ok(l) => l,
@@ -168,6 +176,7 @@ pub fn run(args: &[String]) -> i32 {
         overlays,
         body,
         head,
+        paint,
         face,
         clearance,
         edits,

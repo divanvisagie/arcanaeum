@@ -20,6 +20,7 @@ use crate::fitjob::{self, FitMethod, WrapKey, WrapSettings, WrapView};
 use skyplug_core::assets::{AssetResolver, Source};
 use skyplug_core::dds::Rgba;
 use skyplug_core::nif::Skeleton;
+use skyplug_core::paint::{self, Area, Layer, Overlay, TintMask};
 use skyplug_core::render::{self, Camera, Model, Options, PoseReport, TextureResult, TextureStatus, Tint};
 use skyplug_core::GamePaths;
 
@@ -355,6 +356,15 @@ pub struct Head {
     /// The name of the race's shape, and the shapes of the sliders and presets with how strongly (ADR-0057).
     pub race: String,
     pub shapes: Vec<(String, f32)>,
+    /// What is painted on the skin (ADR-0058): the game's face paint, and RaceMenu's overlays, the lowest layer first.
+    pub makeup: Vec<TintMask>,
+    pub overlays: Vec<Overlay>,
+}
+
+impl Head {
+    fn is_painted(&self) -> bool {
+        !self.makeup.is_empty() || !self.overlays.is_empty()
+    }
 }
 
 /// One head part: a model and the texture set put on it.
@@ -373,6 +383,8 @@ const HEAD_NODE: &str = "NPC Head [Head]";
 /// The biped slots that hide the head: 30 the face and what is on it, 31 the hair.
 const HEAD_SLOT: u32 = 1;
 const HAIR_SLOT: u32 = 1 << 1;
+/// The biped slots of the body, hands and feet: 32, 33 and 37.
+const BODY_SLOTS: [u32; 3] = [1 << 2, 1 << 3, 1 << 7];
 /// Where the head parts' groups start after the items': the body, hands and feet come first.
 const HEAD_GROUPS: usize = 3;
 
@@ -392,6 +404,8 @@ pub struct Request {
     /// The character the models are on: its skin tone and hair colour, and its head if `show_head`.
     pub head: Option<std::sync::Arc<Head>>,
     pub show_head: bool,
+    /// Draw what is painted on the character's skin (ADR-0058).
+    pub show_paint: bool,
 }
 
 /// The lightest-weight sibling of a full-weight model path (`..._1.nif` becomes `..._0.nif`), if it is named that way.
@@ -661,6 +675,34 @@ fn read_file(resolver: &AssetResolver, path: &Path) -> Result<Model, String> {
     Ok(Model::load_shaded(resolver, &nif, MAX_TEXTURE_SIDE))
 }
 
+/// Put the character's paint on the skin of a loaded model: the face paint on the face, and each area's overlays on the first skin mesh
+/// of what is on that area's slot, the default body or a worn item, which is where RaceMenu puts them (`GetFirstShaderType`). `groups` is
+/// each mesh's group and `covers` each item's slots. The textures used are added to the model's report.
+fn paint_skin(resolver: &AssetResolver, model: &mut Model, head: &Head, groups: &[usize], covers: &[u32]) {
+    let skins: Vec<Option<u32>> = model.parts().iter().map(|p| p.mesh.shader_type.filter(|_| matches!(p.tint, Some(Tint::Skin(_))))).collect();
+    let mut textures = Vec::new();
+    let mut layers: HashMap<usize, Vec<Layer>> = HashMap::new();
+    let face = covers.len() + HEAD_GROUPS;
+    let first_skin = |group: usize, shader: u32| (0..skins.len()).find(|i| groups[*i] == group && skins[*i] == Some(shader));
+    for (k, area) in [Area::Body, Area::Hands, Area::Feet, Area::Face].into_iter().enumerate() {
+        let on: Vec<usize> = match BODY_SLOTS.get(k) {
+            Some(bit) => (0..covers.len()).filter(|i| covers[*i] & bit != 0).chain([covers.len() + k]).filter_map(|g| first_skin(g, render::SHADER_SKIN_TINT)).collect(),
+            None => first_skin(face, render::SHADER_FACE_TINT).into_iter().collect(),
+        };
+        let worn = head.overlays.iter().filter(|o| o.area == area);
+        if !on.is_empty() {
+            let read = paint::load_layers(resolver, worn, MAX_TEXTURE_SIDE, &mut textures);
+            on.into_iter().for_each(|mesh| layers.entry(mesh).or_default().extend(read.iter().cloned()));
+        }
+    }
+    let face = first_skin(face, render::SHADER_FACE_TINT);
+    let tone = face.filter(|_| !head.makeup.is_empty()).and_then(|_| paint::face_tone(resolver, head.skin, &head.makeup, MAX_TEXTURE_SIDE, &mut textures));
+    for (mesh, layers) in layers {
+        model.paint(mesh, tone.as_ref().filter(|_| face == Some(mesh)), &layers);
+    }
+    model.textures.extend(textures);
+}
+
 fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
@@ -761,8 +803,7 @@ impl Worker {
             }
         }
         if request.body {
-            // Body, hands, feet: biped slots 32, 33, 37.
-            for (k, (asset, bit)) in request.sex.body().iter().zip([1u32 << 2, 1 << 3, 1 << 7]).enumerate() {
+            for (k, (asset, bit)) in request.sex.body().iter().zip(BODY_SLOTS).enumerate() {
                 let zero = request.weight_zero.then(|| weight_zero_path(asset)).flatten().filter(|z| resolver.resolve(z).is_some());
                 let asset: &str = zero.as_deref().unwrap_or(asset);
                 let key = format!("body|{asset}");
@@ -809,6 +850,12 @@ impl Worker {
         }
         if let Some(head) = head {
             model.tint(Some(Tint::skin(head.skin)), head.hair.map(Tint::hair));
+            if request.show_paint && head.is_painted() {
+                let before = model.textures.len();
+                paint_skin(resolver, &mut model, head, &groups, &covers);
+                let files = model.textures[before..].iter().map(|t| Watch::Asset(t.path.clone()));
+                add_watched(&mut watched, files.map(|w| (w.clone(), Self::print(resolver, &w))).collect());
+            }
         }
         let pose = if request.pose { skeleton.map(|sk| model.pose(sk)) } else { None };
         // The default body the worn armour covers isn't drawn, so it isn't what the clothes are measured against.
@@ -944,7 +991,7 @@ impl Worker {
         // A model that is also the main weapon's (one dagger in each hand) stays shown.
         let main: Vec<String> = pieces.iter().flat_map(|p| p.female.iter()).filter(|i| i.is_weapon() && !i.origin.as_ref().is_some_and(|o| o.left_hand)).map(|i| i.path.clone()).collect();
         hidden.retain(|p| !main.contains(p));
-        let head = match self.head(path, paths, sex) {
+        let head = match self.head(path, paths, sex, &mut notes) {
             Ok(head) => head,
             Err(e) => {
                 notes.push(format!("The head isn't drawn: {e}"));
@@ -956,7 +1003,7 @@ impl Worker {
 
     /// The head and colours of a save's character (ADR-0056): its head parts, and the extra parts those bring along, as models with
     /// their texture sets. `None` if the save doesn't say how the character looks.
-    fn head(&self, save: &Path, paths: &GamePaths, sex: BodySex) -> Result<Option<Head>, String> {
+    fn head(&self, save: &Path, paths: &GamePaths, sex: BodySex, notes: &mut Vec<String>) -> Result<Option<Head>, String> {
         let Some(face) = skyplug_core::face::read_face_from_file(save).map_err(|e| format!("{e:#}"))? else { return Ok(None) };
         let armours = self.catalog.as_ref().ok_or("the plugins haven't been read yet")?;
         let catalog = HairCatalog::for_game(paths).map_err(|e| format!("{e:#}"))?;
@@ -983,7 +1030,24 @@ impl Worker {
         parts.sort_by_key(|p| p.kind != PartKind::Face);
         let race = skyplug_core::face::race_shape(&face.race).to_string();
         let shapes = skyplug_core::face::shapes(&face.race, &face.sliders, &face.presets);
-        Ok(Some(Head { sex, parts, skin: face.skin_tone, hair: face.hair_colour.and_then(|key| catalog.colour(&key)), race, shapes }))
+        // Paint that can't be read leaves the rest of the character to be drawn.
+        let tints = paint::read_tints_from_file(save, face.skin_tone).unwrap_or_else(|e| {
+            notes.push(format!("The face paint isn't drawn: {e:#}"));
+            Vec::new()
+        });
+        let masks = armours.tint_masks(&face.race, sex == BodySex::Female);
+        let mut makeup = Vec::new();
+        for t in tints {
+            match t.texture.or_else(|| masks.get(&t.index).cloned()) {
+                Some(path) => makeup.push(TintMask { path, colour: t.colour, strength: t.strength }),
+                None => notes.push(format!("Face paint {} isn't drawn: the race has no such mask in this load order", t.index)),
+            }
+        }
+        let overlays = paint::read_overlays_from_file(save, sex == BodySex::Female).unwrap_or_else(|e| {
+            notes.push(format!("RaceMenu's body paint isn't drawn: {e:#}"));
+            Vec::new()
+        });
+        Ok(Some(Head { sex, parts, skin: face.skin_tone, hair: face.hair_colour.and_then(|key| catalog.colour(&key)), race, shapes, makeup, overlays }))
     }
 
     /// The id of the loaded model if a file it uses has changed since last looked.
@@ -1098,6 +1162,8 @@ pub struct Preview {
     /// The save's character (ADR-0056), and whether its head is drawn.
     character: Option<std::sync::Arc<Head>>,
     head: bool,
+    /// Draw what is painted on the character's skin.
+    paint: bool,
     /// Argonians and Khajiit are drawn with the human body, which their heads don't fit.
     beast: bool,
     /// Whose body, models and skeleton are drawn.
@@ -1273,6 +1339,7 @@ impl Preview {
             body: false,
             character: None,
             head: true,
+            paint: true,
             beast: false,
             sex: BodySex::Female,
             pose: true,
@@ -1381,6 +1448,7 @@ impl Preview {
             "sex": match self.sex { BodySex::Female => "female", BodySex::Male => "male" },
             "body": self.body,
             "head": self.head && self.character.as_ref().is_some_and(|c| c.sex == self.sex),
+            "paint": self.paint && self.character.as_ref().is_some_and(|c| c.sex == self.sex && c.is_painted()),
             "pose": self.pose,
             "clearance": self.clearance,
             "clearance_margin": self.clearance_margin,
@@ -1447,6 +1515,7 @@ impl Preview {
         self.body = false;
         self.character = None;
         self.head = true;
+        self.paint = true;
         self.sex = BodySex::Female;
         self.pose = true;
         self.id += 1;
@@ -1625,7 +1694,7 @@ impl Preview {
         let job = Job::Load {
             id: self.id,
             paths: Box::new(paths.clone()),
-            request: Request { items: self.models(), body: self.body, pose: self.pose, sex: self.sex, weight_zero: self.weight_zero, head: self.character.clone(), show_head: self.head },
+            request: Request { items: self.models(), body: self.body, pose: self.pose, sex: self.sex, weight_zero: self.weight_zero, head: self.character.clone(), show_head: self.head, show_paint: self.paint },
             fresh,
         };
         if self.jobs.send(job).is_err() {
@@ -1771,11 +1840,17 @@ impl Preview {
             if self.character.as_ref().is_some_and(|c| c.sex == self.sex) {
                 changed_body |= ui
                     .checkbox(&mut self.head, "Head")
-                    .on_hover_text("Draw the character's own face, hair, eyes and brows, shaped as the save has them. Makeup, warpaint and RaceMenu sculpting aren't drawn. A helmet or hood hides what it hides in the game.")
+                    .on_hover_text("Draw the character's own face, hair, eyes and brows, shaped as the save has them. RaceMenu sculpting isn't drawn. A helmet or hood hides what it hides in the game.")
                     .changed();
                 if self.head && ui.button("Face").on_hover_text("Look at the face from close by, from the front").clicked() {
                     self.camera = Camera::default();
                     let _ = self.aim_at_head(1.3);
+                }
+                if self.character.as_ref().is_some_and(|c| c.is_painted()) {
+                    changed_body |= ui
+                        .checkbox(&mut self.paint, "Paint")
+                        .on_hover_text("Draw what is painted on the character's skin: makeup, warpaint and dirt on the face, and RaceMenu's body, hand, foot and face paint.")
+                        .changed();
                 }
             }
             changed_body |= ui
@@ -3701,6 +3776,7 @@ impl Preview {
                 let mut reload = false;
                 if let Some(v) = flag("body") { reload |= v != self.body; self.body = v; }
                 if let Some(v) = flag("head") { reload |= v != self.head; self.head = v; }
+                if let Some(v) = flag("paint") { reload |= v != self.paint; self.paint = v; }
                 if let Some(v) = flag("pose") { reload |= v != self.pose; self.pose = v; }
                 if let Some(v) = flag("clearance") { self.clearance = v; }
                 if let Some(v) = flag("solo") { self.solo = v; }
@@ -4442,6 +4518,8 @@ pub struct ShotOptions {
     pub body: bool,
     /// Draw the save's character's head (ADR-0056).
     pub head: bool,
+    /// Draw what is painted on the character's skin (ADR-0058).
+    pub paint: bool,
     /// Frame the face instead of the whole character.
     pub face: bool,
     /// The clearance overlay's margin in game units, or 0 for none.
@@ -4523,7 +4601,7 @@ pub fn render_shot(o: &ShotOptions) -> Result<Vec<String>, String> {
     if items.is_empty() {
         return Err("nothing to draw: give a save or a model".into());
     }
-    let request = Request { items, body: o.body, pose: true, sex: o.sex, weight_zero: false, head, show_head: o.head };
+    let request = Request { items, body: o.body, pose: true, sex: o.sex, weight_zero: false, head, show_head: o.head, show_paint: o.paint };
     let loaded = worker.load(1, &o.paths, &request, true)?;
     notes.extend(loaded.warnings.iter().cloned());
     let covered = loaded.covered_defaults(|_| false);
@@ -4609,7 +4687,7 @@ pub(crate) mod tests {
     }
 
     fn load(jobs: &Sender<Job>, paths: &GamePaths, id: u64, items: &[&str]) {
-        let request = Request { items: items.iter().map(|s| Item::from(*s)).collect(), body: false, pose: true, sex: BodySex::Female, weight_zero: false, head: None, show_head: false };
+        let request = Request { items: items.iter().map(|s| Item::from(*s)).collect(), body: false, pose: true, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false };
         jobs.send(Job::Load { id, paths: Box::new(paths.clone()), request, fresh: false }).unwrap();
     }
 
@@ -4654,7 +4732,7 @@ pub(crate) mod tests {
         let mut worker = Worker::new(Duration::from_secs(60));
         let dressed = worker.outfit(Path::new(&var("ARCANAEUM_TIME_SAVE")), &paths, BodySex::Female).expect("the outfit reads");
         let all: Vec<Item> = dressed.pieces.iter().flat_map(|p| p.female.clone()).collect();
-        let request = |items: &[Item]| Request { items: items.to_vec(), body: true, pose: true, sex: BodySex::Female, weight_zero: false, head: None, show_head: false };
+        let request = |items: &[Item]| Request { items: items.to_vec(), body: true, pose: true, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false };
         let time = |worker: &mut Worker, what: &str, items: &[Item], fresh: bool| {
             let started = Instant::now();
             worker.load(1, &paths, &request(items), fresh).expect("loads");
@@ -4701,6 +4779,7 @@ pub(crate) mod tests {
             weight_zero: false,
             head: None,
             show_head: false,
+            show_paint: false,
         };
         let mut worker = Worker::new(Duration::from_secs(60));
         let loaded = worker.load(1, &paths, &request, true).expect("the models load");
@@ -4768,7 +4847,7 @@ pub(crate) mod tests {
         jobs.send(Job::Armours { plugin: "Fixture.esp".into(), sex: BodySex::Female }).unwrap();
         let Reply::Armours { result: Ok(rows), .. } = next(&replies) else { panic!() };
         let centre = |item: Item, id: u64| {
-            let request = Request { items: vec![item], body: false, pose: false, sex: BodySex::Female, weight_zero: false, head: None, show_head: false };
+            let request = Request { items: vec![item], body: false, pose: false, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false };
             jobs.send(Job::Load { id, paths: Box::new(paths.clone()), request, fresh: false }).unwrap();
             let Reply::Loaded { result: Ok(loaded), .. } = next(&replies) else { panic!() };
             jobs.send(Job::Render { id, view: view(0.0) }).unwrap();
@@ -4788,7 +4867,7 @@ pub(crate) mod tests {
     fn posing_can_be_turned_off() {
         let paths = fixture_install("preview_pose_off");
         let (jobs, replies) = start(10_000);
-        let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex: BodySex::Female, weight_zero: false, head: None, show_head: false };
+        let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false };
         jobs.send(Job::Load { id: 1, paths: Box::new(paths), request, fresh: false }).unwrap();
         let Reply::Loaded { result: Ok(loaded), .. } = next(&replies) else { panic!() };
         assert_eq!(loaded.pose, None);
@@ -4922,8 +5001,8 @@ pub(crate) mod tests {
         tri.extend([0i16, 0, 3].repeat(vertices).iter().flat_map(|n| n.to_le_bytes()));
         std::fs::write(paths.data_dir.join("meshes/fixture/face.tri"), tri).unwrap();
         let part = |kind| HeadPart { path: "meshes/fixture/quad.nif".into(), kind, textures: vec!["textures/fixture/blue.dds".into()], files: ShapeFiles { sliders: "meshes/fixture/face.tri".into(), ..Default::default() } };
-        let head = Head { sex: BodySex::Female, parts: vec![part(PartKind::Face), part(PartKind::Hair)], skin: [155, 139, 132], hair: Some([16, 18, 18]), race: "NordRace".into(), shapes: vec![("NoseUp".into(), 0.5)] };
-        let request = |sex, show_head| Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex, weight_zero: false, head: Some(std::sync::Arc::new(head.clone())), show_head };
+        let head = Head { sex: BodySex::Female, parts: vec![part(PartKind::Face), part(PartKind::Hair)], skin: [155, 139, 132], hair: Some([16, 18, 18]), race: "NordRace".into(), shapes: vec![("NoseUp".into(), 0.5)], makeup: vec![], overlays: vec![] };
+        let request = |sex, show_head| Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex, weight_zero: false, head: Some(std::sync::Arc::new(head.clone())), show_head, show_paint: true };
         let mut worker = Worker::new(Duration::from_secs(60));
         let loaded = worker.load(1, &paths, &request(BodySex::Female, true), false).unwrap();
         assert_eq!(loaded.defaults, [(4, HEAD_SLOT), (5, HAIR_SLOT)]);
@@ -4934,6 +5013,40 @@ pub(crate) mod tests {
         assert!(item.iter().zip(&face).all(|(a, b)| (b[2] - a[2] - 1.5).abs() < 1e-4 && a[..2] == b[..2]), "{item:?} {face:?}");
         assert!(worker.load(2, &paths, &request(BodySex::Female, false), false).unwrap().defaults.is_empty());
         assert!(worker.load(3, &paths, &request(BodySex::Male, true), false).unwrap().defaults.is_empty());
+    }
+
+    #[test]
+    fn paint_goes_on_the_skin_of_what_is_on_its_slot_and_makeup_on_the_face() {
+        let paths = fixture_install("preview_paint");
+        let resolver = AssetResolver::new(&paths.data_dir, []);
+        let quad = skyplug_core::nif::parse(QUAD).unwrap().meshes[0].clone();
+        let mesh = |shader| {
+            let mut m = quad.clone();
+            m.shader_type = Some(shader);
+            (m, Some(render::Texture::solid([128, 128, 128, 255])))
+        };
+        let (skin, face, cloth) = (render::SHADER_SKIN_TINT, render::SHADER_FACE_TINT, 0);
+        // An item on the body slot (cloth, then two skin meshes), a ring, then the default body, hands and feet and the face.
+        let groups = [0, 0, 0, 1, 2, 3, 4, 5];
+        let covers = [BODY_SLOTS[0], 1 << 6];
+        let painted = |head: &Head| {
+            let mut model = Model::from_meshes([cloth, skin, skin, skin, skin, skin, skin, face].map(mesh).into_iter().collect());
+            model.tint(Some(Tint::skin(head.skin)), None);
+            paint_skin(&resolver, &mut model, head, &groups, &covers);
+            let changed: Vec<usize> = (0..groups.len()).filter(|i| model.parts()[*i].diffuse.as_ref().unwrap().pixels[..4] != [128, 128, 128, 255]).collect();
+            (changed, model.textures.len())
+        };
+        let overlay = |area| Overlay { area, layer: 0, texture: "textures/fixture/blue.dds".into(), colour: None, alpha: 1.0 };
+        let mut head = Head { sex: BodySex::Female, parts: vec![], skin: [155, 139, 132], hair: None, race: "NordRace".into(), shapes: vec![], makeup: vec![], overlays: vec![] };
+        assert!(!head.is_painted());
+        head.overlays = vec![overlay(Area::Body)];
+        assert_eq!(painted(&head), (vec![1, 4], 1), "the worn item's first skin and the default body");
+        head.overlays = vec![overlay(Area::Hands), overlay(Area::Face)];
+        assert_eq!(painted(&head), (vec![5, 7], 2));
+        head.overlays.clear();
+        head.makeup = vec![TintMask { path: "fixture/blue.dds".into(), colour: [255, 0, 0], strength: 1.0 }];
+        assert!(head.is_painted());
+        assert_eq!(painted(&head), (vec![7], 1));
     }
 
     #[test]
@@ -5000,7 +5113,7 @@ pub(crate) mod tests {
     #[test]
     fn coalescing_keeps_the_newest_render_and_everything_else_in_order() {
         let paths = fixture_install("preview_coalesce_unit");
-        let req = || Request { items: vec![], body: false, pose: true, sex: BodySex::Female, weight_zero: false, head: None, show_head: false };
+        let req = || Request { items: vec![], body: false, pose: true, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false };
         let load = |id| Job::Load { id, paths: Box::new(paths.clone()), request: req(), fresh: false };
         let render = |id, az| Job::Render { id, view: view(az) };
         let armours = || Job::Armours { plugin: "A.esp".into(), sex: BodySex::Female };
@@ -5867,7 +5980,7 @@ pub(crate) mod tests {
     fn a_model_is_read_once_until_a_file_it_uses_changes() {
         let paths = fixture_install("preview_cache");
         let mut worker = Worker::new(Duration::from_secs(60));
-        let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex: BodySex::Female, weight_zero: false, head: None, show_head: false };
+        let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false };
         let centre = |worker: &Worker| {
             let options = Options { width: 64, height: 64, supersample: 1, background: [0, 0, 0, 0], ..Options::default() };
             let image = render::render(&worker.current.as_ref().unwrap().model, &Camera::default(), &options);
@@ -6137,7 +6250,7 @@ pub(crate) mod tests {
         let paths = fixture_install("preview_sex_skeleton");
         let (jobs, replies) = start(10_000);
         for (id, sex, posed) in [(1, BodySex::Female, true), (2, BodySex::Male, false)] {
-            let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: true, sex, weight_zero: false, head: None, show_head: false };
+            let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: true, sex, weight_zero: false, head: None, show_head: false, show_paint: false };
             jobs.send(Job::Load { id, paths: Box::new(paths.clone()), request, fresh: false }).unwrap();
             let Reply::Loaded { result: Ok(loaded), .. } = next(&replies) else { panic!() };
             assert_eq!(loaded.pose.is_some(), posed, "{sex:?}");

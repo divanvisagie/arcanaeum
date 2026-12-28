@@ -1,5 +1,6 @@
 //! Arcanaeum: reads your Skyrim saves to find which mods each one needs,
 //! and manages the game's load order. Built on egui and Patina.
+#![recursion_limit = "256"] // the preview's state as one `json!` (ADR-0025)
 
 // A release build on Windows opens no console window beside the app.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
