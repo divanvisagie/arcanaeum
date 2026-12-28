@@ -822,6 +822,19 @@ mod tests {
     }
 
     #[test]
+    fn a_collision_shape_is_not_picked_but_still_moves_with_its_garment() {
+        let mut collision = grid(10, 1.0, "Col");
+        collision.no_shader = true;
+        let model = Model::from_meshes(vec![(grid(10, 0.5, "Cloth"), None), (collision, None)]);
+        let scene = Scene::from_model_grouped(&model, &[0, 0]);
+        let hit = scene.pick([5.5, 5.5, 20.0], [0.0, 0.0, -1.0], &[]).expect("the cloth under it");
+        assert!((hit.point[2] - 0.5).abs() < 1e-4, "what can't be seen can't be clicked");
+        assert_eq!((scene.part_count(), scene.is_drawn(0), scene.is_drawn(1)), (2, true, false));
+        scene.set_positions(1, &[(0, [0.0, 0.0, 7.0])]);
+        assert_eq!(scene.positions(1)[0], [0.0, 0.0, 7.0]);
+    }
+
+    #[test]
     fn panning_moves_the_picture_and_picking_follows_it() {
         use skyplug_core::render::Camera;
         let scene = scene();

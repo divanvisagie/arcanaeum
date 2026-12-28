@@ -3552,6 +3552,9 @@ impl Preview {
                     }
                     continue; // the item itself is not a collider
                 }
+                if !scene.is_drawn(i) {
+                    continue; // the shape for the game's physics, not the surface that is seen
+                }
                 if matches!(&self.loaded, Some(Ok(l)) if l.is_loose_head_part(group)) {
                     continue; // hair, eyes and the like give way to clothes
                 }
@@ -4417,7 +4420,7 @@ impl Preview {
         let editable = self.editable_groups();
         (0..scene.part_count()).filter(|&i| {
             let (garment, group, _) = scene.part_info(i);
-            garment && editable.contains(&group)
+            garment && scene.is_drawn(i) && editable.contains(&group)
         })
         .collect()
     }
@@ -4868,7 +4871,7 @@ fn framing(scene: &crate::gpu::Scene, camera: &Camera, groups: &[usize], garment
     let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
     for i in 0..scene.part_count() {
         let (garment, group, _) = scene.part_info(i);
-        if (garments && !garment) || !groups.contains(&group) {
+        if (garments && !garment) || !groups.contains(&group) || !scene.is_drawn(i) {
             continue;
         }
         for p in scene.positions(i) {

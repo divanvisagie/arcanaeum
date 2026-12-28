@@ -90,6 +90,9 @@ struct ScenePart {
     group: usize,
     /// Drawn under the clothes (the body), not a garment.
     underlay: bool,
+    /// Whether the game draws it. HDT physics' collision shapes have no shader and are never seen; they are kept, since moving or fitting
+    /// the garment has to take them along.
+    drawn: bool,
 }
 
 impl ScenePart {
@@ -250,6 +253,7 @@ impl Scene {
                 centroid,
                 group: groups.get(index).copied().unwrap_or(NO_GROUP),
                 underlay: p.underlay,
+                drawn: !m.no_shader,
             });
         }
         let mut body_out = None;
@@ -289,6 +293,11 @@ impl Scene {
     pub fn part_info(&self, i: usize) -> (bool, usize, &str) {
         let p = &self.parts[i];
         (!p.underlay, p.group, &p.shape)
+    }
+
+    /// Whether mesh `i` is ever seen: a collision shape is not, and only follows what is done to the rest of its garment.
+    pub fn is_drawn(&self, i: usize) -> bool {
+        self.parts[i].drawn
     }
 
     pub fn positions(&self, i: usize) -> Vec<[f32; 3]> {
@@ -446,7 +455,7 @@ impl Scene {
     fn pick_where(&self, origin: [f32; 3], dir: [f32; 3], wanted: impl Fn(&ScenePart) -> bool) -> Option<Hit> {
         let mut best: Option<Hit> = None;
         for (i, part) in self.parts.iter().enumerate() {
-            if !wanted(part) {
+            if !part.drawn || !wanted(part) {
                 continue;
             }
             let vs = part.vertices.lock().unwrap();
@@ -570,6 +579,7 @@ struct GpuPart {
     /// The mesh's edges as pairs of vertex numbers, for the mesh view.
     wire: wgpu::Buffer,
     wire_count: u32,
+    drawn: bool,
 }
 
 struct Uploaded {
@@ -934,6 +944,7 @@ impl GpuResources {
                 centroid: p.centroid,
                 group: p.group,
                 underlay: p.underlay,
+                drawn: p.drawn,
                 wire: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("edges"), contents: bytemuck::cast_slice(&wire), usage: wgpu::BufferUsages::INDEX }),
                 wire_count: wire.len() as u32,
             });
@@ -1013,7 +1024,7 @@ impl GpuResources {
         });
         pass.set_bind_group(0, &self.globals_bind, &[]);
         // `solo`: draw only these groups' garments, and every skin shape that is drawn at all (the others still count; they are just not shown).
-        let shown = |p: &&GpuPart| !hidden.contains(&p.group) && solo.is_none_or(|s| p.underlay || s.contains(&p.group));
+        let shown = |p: &&GpuPart| p.drawn && !hidden.contains(&p.group) && solo.is_none_or(|s| p.underlay || s.contains(&p.group));
         let mut opaque: Vec<&GpuPart> = up.parts.iter().filter(|p| !p.blend).filter(shown).collect();
         let mut blended: Vec<&GpuPart> = up.parts.iter().filter(|p| p.blend).filter(shown).collect();
         let t = Self::globals(scene, camera, pan, target.size, clearance).toward;
@@ -1033,7 +1044,7 @@ impl GpuResources {
         // The mesh view: the edges of the chosen items' garment meshes, over what was drawn.
         if let Some(groups) = wire {
             pass.set_pipeline(&self.wire_pipeline);
-            for p in up.parts.iter().filter(|p| !p.underlay && p.wire_count > 0 && !hidden.contains(&p.group) && groups.contains(&p.group)) {
+            for p in up.parts.iter().filter(|p| p.drawn && !p.underlay && p.wire_count > 0 && !hidden.contains(&p.group) && groups.contains(&p.group)) {
                 pass.set_bind_group(1, &p.bind, &[]);
                 pass.set_vertex_buffer(0, p.vbuf.slice(..));
                 pass.set_index_buffer(p.wire.slice(..), wgpu::IndexFormat::Uint32);
