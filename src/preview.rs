@@ -2017,7 +2017,7 @@ impl Preview {
             ui.label(format!("Makes a mod, {}: the edited meshes as new files in one archive, {}, and a plugin that points the armour addons using the originals at them. It loads last. Nothing the game has is changed; untick the plugin in the Load Order and the originals are used again.", crate::gameapply::PLUGIN, crate::gameapply::ARCHIVE));
             ui.label("The groups you made are written to a plugin for each package, Arcanaeum Group <package>.esp: each group is a new armour in the game, worn as all its pieces.");
             ui.label("The editor always shows the game's own meshes, as if this mod were off, so your edits are against the originals and Reset goes back to them. After you change or reset edits, Update the mod.");
-            ui.colored_label(egui::Color32::from_rgb(255, 200, 90), "It adds files to the game's Data folder: snapshot the game first: in the install's folder (/tank/games/gog for GOG), make snapshot before-<what>.");
+            ui.colored_label(egui::Color32::from_rgb(255, 200, 90), "It adds files to the game's Data folder: snapshot the game first: in the install's folder (/games/skyrim for GOG), make snapshot before-<what>.");
             ui.separator();
             if !something {
                 ui.label("Nothing to put in the game: no saved edit has an armour addon that uses its model, and there are no groups.");
