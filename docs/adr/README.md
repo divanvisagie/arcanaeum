@@ -72,6 +72,7 @@ mechanics of adding one.
 | [0056](0056-one-character-view-with-the-head-from-the-save.md) | One character view, with the head drawn from the save | Accepted |
 | [0057](0057-shape-the-face-as-the-game-does-from-its-tri-files.md) | Shape the face as the game does, from its .tri files | Accepted |
 | [0058](0058-draw-face-and-body-paint-into-the-skin-texture.md) | Draw face and body paint into the skin's texture | Accepted |
+| [0059](0059-edit-body-paint-in-a-character-tab-and-save-it-as-a-new-save.md) | Edit body paint in a Character tab, and save it as a new save | Accepted |
 
 ## Decision Relationship
 
@@ -142,6 +143,7 @@ flowchart TD
 - A group's piece needs other textures, or a texture picker or preview of the swap is wanted → [ADR-0055](0055-swap-a-groups-textures-in-its-own-copy-of-the-model.md).
 - A face's shape is wrong, or RaceMenu's sliders and sculpting are wanted → [ADR-0057](0057-shape-the-face-as-the-game-does-from-its-tri-files.md).
 - An overlay's glow, shine or normal map needs drawing, or paint is missing, in the wrong place or too soft → [ADR-0058](0058-draw-face-and-body-paint-into-the-skin-texture.md).
+- Painted saves don't show their paint in the game, or makeup, a pack that isn't listed, or panes to drag are wanted → [ADR-0059](0059-edit-body-paint-in-a-character-tab-and-save-it-as-a-new-save.md).
 - A head part is hidden or coloured wrongly → [ADR-0056](0056-one-character-view-with-the-head-from-the-save.md).
 - The command's pictures need more than a contact sheet of angles, or the overlay needs a second use → [ADR-0020](0020-draw-an-outfit-from-the-command-line-over-a-staging-folder.md).
 - A hair texture set (`TNAM`) or tint needs drawing, or a second kind of patch is wanted → [ADR-0012](0012-hide-hairs-with-a-patch-plugin.md).

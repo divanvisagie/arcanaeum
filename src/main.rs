@@ -23,6 +23,7 @@ mod launch;
 mod meshedit;
 mod loader;
 mod mod_search;
+mod paintedit;
 mod preview;
 mod sculpt;
 mod shot;

@@ -9,6 +9,7 @@
 //! `Offscreen` runs the same render pass and reads the picture back, for tests and for looking at
 //! the result without a window.
 
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -262,9 +263,7 @@ impl Scene {
             }
             if !body.is_empty() {
                 for part in parts.iter_mut().filter(|p| !p.underlay) {
-                    for v in part.vertices.get_mut().unwrap().iter_mut() {
-                        v.clear = body.signed(v.pos);
-                    }
+                    part.vertices.get_mut().unwrap().par_iter_mut().for_each(|v| v.clear = body.signed(v.pos));
                 }
                 body_out = Some(Arc::new(body));
             }
@@ -893,7 +892,7 @@ impl GpuResources {
             }
             return;
         }
-        if !self.keep_textures || self.textures.len() > 800 {
+        if self.keep_textures && self.textures.len() > 800 {
             self.textures.clear();
         }
         let white = self.white.clone();
@@ -938,6 +937,11 @@ impl GpuResources {
                 wire: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("edges"), contents: bytemuck::cast_slice(&wire), usage: wgpu::BufferUsages::INDEX }),
                 wire_count: wire.len() as u32,
             });
+        }
+        // What the scene before had and this one doesn't goes. What both have was not sent again: painting changes a few textures of many.
+        if !self.keep_textures {
+            let used: std::collections::HashSet<usize> = scene.parts.iter().flat_map(|p| [&p.diffuse, &p.normal]).flatten().map(|t| Arc::as_ptr(t) as usize).collect();
+            self.textures.retain(|(texture, _), _| used.contains(texture));
         }
         self.uploaded = Some(Uploaded { id: scene.id, version: scene.version.load(Ordering::Acquire), topology: scene.topology.load(Ordering::Acquire), parts });
     }

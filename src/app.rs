@@ -596,6 +596,10 @@ impl App {
             // `ARCANAEUM_OUTFIT`: show what that save's character wears instead of the save.
             if std::env::var_os("ARCANAEUM_OUTFIT").is_some() {
                 self.act(ctx, Do::PreviewOutfit(path, sex, beast));
+                // `ARCANAEUM_CHARACTER_TAB`: with the Character tab beside it.
+                if std::env::var_os("ARCANAEUM_CHARACTER_TAB").is_some() {
+                    self.preview.show_character_tab();
+                }
             }
         }
     }
@@ -1139,6 +1143,12 @@ impl App {
             Some(Ok(paths)) => {
                 let colours = self.colours(ui);
                 self.preview.ui(ui, &paths, &colours);
+                // A painted copy is a new save: the list of saves needs reading again.
+                if self.preview.take_save_made() {
+                    if let Some(folder) = self.folder.clone() {
+                        self.loader.send(Command::ScanFolder(folder));
+                    }
+                }
                 // The hair patch is in Plugins.txt now: the load order shown needs reading again.
                 if self.preview.hair().take_plugins_changed() {
                     self.loader.send(Command::ReadSetup(paths));

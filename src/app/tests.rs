@@ -550,7 +550,7 @@ fn the_model_preview_shows_a_model_its_textures_and_turns() {
 
     // Dragging the picture turns the camera: right turns the model toward the right.
     let output = frame_with(&mut app, &ctx, Vec::new());
-    let hint = text_rect(&output, "Drag to turn, scroll to zoom").expect("the hint");
+    let hint = text_rect(&output, "Right drag: turn · middle drag: pan · scroll: zoom").expect("the hint");
     let start = egui::pos2(hint.min.x + 150.0, hint.max.y + 200.0);
     let before = app.preview.camera();
     let button = |pressed| egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
@@ -669,6 +669,7 @@ fn hair_is_hidden_and_shown_from_its_window() {
     };
 
     frame(&mut app, &ctx);
+    click_text(&mut app, &ctx, "Character");
     click_text(&mut app, &ctx, "Hair…");
     // The plugin with hair is chosen for you; women's hairstyles are what's listed first.
     let screen = until(&mut app, "1 of 1 shown in game");
@@ -729,6 +730,7 @@ fn a_hair_opens_large_on_double_click() {
     };
 
     frame(&mut app, &ctx);
+    click_text(&mut app, &ctx, "Character");
     click_text(&mut app, &ctx, "Hair…");
     until(&mut app, &|_, s| s.contains("1 of 1 shown in game"));
     assert!(app.preview.hair().big_label().is_none());

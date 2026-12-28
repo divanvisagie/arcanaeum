@@ -24,6 +24,7 @@ use skyplug_core::paint::{self, Area, Layer, Overlay, TintMask};
 use skyplug_core::render::{self, Camera, Model, Options, PoseReport, TextureResult, TextureStatus, Tint};
 use skyplug_core::GamePaths;
 
+use crate::paintedit::{Offer, PaintEditor};
 use crate::table::Colours;
 
 /// Plugins that have armour records, with how many, and what couldn't be read.
@@ -47,6 +48,27 @@ pub struct Item {
     pub name: Option<String>,
     /// The armour record it comes from, for the details; `None` for a model typed or picked as a file.
     pub origin: Option<Origin>,
+}
+
+/// What the panel beside the picture shows, by its tabs (ADR-0059).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SideTab {
+    /// The models, the selected one's details and the textures.
+    #[default]
+    Items,
+    /// The character: head, hair and paint.
+    Character,
+}
+
+impl SideTab {
+    const ALL: [SideTab; 2] = [SideTab::Items, SideTab::Character];
+
+    fn label(self) -> &'static str {
+        match self {
+            SideTab::Items => "Items",
+            SideTab::Character => "Character",
+        }
+    }
 }
 
 /// The order the item list is shown in.
@@ -438,6 +460,10 @@ pub enum Job {
     Outfit { path: PathBuf, paths: Box<GamePaths>, sex: BodySex },
     /// The magic effects and ingredients a group's pickers can search (ADR-0051).
     Choices { paths: Box<GamePaths> },
+    /// The body paint the installed packs offer (ADR-0059).
+    Paints { paths: Box<GamePaths> },
+    /// Save a copy of a save with this paint on its character.
+    SavePaint { save: PathBuf, female: bool, layers: Vec<Overlay> },
 }
 
 /// What a save's character wears, ready to draw.
@@ -543,6 +569,8 @@ pub enum Reply {
     Armours { plugin: String, result: Result<Vec<ArmourRow>, String> },
     Outfit { path: PathBuf, result: Result<Dressed, String> },
     Choices { result: Result<std::sync::Arc<crate::groups::Choices>, String> },
+    Paints { result: Result<Offer, String> },
+    PaintSaved { save: PathBuf, layers: Vec<Overlay>, result: Result<PathBuf, String> },
 }
 
 // ------------------------------------------------------------------ worker
@@ -615,6 +643,7 @@ struct Worker {
     poll: Duration,
     /// Models read before, by what they are (see [`cached`]).
     cache: HashMap<String, Cached>,
+    paint_cache: PaintCache,
     /// The game's files, and its female and male skeletons (read once with them).
     resolver: Option<(PathBuf, AssetResolver, [Option<Skeleton>; 2])>,
     current: Option<Current>,
@@ -675,10 +704,72 @@ fn read_file(resolver: &AssetResolver, path: &Path) -> Result<Model, String> {
     Ok(Model::load_shaded(resolver, &nif, MAX_TEXTURE_SIDE))
 }
 
+/// Paint read before, so changing a colour doesn't read every texture again. Emptied when a file the picture uses changes.
+#[derive(Default)]
+struct PaintCache {
+    /// The face's tones, by what they are mixed from.
+    tone: Option<(([u8; 3], Vec<TintMask>), Option<std::sync::Arc<render::Texture>>, Vec<TextureStatus>)>,
+    /// Each layer's texture; the colour and strength in it are of when it was read.
+    layers: HashMap<(Area, u32, String), (Option<Layer>, Vec<TextureStatus>)>,
+    /// The skins painted for the last picture: a mesh whose paint is the same keeps its texture, so it isn't sent to the GPU again.
+    painted: Vec<Painted>,
+}
+
+/// A painted skin and what it was made of. Holding those textures keeps their addresses theirs.
+struct Painted {
+    base: std::sync::Arc<render::Texture>,
+    skin: [u8; 3],
+    tone: Option<std::sync::Arc<render::Texture>>,
+    layers: Vec<Layer>,
+    result: std::sync::Arc<render::Texture>,
+}
+
+impl Painted {
+    fn is_of(&self, base: &std::sync::Arc<render::Texture>, skin: [u8; 3], tone: Option<&std::sync::Arc<render::Texture>>, layers: &[Layer]) -> bool {
+        use std::sync::Arc;
+        let same = |a: &Layer, b: &Layer| Arc::ptr_eq(&a.texture, &b.texture) && a.colour == b.colour && a.alpha == b.alpha;
+        Arc::ptr_eq(&self.base, base)
+            && self.skin == skin
+            && self.tone.as_ref().map(Arc::as_ptr) == tone.map(Arc::as_ptr)
+            && self.layers.len() == layers.len()
+            && self.layers.iter().zip(layers).all(|(a, b)| same(a, b))
+    }
+}
+
+impl PaintCache {
+    /// Past this many layers' textures, they are dropped: trying one design after another would keep them all.
+    const LIMIT: usize = 24;
+
+    fn layer(&mut self, resolver: &AssetResolver, o: &Overlay, textures: &mut Vec<TextureStatus>) -> Option<Layer> {
+        let key = (o.area, o.layer, o.texture.clone());
+        if self.layers.len() >= Self::LIMIT && !self.layers.contains_key(&key) {
+            self.layers.clear();
+        }
+        let (read, status) = self.layers.entry(key).or_insert_with(|| {
+            let mut status = Vec::new();
+            (paint::load_layers(resolver, [o], MAX_TEXTURE_SIDE, &mut status).pop(), status)
+        });
+        textures.extend(status.iter().cloned());
+        read.as_ref().map(|l| Layer { texture: l.texture.clone(), colour: o.colour, alpha: o.alpha })
+    }
+
+    fn tone(&mut self, resolver: &AssetResolver, head: &Head, textures: &mut Vec<TextureStatus>) -> Option<std::sync::Arc<render::Texture>> {
+        let from = (head.skin, head.makeup.clone());
+        if self.tone.as_ref().is_none_or(|(before, ..)| *before != from) {
+            let mut status = Vec::new();
+            let tone = paint::face_tone(resolver, head.skin, &head.makeup, MAX_TEXTURE_SIDE, &mut status);
+            self.tone = Some((from, tone.map(std::sync::Arc::new), status));
+        }
+        let (_, tone, status) = self.tone.as_ref()?;
+        textures.extend(status.iter().cloned());
+        tone.clone()
+    }
+}
+
 /// Put the character's paint on the skin of a loaded model: the face paint on the face, and each area's overlays on the first skin mesh
 /// of what is on that area's slot, the default body or a worn item, which is where RaceMenu puts them (`GetFirstShaderType`). `groups` is
 /// each mesh's group and `covers` each item's slots. The textures used are added to the model's report.
-fn paint_skin(resolver: &AssetResolver, model: &mut Model, head: &Head, groups: &[usize], covers: &[u32]) {
+fn paint_skin(resolver: &AssetResolver, read_before: &mut PaintCache, model: &mut Model, head: &Head, groups: &[usize], covers: &[u32]) {
     let skins: Vec<Option<u32>> = model.parts().iter().map(|p| p.mesh.shader_type.filter(|_| matches!(p.tint, Some(Tint::Skin(_))))).collect();
     let mut textures = Vec::new();
     let mut layers: HashMap<usize, Vec<Layer>> = HashMap::new();
@@ -691,15 +782,28 @@ fn paint_skin(resolver: &AssetResolver, model: &mut Model, head: &Head, groups: 
         };
         let worn = head.overlays.iter().filter(|o| o.area == area);
         if !on.is_empty() {
-            let read = paint::load_layers(resolver, worn, MAX_TEXTURE_SIDE, &mut textures);
+            let read: Vec<Layer> = worn.filter_map(|o| read_before.layer(resolver, o, &mut textures)).collect();
             on.into_iter().for_each(|mesh| layers.entry(mesh).or_default().extend(read.iter().cloned()));
         }
     }
     let face = first_skin(face, render::SHADER_FACE_TINT);
-    let tone = face.filter(|_| !head.makeup.is_empty()).and_then(|_| paint::face_tone(resolver, head.skin, &head.makeup, MAX_TEXTURE_SIDE, &mut textures));
+    let tone = face.filter(|_| !head.makeup.is_empty()).and_then(|_| read_before.tone(resolver, head, &mut textures));
+    let mut painted = Vec::new();
     for (mesh, layers) in layers {
-        model.paint(mesh, tone.as_ref().filter(|_| face == Some(mesh)), &layers);
+        let Some(base) = model.parts()[mesh].diffuse.clone() else { continue };
+        let tone = tone.as_ref().filter(|_| face == Some(mesh));
+        if let Some(i) = read_before.painted.iter().position(|p| p.is_of(&base, head.skin, tone, &layers)) {
+            let before = read_before.painted.swap_remove(i);
+            model.set_painted(mesh, before.result.clone());
+            painted.push(before);
+            continue;
+        }
+        model.paint(mesh, tone.map(|t| &**t), &layers);
+        if let Some(result) = model.parts()[mesh].diffuse.clone().filter(|r| !std::sync::Arc::ptr_eq(r, &base)) {
+            painted.push(Painted { base, skin: head.skin, tone: tone.cloned(), layers, result });
+        }
     }
+    read_before.painted = painted;
     model.textures.extend(textures);
 }
 
@@ -715,7 +819,7 @@ fn items_of(set: armour::ModelSet, name: Option<&str>, origin: &Origin) -> Vec<I
 
 impl Worker {
     fn new(poll: Duration) -> Self {
-        Worker { poll, cache: HashMap::new(), resolver: None, current: None, catalog: None, recipes: None, overlays: Vec::new() }
+        Worker { poll, cache: HashMap::new(), paint_cache: PaintCache::default(), resolver: None, current: None, catalog: None, recipes: None, overlays: Vec::new() }
     }
 
     fn resolver(&mut self, paths: &GamePaths, fresh: bool) -> Result<(&AssetResolver, &[Option<Skeleton>; 2]), String> {
@@ -724,6 +828,7 @@ impl Worker {
             let resolver = AssetResolver::for_game(paths).map_err(|e| format!("{e:#}"))?.with_overlays(self.overlays.clone());
             let skeletons = [render::load_skeleton_for(&resolver, BodySex::Female), render::load_skeleton_for(&resolver, BodySex::Male)];
             self.resolver = Some((paths.data_dir.clone(), resolver, skeletons));
+            self.paint_cache = PaintCache::default();
         } else if let Some((_, r, _)) = &self.resolver {
             r.clear_cache();
         }
@@ -749,7 +854,7 @@ impl Worker {
         if fresh {
             self.cache.clear();
         }
-        let Worker { resolver, cache, .. } = self;
+        let Worker { resolver, cache, paint_cache, .. } = self;
         let (_, resolver, skeletons) = resolver.as_ref().expect("set by resolver()");
         let skeleton = skeletons[request.sex as usize].as_ref();
         let mut model = Model::default();
@@ -852,7 +957,7 @@ impl Worker {
             model.tint(Some(Tint::skin(head.skin)), head.hair.map(Tint::hair));
             if request.show_paint && head.is_painted() {
                 let before = model.textures.len();
-                paint_skin(resolver, &mut model, head, &groups, &covers);
+                paint_skin(resolver, paint_cache, &mut model, head, &groups, &covers);
                 let files = model.textures[before..].iter().map(|t| Watch::Asset(t.path.clone()));
                 add_watched(&mut watched, files.map(|w| (w.clone(), Self::print(resolver, &w))).collect());
             }
@@ -908,6 +1013,13 @@ impl Worker {
             .map(|c| (crate::groups::Ingredient { plugin: c.item.plugin, id: c.item.id, name: c.name, count: 1, from: None }, c.kind == armour::ItemKind::Ingredient))
             .collect();
         Ok(crate::groups::Choices { effects, enchantments, items })
+    }
+
+    /// The designs of the installed paint packs that have their texture, and how many layers RaceMenu has.
+    fn paints(&mut self, paths: &GamePaths) -> Result<Offer, String> {
+        let (resolver, _) = self.resolver(paths, false)?;
+        let (designs, missing): (Vec<_>, Vec<_>) = skyplug_core::paintpacks::designs(resolver).into_iter().partition(|d| d.found);
+        Ok(Offer { designs, missing: missing.len(), counts: paint::read_layer_counts(&paths.data_dir) })
     }
 
     fn armours(&self, plugin: &str, sex: BodySex) -> Result<Vec<ArmourRow>, String> {
@@ -1063,6 +1175,9 @@ impl Worker {
                 any = true;
             }
         }
+        if any {
+            self.paint_cache = PaintCache::default();
+        }
         any.then_some(current.id)
     }
 }
@@ -1102,6 +1217,8 @@ fn run(jobs: Receiver<Job>, replies: Sender<Reply>, ctx: egui::Context, poll: Du
                 Job::Armours { plugin, .. } => Reply::Armours { plugin: plugin.clone(), result: Err("reading the armours crashed".into()) },
                 Job::Outfit { path, .. } => Reply::Outfit { path: path.clone(), result: Err("reading the outfit crashed".into()) },
                 Job::Choices { .. } => Reply::Choices { result: Err("reading the game's effects and items crashed".into()) },
+                Job::Paints { .. } => Reply::Paints { result: Err("reading the paint packs crashed".into()) },
+                Job::SavePaint { save, layers, .. } => Reply::PaintSaved { save: save.clone(), layers: layers.clone(), result: Err("saving the paint crashed".into()) },
             };
             // A model that panics the reader or the renderer is an error to show, not the end of the worker.
             let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
@@ -1118,6 +1235,11 @@ fn run(jobs: Receiver<Job>, replies: Sender<Reply>, ctx: egui::Context, poll: Du
                         ..Options::default()
                     };
                     Some(Reply::Image { id, view, image: render::render(&current.model, &view.camera, &options) })
+                }
+                Job::Paints { paths } => Some(Reply::Paints { result: worker.paints(&paths) }),
+                Job::SavePaint { save, female, layers } => {
+                    let result = paint::save_painted_copy(&save, female, &layers).map_err(|e| format!("{e:#}"));
+                    Some(Reply::PaintSaved { save, layers, result })
                 }
                 Job::Plugins { paths, fresh } => Some(Reply::Plugins { result: worker.plugins(&paths, fresh) }),
                 Job::Armours { plugin, sex } => {
@@ -1164,6 +1286,17 @@ pub struct Preview {
     head: bool,
     /// Draw what is painted on the character's skin.
     paint: bool,
+    /// Draw what the character wears; off shows their skin, and leaves each item's own switch as it is.
+    clothes: bool,
+    /// Which tab the panel beside the picture shows.
+    tab: SideTab,
+    /// The character's body paint, being edited (ADR-0059).
+    painter: PaintEditor,
+    paints_asked: bool,
+    /// Something changed what is drawn while the models were loading: load again once they have.
+    stale: bool,
+    /// A painted copy was saved: the list of saves needs reading again.
+    save_made: bool,
     /// Argonians and Khajiit are drawn with the human body, which their heads don't fit.
     beast: bool,
     /// Whose body, models and skeleton are drawn.
@@ -1340,6 +1473,12 @@ impl Preview {
             character: None,
             head: true,
             paint: true,
+            clothes: true,
+            tab: SideTab::default(),
+            painter: PaintEditor::default(),
+            paints_asked: false,
+            stale: false,
+            save_made: false,
             beast: false,
             sex: BodySex::Female,
             pose: true,
@@ -1398,6 +1537,47 @@ impl Preview {
         }
     }
 
+    /// Whether a new save was made since last asked.
+    pub fn take_save_made(&mut self) -> bool {
+        std::mem::take(&mut self.save_made)
+    }
+
+    /// Screenshot mode: the Character tab.
+    pub fn show_character_tab(&mut self) {
+        self.tab = SideTab::Character;
+    }
+
+    /// The character, if it is drawn: not once the other body was picked.
+    fn drawn_character(&self) -> Option<&std::sync::Arc<Head>> {
+        self.character.as_ref().filter(|c| c.sex == self.sex)
+    }
+
+    /// Draw the paint as it is now edited.
+    fn repaint(&mut self) {
+        if let Some(character) = &mut self.character {
+            std::sync::Arc::make_mut(character).overlays = self.painter.layers().to_vec();
+            self.paint = true;
+            self.stale = true;
+        }
+    }
+
+    /// Have the worker save the painted copy.
+    fn save_paint(&mut self) {
+        let Some(female) = self.character.as_ref().map(|c| c.sex == BodySex::Female) else { return };
+        if let Some((save, layers)) = self.painter.start_save() {
+            if self.jobs.send(Job::SavePaint { save: save.clone(), female, layers: layers.clone() }).is_err() {
+                self.painter.saved(&save, layers, Err("the preview worker stopped".into()));
+            }
+        }
+    }
+
+    /// Have the worker read the paint packs, once.
+    fn ask_paints(&mut self, paths: &GamePaths) {
+        if !self.paints_asked {
+            self.paints_asked = self.jobs.send(Job::Paints { paths: Box::new(paths.clone()) }).is_ok();
+        }
+    }
+
     /// Anything being read or drawn, for the status bar's spinner.
     pub fn busy(&self) -> bool {
         self.loading || self.in_flight.is_some() || self.dressing.is_some() || self.hair.busy()
@@ -1449,6 +1629,9 @@ impl Preview {
             "body": self.body,
             "head": self.head && self.character.as_ref().is_some_and(|c| c.sex == self.sex),
             "paint": self.paint && self.character.as_ref().is_some_and(|c| c.sex == self.sex && c.is_painted()),
+            "clothes": self.clothes_on(),
+            "tab": self.tab.label().to_lowercase(),
+            "body_paint": self.painter.describe(),
             "pose": self.pose,
             "clearance": self.clearance,
             "clearance_margin": self.clearance_margin,
@@ -1516,6 +1699,10 @@ impl Preview {
         self.character = None;
         self.head = true;
         self.paint = true;
+        self.clothes = true;
+        self.painter = PaintEditor::default();
+        self.paints_asked = false;
+        self.stale = false;
         self.sex = BodySex::Female;
         self.pose = true;
         self.id += 1;
@@ -1551,6 +1738,8 @@ impl Preview {
         self.selected = None;
         self.items = items.iter().map(|i| Piece::file(Item::from(i.as_str()))).collect();
         self.character = None;
+        self.clothes = true;
+        self.painter.close();
         self.body = body;
         self.load(paths, false);
     }
@@ -1576,6 +1765,8 @@ impl Preview {
         self.selected = None;
         self.body = true;
         self.character = None;
+        self.clothes = true;
+        self.painter.close();
         self.beast = beast;
         self.sex = sex;
         self.notices = if beast { vec!["Argonians and Khajiit are drawn with the human models and body, without their head".to_string()] } else { Vec::new() };
@@ -1590,6 +1781,7 @@ impl Preview {
 
     /// Read everything again, archives included.
     pub fn reload(&mut self, paths: &GamePaths) {
+        self.paints_asked = false;
         if !self.items.is_empty() {
             self.load(paths, true);
         }
@@ -1651,12 +1843,31 @@ impl Preview {
         self.notices.clear();
         self.dressing = None;
         self.character = None;
+        self.clothes = true;
+        self.painter.close();
         self.load(paths, false);
     }
 
     /// The models to draw: each piece's, on the chosen body.
     fn models(&self) -> Vec<Item> {
         self.items.iter().flat_map(|p| p.items(self.sex).iter().cloned()).collect()
+    }
+
+    /// Whether an item isn't drawn: hidden in the list, or all of them are with the clothes off.
+    fn is_hidden(&self, path: &str) -> bool {
+        !self.clothes_on() || self.hidden.contains(path)
+    }
+
+    /// With the clothes off there has to be a body to see: puts it on if it was off, and says whether it was.
+    fn show_body(&mut self) -> bool {
+        let missing = !self.clothes && !self.body;
+        self.body |= missing;
+        missing
+    }
+
+    /// The clothes are only ever off a character, on whose tab the switch is.
+    fn clothes_on(&self) -> bool {
+        self.clothes || self.drawn_character().is_none()
     }
 
     /// Which of the drawn scene's items are hidden: the positions its meshes are tagged with.
@@ -1667,9 +1878,9 @@ impl Preview {
             Some(Ok(loaded)) => loaded.items.clone(),
             _ => self.models().into_iter().map(|m| m.path).collect(),
         };
-        let mut groups: Vec<usize> = drawn.iter().enumerate().filter(|(_, path)| self.hidden.contains(*path)).map(|(i, _)| i).collect();
+        let mut groups: Vec<usize> = drawn.iter().enumerate().filter(|(_, path)| self.is_hidden(path)).map(|(i, _)| i).collect();
         if let Some(Ok(loaded)) = &self.loaded {
-            groups.extend(loaded.covered_defaults(|p| self.hidden.contains(p)));
+            groups.extend(loaded.covered_defaults(|p| self.is_hidden(p)));
         }
         groups
     }
@@ -1683,6 +1894,7 @@ impl Preview {
         self.edits_dir = Some(edits_dir);
         self.id += 1;
         self.loading = true;
+        self.stale = false;
         self.in_flight = None;
         self.drawn = None;
         if self.items.is_empty() {
@@ -1735,10 +1947,24 @@ impl Preview {
                             self.hidden.extend(dressed.hidden);
                             self.notices.extend(dressed.notes);
                             self.character = dressed.head.filter(|_| !self.beast).map(std::sync::Arc::new);
+                            if let Some(character) = &self.character {
+                                self.painter.open(&path, character.overlays.clone());
+                            }
                             self.load(paths, false);
                         }
                         Err(e) => self.notices.push(format!("Couldn't read what the character wears: {e}")),
                     }
+                }
+                Reply::Paints { result } => match result {
+                    Ok(offer) => self.painter.offer = Some(offer),
+                    Err(e) => {
+                        self.painter.offer = Some(Offer::default());
+                        self.notices.push(format!("Couldn't read the paint packs: {e}"));
+                    }
+                },
+                Reply::PaintSaved { save, layers, result } => {
+                    self.save_made |= result.is_ok();
+                    self.painter.saved(&save, layers, result);
                 }
                 Reply::Choices { result } => match result {
                     Ok(choices) => self.choices = Some(choices),
@@ -1754,6 +1980,10 @@ impl Preview {
                 }
                 _ => {}
             }
+        }
+        // One load at a time: dragging a colour asks for many, and only the newest matters.
+        if self.stale && !self.loading {
+            self.load(paths, false);
         }
     }
 
@@ -1830,29 +2060,10 @@ impl Preview {
             if ui.button("From a Plugin…").on_hover_text("Pick armours from a plugin's records").clicked() {
                 self.open_picker(paths, false);
             }
-            if ui.button("Hair…").on_hover_text("Choose which hairs the character creation screen offers").clicked() {
-                self.hair.open(paths);
-            }
         });
         // The view switches on their own row, which wraps when the window is narrow.
         ui.horizontal_wrapped(|ui| {
             changed_body = ui.checkbox(&mut self.body, "Body").on_hover_text("Draw the installed female body under the model, for scale").changed();
-            if self.character.as_ref().is_some_and(|c| c.sex == self.sex) {
-                changed_body |= ui
-                    .checkbox(&mut self.head, "Head")
-                    .on_hover_text("Draw the character's own face, hair, eyes and brows, shaped as the save has them. RaceMenu sculpting isn't drawn. A helmet or hood hides what it hides in the game.")
-                    .changed();
-                if self.head && ui.button("Face").on_hover_text("Look at the face from close by, from the front").clicked() {
-                    self.camera = Camera::default();
-                    let _ = self.aim_at_head(1.3);
-                }
-                if self.character.as_ref().is_some_and(|c| c.is_painted()) {
-                    changed_body |= ui
-                        .checkbox(&mut self.paint, "Paint")
-                        .on_hover_text("Draw what is painted on the character's skin: makeup, warpaint and dirt on the face, and RaceMenu's body, hand, foot and face paint.")
-                        .changed();
-                }
-            }
             changed_body |= ui
                 .checkbox(&mut self.pose, "Pose")
                 .on_hover_text("Pose skinned models on the game's skeleton, as the game does. Off draws them as stored in the file.")
@@ -2039,15 +2250,6 @@ impl Preview {
             });
             return;
         }
-        if self.items.is_empty() {
-            if self.notices.is_empty() {
-                ui.add_space(8.0);
-                ui.weak("Type a model's path inside the game's files, or drop .nif files here.");
-                ui.weak("Add the pieces of an outfit one after another to see them together.");
-            }
-            return;
-        }
-
         egui::Panel::right("preview-report")
             .default_size(460.0)
             .resizable(true)
@@ -2055,6 +2257,19 @@ impl Preview {
                 // Nothing here is for selecting text (Copy Report has it): labels that took clicks
                 // and showed the text cursor made the rows hard to hit.
                 ui.style_mut().interaction.selectable_labels = false;
+                let titles = SideTab::ALL.map(SideTab::label);
+                let bar = patina::pane_tabs::PaneTabs::new(&titles, self.tab as usize).id_salt("preview-side").closable(false).show(ui);
+                if let Some(patina::pane_tabs::PaneTabAction::Show(i)) = bar.action {
+                    self.tab = SideTab::ALL[i];
+                }
+                if self.tab == SideTab::Character {
+                    self.character_ui(ui, paths);
+                    // What changed here is loaded at the start of the next frame.
+                    if self.stale && !self.loading {
+                        ui.ctx().request_repaint();
+                    }
+                    return;
+                }
                 // Three areas with a bar between each to drag: the list, the details, the textures.
                 let whole = ui.available_height();
                 egui::Panel::top("preview-items")
@@ -2080,7 +2295,66 @@ impl Preview {
                     self.report_ui(ui, colours);
                 });
             });
+        if self.items.is_empty() {
+            if self.notices.is_empty() {
+                ui.add_space(8.0);
+                ui.weak("Type a model's path inside the game's files, or drop .nif files here.");
+                ui.weak("Add the pieces of an outfit one after another to see them together.");
+            }
+            return;
+        }
         self.picture_ui(ui);
+    }
+
+    /// The Character tab (ADR-0059): what is drawn of the save's character, the hair picker, and the body paint.
+    fn character_ui(&mut self, ui: &mut egui::Ui, paths: &GamePaths) {
+        ui.add_space(6.0);
+        let (drawn, painted) = (self.drawn_character().is_some(), self.drawn_character().is_some_and(|c| c.is_painted()));
+        ui.horizontal_wrapped(|ui| {
+            if drawn {
+                self.stale |= ui
+                    .checkbox(&mut self.head, "Head")
+                    .on_hover_text("Draw the character's own face, hair, eyes and brows, shaped as the save has them. RaceMenu sculpting isn't drawn. A helmet or hood hides what it hides in the game.")
+                    .changed();
+                self.stale |= ui
+                    .add_enabled(painted, egui::Checkbox::new(&mut self.paint, "Paint"))
+                    .on_hover_text("Draw what is painted on the character's skin: makeup, warpaint and dirt on the face, and RaceMenu's body, hand, foot and face paint.")
+                    .changed();
+                let clothes = ui.checkbox(&mut self.clothes, "Clothes")
+                    .on_hover_text("Draw what the character wears. Off shows the body under it, to see the paint; what is hidden in the Items tab stays as it is.");
+                if clothes.changed() {
+                    self.stale |= self.show_body();
+                }
+                if ui.add_enabled(self.head, egui::Button::new("Face")).on_hover_text("Look at the face from close by, from the front").clicked() {
+                    self.camera = Camera::default();
+                    let _ = self.aim_at_head(1.3);
+                }
+            }
+            if ui.button("Hair…").on_hover_text("Choose which hairs the character creation screen offers").clicked() {
+                self.hair.open(paths);
+            }
+        });
+        ui.separator();
+        if !drawn {
+            let why = if self.character.is_some() {
+                "The character isn't drawn on the other sex's body, so there is no paint to change."
+            } else if self.beast && !self.items.is_empty() {
+                "Argonians and Khajiit aren't drawn with their own skin, so their paint can't be changed here."
+            } else {
+                "To change a character's body paint, open one of their saves on the Characters tab and choose Preview Character."
+            };
+            ui.add(egui::Label::new(egui::RichText::new(why).weak()).wrap());
+            return;
+        }
+        ui.heading("Body Paint");
+        self.ask_paints(paths);
+        let asked = self.painter.ui(ui);
+        if asked.changed {
+            self.repaint();
+        }
+        if asked.save {
+            self.save_paint();
+        }
     }
 
     /// The armour picker: plugins on the left; click an armour on the right to add its models,
@@ -2359,6 +2633,14 @@ impl Preview {
                 }
             });
         });
+        if !self.clothes_on() {
+            ui.horizontal(|ui| {
+                ui.weak("The clothes are off, so no item is drawn.");
+                if ui.small_button("Put them on").clicked() {
+                    self.clothes = true;
+                }
+            });
+        }
         if open_install {
             self.start_install_plan(paths, ui.ctx());
         }
@@ -2815,6 +3097,7 @@ impl Preview {
                     ui.colored_label(ui.visuals().error_fg_color, e);
                     return;
                 }
+                None if self.items.is_empty() => return,
                 None => {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -3334,7 +3617,7 @@ impl Preview {
 
     /// Nothing is loading, being read from a save, or being fitted: what is on screen is the answer to what was asked.
     pub fn idle(&self) -> bool {
-        !self.loading && self.dressing.is_none() && self.in_flight.is_none() && !self.fit_busy()
+        !self.loading && !self.stale && !self.painter.is_saving() && self.dressing.is_none() && self.in_flight.is_none() && !self.fit_busy()
     }
 
     /// An item's name as the list shows it: its armour's name, else its file name.
@@ -3772,11 +4055,52 @@ impl Preview {
                 }
                 Ok(json!({ "ok": true, "selected": crate::meshedit::count(&self.cut_sel), "cut": cut }))
             }
+            "tab" => {
+                let name = text("name").ok_or("tab needs name=items|character")?;
+                self.tab = SideTab::ALL.into_iter().find(|t| t.label().eq_ignore_ascii_case(name)).ok_or_else(|| format!("no tab {name:?}"))?;
+                Ok(json!({ "ok": true, "tab": self.tab.label().to_lowercase() }))
+            }
+            // The body paint: search=TEXT lists designs; area= layer= with design=, color=, strength= or remove=true changes a layer;
+            // save=true saves the painted copy, as the button does. With none of them, what is there.
+            "paint" => {
+                if self.drawn_character().is_none() {
+                    return Err("no character is drawn: open_outfit first".into());
+                }
+                self.ask_paints(paths);
+                if let Some(query) = text("search") {
+                    let offer = self.painter.offer.as_ref().ok_or("the paint packs are still being read: try again")?;
+                    let query = query.to_lowercase();
+                    let found = offer.designs.iter().filter(|d| d.name.to_lowercase().contains(&query));
+                    let found: Vec<_> = found.map(|d| json!({ "area": d.area.name().to_lowercase(), "design": d.name, "texture": d.texture })).collect();
+                    return Ok(json!({ "ok": true, "found": found }));
+                }
+                if text("area").is_some() {
+                    if self.painter.offer.is_none() {
+                        return Err("the paint packs are still being read: try again".into());
+                    }
+                    self.painter.remote(args)?;
+                    self.repaint();
+                }
+                if flag("save") == Some(true) {
+                    if !self.painter.is_changed() {
+                        return Err("the paint is as the save has it: nothing to save".into());
+                    }
+                    self.save_paint();
+                }
+                Ok(json!({ "ok": true, "body_paint": self.painter.describe() }))
+            }
             "view" => {
                 let mut reload = false;
                 if let Some(v) = flag("body") { reload |= v != self.body; self.body = v; }
                 if let Some(v) = flag("head") { reload |= v != self.head; self.head = v; }
                 if let Some(v) = flag("paint") { reload |= v != self.paint; self.paint = v; }
+                if let Some(v) = flag("clothes") {
+                    if self.drawn_character().is_none() {
+                        return Err("clothes needs a character: open_outfit first".into());
+                    }
+                    self.clothes = v;
+                    reload |= self.show_body();
+                }
                 if let Some(v) = flag("pose") { reload |= v != self.pose; self.pose = v; }
                 if let Some(v) = flag("clearance") { self.clearance = v; }
                 if let Some(v) = flag("solo") { self.solo = v; }
@@ -3797,7 +4121,7 @@ impl Preview {
                 }
                 Ok(json!({ "ok": true, "reloading": reload }))
             }
-            other => Err(format!("unknown command {other:?} (ping state snapshot wait characters open_outfit select tool fit apply cancel move scale install uninstall collide over visibility camera focus reset undo redo brush view)")),
+            other => Err(format!("unknown command {other:?} (ping state snapshot wait characters open_outfit select tool fit apply cancel move scale install uninstall collide over visibility camera focus reset undo redo brush view tab paint)")),
         }
     }
 
@@ -4988,6 +5312,74 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn paint_picked_in_the_character_tab_is_drawn_and_a_newer_change_waits_for_the_load() {
+        let paths = fixture_install("preview_paint_editor");
+        let ctx = egui::Context::default();
+        let mut preview = Preview::start(&ctx);
+        let head = Head { sex: BodySex::Female, parts: vec![], skin: [155, 139, 132], hair: None, race: "NordRace".into(), shapes: vec![], makeup: vec![], overlays: vec![] };
+        preview.items = vec![Piece::file(Item::from("meshes/fixture/quad.nif"))];
+        preview.character = Some(std::sync::Arc::new(head));
+        preview.painter.open(Path::new("/saves/Save1_A.ess"), vec![]);
+        let design = skyplug_core::paintpacks::Design { area: Area::Body, name: "Red".into(), texture: "fixture/red.dds".into(), script: "pack".into(), found: true };
+        preview.painter.offer = Some(Offer { designs: vec![design], missing: 0, counts: Some([6, 3, 3, 3]) });
+        preview.paints_asked = true;
+        preview.paint = false;
+        preview.load(&paths, false);
+        let first = preview.id;
+
+        let paint = |preview: &mut Preview, args: serde_json::Value| preview.remote("paint", &args, &paths);
+        paint(&mut preview, serde_json::json!({ "area": "body", "layer": 1, "design": "Red" })).unwrap();
+        paint(&mut preview, serde_json::json!({ "area": "body", "layer": 1, "strength": 50 })).unwrap();
+        assert!(preview.paint && preview.stale && preview.id == first, "one load at a time");
+        assert!(!preview.idle());
+        for _ in 0..400 {
+            preview.poll(&ctx, &paths);
+            if preview.idle() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(preview.idle());
+        assert_eq!(preview.id, first + 1, "both changes in one load");
+        assert_eq!(preview.character.as_ref().unwrap().overlays[0].alpha, 0.5);
+        // The save isn't there: it says so, and the paint is still to be saved.
+        paint(&mut preview, serde_json::json!({ "save": true })).unwrap();
+        for _ in 0..400 {
+            preview.poll(&ctx, &paths);
+            if preview.idle() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(preview.painter.is_changed() && !preview.take_save_made());
+        assert!(preview.painter.describe()["error"].as_str().unwrap().contains("no .skse file"));
+    }
+
+    #[test]
+    fn the_clothes_come_off_a_character_and_back_with_what_was_hidden() {
+        let paths = fixture_install("preview_clothes");
+        let mut preview = Preview::start(&egui::Context::default());
+        preview.items = ["meshes/top.nif", "meshes/boots.nif"].map(|p| Piece::file(Item::from(p))).to_vec();
+        preview.hidden.insert("meshes/boots.nif".into());
+        // The body (2) is under the top, and the feet (4) under the boots.
+        let defaults = vec![(2, BODY_SLOTS[0]), (4, BODY_SLOTS[2])];
+        let items = vec!["meshes/top.nif".to_string(), "meshes/boots.nif".into()];
+        preview.loaded = Some(Ok(Loaded { items, covers: vec![BODY_SLOTS[0], BODY_SLOTS[2]], defaults, meshes: 4, pose: None, textures: vec![], warnings: vec![], scene: None }));
+        assert_eq!(preview.hidden_groups(), [1, 2]);
+        let off = serde_json::json!({ "clothes": false });
+        assert!(preview.remote("view", &off, &paths).is_err(), "a list of models has no one to undress");
+        assert_eq!(preview.hidden_groups(), [1, 2]);
+
+        let head = Head { sex: BodySex::Female, parts: vec![], skin: [1; 3], hair: None, race: String::new(), shapes: vec![], makeup: vec![], overlays: vec![] };
+        preview.character = Some(std::sync::Arc::new(head));
+        preview.remote("view", &off, &paths).unwrap();
+        assert_eq!(preview.hidden_groups(), [0, 1], "nothing worn, and all of the body");
+        assert!(preview.body, "with a body to see");
+        preview.remote("view", &serde_json::json!({ "clothes": true }), &paths).unwrap();
+        assert_eq!(preview.hidden_groups(), [1, 2], "the boots are still hidden");
+    }
+
+    #[test]
     fn a_head_is_drawn_on_its_own_body_only_and_can_be_left_out() {
         let paths = fixture_install("preview_head");
         // A file with one shape that lifts every vertex of the quad by 3.
@@ -5032,7 +5424,7 @@ pub(crate) mod tests {
         let painted = |head: &Head| {
             let mut model = Model::from_meshes([cloth, skin, skin, skin, skin, skin, skin, face].map(mesh).into_iter().collect());
             model.tint(Some(Tint::skin(head.skin)), None);
-            paint_skin(&resolver, &mut model, head, &groups, &covers);
+            paint_skin(&resolver, &mut PaintCache::default(), &mut model, head, &groups, &covers);
             let changed: Vec<usize> = (0..groups.len()).filter(|i| model.parts()[*i].diffuse.as_ref().unwrap().pixels[..4] != [128, 128, 128, 255]).collect();
             (changed, model.textures.len())
         };
@@ -5127,6 +5519,8 @@ pub(crate) mod tests {
                 Job::Outfit { .. } => "outfit".to_string(),
                 Job::Armours { plugin, .. } => format!("armours {plugin}"),
                 Job::Choices { .. } => "choices".to_string(),
+                Job::Paints { .. } => "choices".to_string(),
+                Job::SavePaint { .. } => "choices".to_string(),
             })
             .collect();
         assert_eq!(shape, ["load 2", "armours A.esp", "render 3", "load 3"]);
