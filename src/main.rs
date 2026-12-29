@@ -35,6 +35,7 @@ mod shot;
 mod shrink;
 mod table;
 mod voice;
+mod voicelist;
 
 /// The app id, which Wayland matches to the installed launcher for the icon.
 const APP_ID: &str = "com.github.divanvisagie.Arcanaeum";

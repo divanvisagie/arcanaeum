@@ -21,14 +21,17 @@ const TICK: Duration = Duration::from_millis(50);
 /// What `ffmpeg` is asked for.
 const RATE: u32 = 44_100;
 
+/// What plays: a line, and which of its responses if it isn't all of them.
+pub type Playing = (FormKey, Option<u8>);
+
 enum Order {
-    Play { line: FormKey, files: Vec<String>, resolver: Arc<AssetResolver> },
+    Play { line: Playing, files: Vec<String>, resolver: Arc<AssetResolver> },
     Stop,
 }
 
 #[derive(Default)]
 struct State {
-    playing: Option<FormKey>,
+    playing: Option<Playing>,
     error: Option<String>,
 }
 
@@ -51,7 +54,7 @@ impl VoicePlayer {
     }
 
     /// Play the files one after another in place of whatever plays now.
-    pub fn play(&self, line: FormKey, files: Vec<String>, resolver: Arc<AssetResolver>) {
+    pub fn play(&self, line: Playing, files: Vec<String>, resolver: Arc<AssetResolver>) {
         *self.state.lock().unwrap() = State { playing: Some(line.clone()), error: None };
         if self.orders.send(Order::Play { line, files, resolver }).is_err() {
             *self.state.lock().unwrap() = State { playing: None, error: Some("the player stopped".into()) };
@@ -63,7 +66,7 @@ impl VoicePlayer {
         let _ = self.orders.send(Order::Stop);
     }
 
-    pub fn playing(&self) -> Option<FormKey> {
+    pub fn playing(&self) -> Option<Playing> {
         self.state.lock().unwrap().playing.clone()
     }
 
@@ -226,8 +229,8 @@ pub(crate) mod tests {
         panic!("{what}: waited in vain");
     }
 
-    fn key(id: u32) -> FormKey {
-        FormKey { plugin: "a.esp".into(), id }
+    fn key(id: u32) -> Playing {
+        (FormKey { plugin: "a.esp".into(), id }, None)
     }
 
     #[test]

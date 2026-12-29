@@ -14,10 +14,11 @@ use skyplug_core::GamePaths;
 use skyplug_core::armour::FormKey;
 use skyplug_core::assets::AssetResolver;
 use skyplug_core::conditions::Said;
-use skyplug_core::dialogue::{DialogueCatalog, Fit, Line, Mark, NpcDialogue, Start, Topic};
+use skyplug_core::dialogue::{DialogueCatalog, Fit, Line, Mark, NpcDialogue, Recorded, Start, Topic};
 use skyplug_core::voice::Voices;
 
-use crate::voice::VoicePlayer;
+use crate::voice::{Playing, VoicePlayer};
+use crate::voicelist::VoiceList;
 
 const WIDTH: f32 = 290.0;
 const HEADER: f32 = 24.0;
@@ -315,7 +316,7 @@ fn place_of(layout: &Layout, d: &NpcDialogue, topic: usize) -> Option<usize> {
 }
 
 /// Break `text` into rows no wider than `width`, at spaces where there are any.
-fn wrap(text: &str, width: f32, mut of: impl FnMut(char) -> f32) -> Vec<String> {
+pub fn wrap(text: &str, width: f32, mut of: impl FnMut(char) -> f32) -> Vec<String> {
     let (mut rows, mut row, mut used) = (Vec::new(), String::new(), 0.0);
     let space = of(' ');
     for word in text.split_whitespace() {
@@ -376,11 +377,12 @@ struct Spoken {
     d: NpcDialogue,
     /// By position in the dialogue's lines.
     sounds: Vec<Sound>,
+    /// Everything in their voice, whoever says it.
+    voice: Vec<Recorded>,
     resolver: Arc<AssetResolver>,
 }
 
-fn sounds(d: &NpcDialogue, resolver: &AssetResolver) -> Vec<Sound> {
-    let voices = d.voice.as_ref().map(|v| Voices::of(resolver, v)).unwrap_or_default();
+fn sounds(d: &NpcDialogue, voices: &Voices) -> Vec<Sound> {
     let of = |l: &Line| {
         let mut out = Sound::default();
         for s in &l.spoken {
@@ -421,7 +423,8 @@ fn run(asks: Receiver<Ask>, answers: Sender<Answer>, ctx: egui::Context) {
             }
             let (_, catalog, resolver) = read.as_ref().ok_or("nothing was read")?;
             let d = catalog.of(&key).map_err(|e| format!("{e:#}"))?;
-            Ok(Spoken { sounds: sounds(&d, resolver), d, resolver: resolver.clone() })
+            let voices = d.voice.as_ref().map(|v| Voices::of(resolver, v)).unwrap_or_default();
+            Ok(Spoken { sounds: sounds(&d, &voices), voice: catalog.recorded(&voices), d, resolver: resolver.clone() })
         }));
         let result = result.unwrap_or_else(|_| {
             read = None;
@@ -444,6 +447,8 @@ pub struct DialogueView {
     key: Option<FormKey>,
     read: Option<Result<Arc<Spoken>, String>>,
     player: VoicePlayer,
+    /// The list of all that is recorded in the voice.
+    voice: VoiceList,
     fresh: bool,
     /// Which lines are shown, by [`FITS`].
     shown: [bool; 4],
@@ -482,6 +487,7 @@ impl DialogueView {
             key: None,
             read: None,
             player,
+            voice: VoiceList::default(),
             fresh: false,
             shown: [true, false, false, false],
             search: String::new(),
@@ -527,7 +533,8 @@ impl DialogueView {
     }
 
     fn take(&mut self, result: Result<Spoken, String>) {
-        if let Ok(Spoken { d, .. }) = &result {
+        if let Ok(Spoken { d, voice, .. }) = &result {
+            self.voice.take(voice);
             // Somebody nothing is written for has only the lines of their kind to show.
             let named = d.lines.iter().any(|l| l.fit == Fit::Named);
             self.shown = [true, !named, false, false];
@@ -556,11 +563,11 @@ impl DialogueView {
 
     /// Play a line, or stop it if it plays.
     fn play(&self, s: &Spoken, line: usize) {
-        let (key, sound) = (&s.d.lines[line].key, &s.sounds[line]);
-        if self.player.playing().as_ref() == Some(key) {
+        let (key, sound) = ((s.d.lines[line].key.clone(), None), &s.sounds[line]);
+        if self.player.playing().as_ref() == Some(&key) {
             self.player.stop();
         } else if !sound.files.is_empty() {
-            self.player.play(key.clone(), sound.files.clone(), s.resolver.clone());
+            self.player.play(key, sound.files.clone(), s.resolver.clone());
         }
     }
 
@@ -811,7 +818,7 @@ impl DialogueView {
                 // A line the character says has its play button before the name.
                 if let What::Says(l) = n.what {
                     let at = play_button(n.rect);
-                    let (silent, on) = (s.sounds[l].files.is_empty(), playing.as_ref() == Some(&d.lines[l].key));
+                    let (silent, on) = (s.sounds[l].files.is_empty(), plays(&playing, &d.lines[l]));
                     let over = pointer.filter(|p| place(at).contains(*p)).is_some();
                     if over {
                         button = Some((l, silent, on));
@@ -947,6 +954,13 @@ impl DialogueView {
             }
         });
         ui.separator();
+        // The voice's list below, with a bar to drag between it and the details.
+        if let Some(voice) = &d.voice {
+            let whole = ui.available_height();
+            egui::Panel::bottom("dialogue-voice").frame(egui::Frame::NONE).resizable(true).default_size(whole * 0.5).min_size(110.0).max_size((whole - 90.0).max(110.0)).show(ui, |ui| {
+                self.voice.ui(ui, voice, &s.voice, &self.player, &s.resolver);
+            });
+        }
         let mut go = None;
         egui::ScrollArea::vertical().id_salt("dialogue-details").auto_shrink(false).show(ui, |ui| match self.selected {
             None => drop(ui.add(egui::Label::new(egui::RichText::new("Click a box to see when it is said and where it comes from. Drag to move about, scroll to zoom.").weak()).wrap())),
@@ -972,7 +986,7 @@ impl DialogueView {
             ui.add(egui::Label::new(format!("You say: {p}")).wrap());
         }
         ui.horizontal(|ui| {
-            let on = self.player.playing().as_ref() == Some(&l.key);
+            let on = plays(&self.player.playing(), l);
             let text = if sound.files.is_empty() { "No recording" } else if on { "■ Stop" } else { "▶ Play" };
             if ui.add_enabled(!sound.files.is_empty(), egui::Button::new(text)).clicked() {
                 self.play(s, line);
@@ -983,9 +997,6 @@ impl DialogueView {
         });
         if sound.oddly_named {
             ui.add(egui::Label::new(egui::RichText::new("The recording's file has another name than its quest and topic give it, so the game may not play it.").weak()).wrap());
-        }
-        if let Some(e) = self.player.error() {
-            ui.colored_label(ui.visuals().error_fg_color, format!("Not played: {e}"));
         }
         ui.add_space(6.0);
         let mut about: Vec<String> = Vec::new();
@@ -1075,7 +1086,8 @@ impl DialogueView {
         None
     }
 
-    /// What is asked over the control socket: `show=named,kind,anyone,role`, `search=TEXT`, `next=true`, `select=TEXT`, `play=true`, `stop=true`, `fit=true`, `start=true`.
+    /// What is asked over the control socket: `show=named,kind,anyone,role`, `search=TEXT`, `next=true`, `select=TEXT`, `play=true`, `stop=true`, `fit=true`, `start=true`; for the list of all that is
+    /// recorded in the voice, `voice=TEXT` and `play_voice=true`.
     pub fn remote(&mut self, args: &serde_json::Value, ctx: &egui::Context) -> Result<serde_json::Value, String> {
         let text = |k: &str| args.get(k).and_then(|v| v.as_str());
         let on = |k: &str| args.get(k).is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"));
@@ -1114,8 +1126,9 @@ impl DialogueView {
             if spoken.sounds[l].files.is_empty() {
                 return Err("no recording".into());
             }
-            self.player.play(d.lines[l].key.clone(), spoken.sounds[l].files.clone(), spoken.resolver.clone());
+            self.player.play((d.lines[l].key.clone(), None), spoken.sounds[l].files.clone(), spoken.resolver.clone());
         }
+        self.voice.remote(text("voice"), on("play_voice"), &spoken.voice, &self.player, &spoken.resolver)?;
         if on("fit") {
             self.aim = Some(Aim::All);
         }
@@ -1148,9 +1161,14 @@ impl DialogueView {
         json!({
             "name": d.name, "voice": d.voice, "lines": counts, "show": FITS.iter().zip(self.shown).filter(|(_, on)| *on).map(|(f, _)| fit_name(*f)).collect::<Vec<_>>(),
             "nodes": self.layout.as_ref().map(|l| l.nodes.len()), "sections": self.layout.as_ref().map(|l| l.sections.iter().map(|s| s.title.clone()).collect::<Vec<_>>()),
-            "search": self.search, "found": self.found.len(), "zoom": self.zoom, "playing": self.player.playing().map(|k| format!("{:06X} of {}", k.id, k.plugin)), "play_error": self.player.error(), "selected": selected,
+            "search": self.search, "found": self.found.len(), "zoom": self.zoom, "playing": self.player.playing().map(|(k, n)| format!("{:06X} of {}{}", k.id, k.plugin, n.map(|n| format!(", response {n}")).unwrap_or_default())), "play_error": self.player.error(), "selected": selected, "voice_list": self.voice.describe(&s.voice),
         })
     }
+}
+
+/// Whether all of this line plays, and not one response of it from the voice's list.
+fn plays(playing: &Option<Playing>, line: &Line) -> bool {
+    playing.as_ref().is_some_and(|(key, number)| *key == line.key && number.is_none())
 }
 
 /// Where a line's play button is on its node.
@@ -1253,7 +1271,7 @@ mod tests {
     fn spoken(d: NpcDialogue) -> Spoken {
         let mut sounds = vec![Sound::default(); d.lines.len()];
         sounds[0].files = vec!["sound\\voice\\a.esp\\sultry\\gone_00000002_1.wav".into()];
-        Spoken { d, sounds, resolver: Arc::new(AssetResolver::new(std::env::temp_dir(), [])) }
+        Spoken { d, sounds, voice: Vec::new(), resolver: Arc::new(AssetResolver::new(std::env::temp_dir(), [])) }
     }
 
     fn laid(d: &NpcDialogue, shown: &dyn Fn(&Line) -> bool) -> Layout {

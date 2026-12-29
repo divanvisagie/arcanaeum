@@ -79,6 +79,7 @@ mechanics of adding one.
 | [0063](0063-pick-weapons-in-a-tab-of-their-own.md) | Pick weapons in a tab of their own | Accepted |
 | [0064](0064-change-everything-racemenu-can-except-sculpting.md) | Change everything RaceMenu can, except sculpting | Accepted |
 | [0065](0065-show-a-characters-dialogue-as-a-tree-and-play-its-lines.md) | Show a character's dialogue as a tree, and play its lines | Accepted |
+| [0066](0066-list-everything-recorded-in-a-characters-voice.md) | List everything recorded in a character's voice | Accepted |
 
 ## Decision Relationship
 
