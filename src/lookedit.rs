@@ -25,17 +25,40 @@ pub struct Adjusted {
     pub overlays: Vec<Overlay>,
 }
 
+/// A head part to choose.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub kind: PartKind,
+    pub key: FormKey,
+    pub name: String,
+    /// The plugin that adds it, as its file is spelled.
+    pub plugin: String,
+}
+
+impl Part {
+    /// The name with the plugin: packs name their hairs "11H" and the like.
+    fn label(&self) -> String {
+        format!("{}   {}", self.name, self.plugin)
+    }
+
+    /// Every word of `search` (lower case) is in the name or the plugin's.
+    fn matches(&self, search: &str) -> bool {
+        let text = self.label().to_lowercase();
+        search.split_whitespace().all(|w| text.contains(w))
+    }
+}
+
 /// What the load order has to choose from, for one sex.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Choices {
-    pub parts: Vec<(PartKind, FormKey, String)>,
+    pub parts: Vec<Part>,
     pub colours: Vec<(FormKey, String, [u8; 3])>,
 }
 
 impl Choices {
     pub fn read(heads: &HairCatalog, female: bool) -> Self {
         let fits = |p: &&skyplug_core::hair::Hair| !p.extra_part && (if female { p.female } else { p.male }) && KINDS.iter().any(|(k, _)| *k == p.kind);
-        let parts = heads.all().iter().filter(fits).map(|p| (p.kind, p.key.clone(), p.label().to_string())).collect();
+        let parts = heads.all().iter().filter(fits).map(|p| Part { kind: p.kind, key: p.key.clone(), name: p.label().to_string(), plugin: p.defined_in.clone() }).collect();
         // The colour records are for feathers and the like too: the ones that say hair come first.
         let mut colours = heads.colours();
         colours.sort_by_key(|(_, name, _)| !name.to_lowercase().contains("hair"));
@@ -109,19 +132,19 @@ impl LookEditor {
         self.choices.colours.iter().find(|(k, ..)| k == key).map(|(.., c)| *c)
     }
 
-    fn part(&self, kind: PartKind) -> Option<&(PartKind, FormKey, String)> {
-        self.choices.parts.iter().find(|(k, key, _)| *k == kind && self.face.parts.contains(key))
+    fn part(&self, kind: PartKind) -> Option<&Part> {
+        self.choices.parts.iter().find(|p| p.kind == kind && self.face.parts.contains(&p.key))
     }
 
     /// Put a part in place of the one of its kind, or take that one away.
     fn set_part(&mut self, kind: PartKind, part: Option<FormKey>) {
         let choices = &self.choices.parts;
-        self.face.parts.retain(|p| !choices.iter().any(|(k, key, _)| *k == kind && key == p));
+        self.face.parts.retain(|p| !choices.iter().any(|c| c.kind == kind && c.key == *p));
         self.face.parts.extend(part);
     }
 
     pub fn describe(&self, worn: Vec<WornItem>, overlays: &[Overlay]) -> serde_json::Value {
-        let parts: serde_json::Map<_, _> = KINDS.iter().filter_map(|(k, name)| Some((name.to_lowercase(), self.part(*k)?.2.clone().into()))).collect();
+        let parts: serde_json::Map<_, _> = KINDS.iter().filter_map(|(k, name)| Some((name.to_lowercase(), self.part(*k)?.name.clone().into()))).collect();
         serde_json::json!({
             "plugin": self.key.plugin, "id": format!("{:06X}", self.key.id), "name": self.name, "race": self.face.race, "weight": self.weight,
             "parts": parts, "sliders": self.face.sliders.iter().zip(SLIDER_SHAPES).map(|(v, (up, _))| (up.to_string(), serde_json::json!(v))).collect::<serde_json::Map<_, _>>(),
@@ -149,9 +172,9 @@ impl LookEditor {
         if let Some(name) = text("part") {
             let (kind, _) = KINDS.iter().find(|(_, n)| n.eq_ignore_ascii_case(name)).ok_or_else(|| format!("no part {name:?}"))?;
             let want = text("name").ok_or("part needs name=")?.to_lowercase();
-            let of_kind = || self.choices.parts.iter().filter(|(k, ..)| k == kind);
-            let found = of_kind().find(|(.., n)| n.to_lowercase() == want).or_else(|| of_kind().find(|(.., n)| n.to_lowercase().contains(&want)));
-            let key = found.ok_or_else(|| format!("no {name} called {want:?}"))?.1.clone();
+            let of_kind = || self.choices.parts.iter().filter(|p| p.kind == *kind);
+            let found = of_kind().find(|p| p.name.to_lowercase() == want).or_else(|| of_kind().find(|p| p.matches(&want)));
+            let key = found.ok_or_else(|| format!("no {name} called {want:?}"))?.key.clone();
             self.set_part(*kind, Some(key));
             asked.parts = true;
         }
@@ -188,15 +211,11 @@ impl LookEditor {
         ui.add_space(4.0);
         egui::Grid::new("look-parts").num_columns(2).show(ui, |ui| {
             for (kind, name) in KINDS {
-                if !self.choices.parts.iter().any(|(k, ..)| *k == kind) {
+                if !self.choices.parts.iter().any(|p| p.kind == kind) {
                     continue;
                 }
                 ui.label(name);
-                let label = self.part(kind).map_or("None", |(.., n)| n);
-                if ui.add(egui::Button::selectable(self.picking == Some(kind), label).truncate()).clicked() {
-                    self.picking = if self.picking == Some(kind) { None } else { Some(kind) };
-                    self.filter.clear();
-                }
+                asked.parts |= self.part_ui(ui, kind);
                 ui.end_row();
             }
             ui.label("Hair Colour");
@@ -225,9 +244,6 @@ impl LookEditor {
             asked.weight = ui.add(egui::Slider::new(&mut self.weight, 0.0..=100.0).fixed_decimals(0)).on_hover_text("The preview draws the lightest body below 50 and the fullest from 50 up; the game draws what is between").changed();
             ui.end_row();
         });
-        if let Some(kind) = self.picking {
-            asked.parts |= self.list_ui(ui, kind);
-        }
         egui::CollapsingHeader::new("Face Shape").default_open(true).show(ui, |ui| {
             egui::Grid::new("look-shape").num_columns(2).show(ui, |ui| {
                 for (i, name) in PRESETS {
@@ -246,31 +262,60 @@ impl LookEditor {
         asked
     }
 
-    /// The parts of a kind to choose from.
-    fn list_ui(&mut self, ui: &mut egui::Ui, kind: PartKind) -> bool {
-        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter by name or plugin"));
-        let needle = self.filter.to_lowercase();
-        let rows: Vec<_> = self.choices.parts.iter().filter(|(k, key, n)| *k == kind && (n.to_lowercase().contains(&needle) || key.plugin.contains(&needle))).collect();
-        let on = self.part(kind).map(|(_, key, _)| key.clone());
+    /// The dropdown for a kind of part: a search box over the list. It stays open when something is chosen, to go through them with the
+    /// picture beside it; a click outside or Escape closes it.
+    fn part_ui(&mut self, ui: &mut egui::Ui, kind: PartKind) -> bool {
+        let on = self.part(kind).map(|p| p.key.clone());
+        let label = self.part(kind).map_or_else(|| "None".to_string(), Part::label);
+        let opened = self.picking != Some(kind);
         let mut chosen = None;
-        let height = ui.spacing().interact_size.y;
-        egui::ScrollArea::vertical().id_salt("look-part-list").max_height(200.0).auto_shrink([false, true]).show_rows(ui, height, rows.len() + 1, |ui, range| {
-            for i in range {
-                let row = i.checked_sub(1).map(|i| rows[i]);
-                let is_on = row.map(|(_, key, _)| key) == on.as_ref();
-                let label = row.map_or("None", |(.., n)| n);
-                let button = ui.add(egui::Button::selectable(is_on, label).truncate());
-                if button.on_hover_text(row.map_or("", |(_, key, _)| &key.plugin)).clicked() && !is_on {
-                    chosen = Some(row.map(|(_, key, _)| key.clone()));
-                }
+        let width = ui.available_width().clamp(160.0, 420.0);
+        let combo = egui::ComboBox::from_id_salt(("look-part", kind_name(kind))).width(width).height(420.0).truncate().selected_text(label).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        let shown = combo.show_ui(ui, |ui| {
+            if opened {
+                self.filter.clear();
             }
+            let search = ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Search by name or plugin").desired_width(f32::INFINITY));
+            if opened {
+                search.request_focus();
+            }
+            let needle = self.filter.to_lowercase();
+            let rows: Vec<&Part> = self.choices.parts.iter().filter(|p| p.kind == kind && p.matches(&needle)).collect();
+            ui.weak(format!("{} found", rows.len()));
+            let height = ui.spacing().interact_size.y;
+            let mut list = egui::ScrollArea::vertical().id_salt("look-part-list").max_height(340.0).min_scrolled_height(340.0).auto_shrink([false, true]);
+            // It opens at the one worn; a search starts at the top.
+            if opened {
+                let at = rows.iter().position(|p| Some(&p.key) == on.as_ref()).map_or(0, |i| i + 1);
+                list = list.vertical_scroll_offset((at as f32 - 4.0).max(0.0) * (height + ui.spacing().item_spacing.y));
+            } else if search.changed() {
+                list = list.vertical_scroll_offset(0.0);
+            }
+            list.show_rows(ui, height, rows.len() + 1, |ui, range| {
+                for row in range.map(|i| i.checked_sub(1).map(|i| rows[i])) {
+                    let is_on = row.map(|p| &p.key) == on.as_ref();
+                    let label = row.map_or_else(|| "None".to_string(), Part::label);
+                    if ui.add(egui::Button::selectable(is_on, label).truncate()).clicked() && !is_on {
+                        chosen = Some(row.map(|p| p.key.clone()));
+                    }
+                }
+            });
         });
+        if shown.inner.is_some() {
+            self.picking = Some(kind);
+        } else if self.picking == Some(kind) {
+            self.picking = None;
+        }
         let picked = chosen.is_some();
         if let Some(part) = chosen {
             self.set_part(kind, part);
         }
         picked
     }
+}
+
+fn kind_name(kind: PartKind) -> &'static str {
+    KINDS.iter().find(|(k, _)| *k == kind).map_or("", |(_, n)| n)
 }
 
 /// "JawForward" as "Jaw Forward".
@@ -345,7 +390,7 @@ mod tests {
     }
 
     fn editor() -> LookEditor {
-        let part = |kind, id, name: &str| (kind, key(id), name.to_string());
+        let part = |kind, id, name: &str| Part { kind, key: key(id), name: name.into(), plugin: "[Dint999] HairPack02.esp".into() };
         let choices = Choices { parts: vec![part(PartKind::Hair, 1, "Braids"), part(PartKind::Hair, 2, "Short"), part(PartKind::Eyes, 3, "Hazel")], colours: vec![(key(9), "HairRed".into(), [90, 20, 10])] };
         let face = Face { race: "BretonRace".into(), parts: vec![key(1), key(3), key(7)], sliders: [vec![0.1; 18], vec![f32::MAX]].concat(), presets: vec![1, -1, 15, 15], skin_tone: [185, 179, 170], ..Face::default() };
         LookEditor::new(key(0x860), "Maerin".into(), Opened { now: Adjusted { face, weight: 50.0, ..Adjusted::default() }, tints: vec![], choices })
@@ -363,6 +408,52 @@ mod tests {
         for bad in [serde_json::json!({ "part": "hair", "name": "zzz" }), serde_json::json!({ "slider": "Nope", "value": 1 }), serde_json::json!({ "skin": "red" })] {
             assert!(e.remote(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn a_part_is_found_by_words_of_its_name_and_its_plugin() {
+        let part = Part { kind: PartKind::Hair, key: key(1), name: "11H".into(), plugin: "[Dint999] HairPack02.esp".into() };
+        assert_eq!(part.label(), "11H   [Dint999] HairPack02.esp");
+        for (search, found) in [("", true), ("11", true), ("dint 11", true), ("11 hairpack", true), ("dint 12", false)] {
+            assert_eq!(part.matches(search), found, "{search:?}");
+        }
+    }
+
+    #[test]
+    fn the_dropdown_searches_and_stays_open_when_a_part_is_chosen() {
+        let ctx = egui::Context::default();
+        let mut e = editor();
+        let frame = |e: &mut LookEditor, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 900.0))), events, ..Default::default() };
+            let mut asked = Asked::default();
+            let out = ctx.run_ui(input, |ui| asked = e.ui(ui, false));
+            (out, asked)
+        };
+        fn find(shape: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.galley.rect.translate(t.pos.to_vec2()).center()),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, text)),
+                _ => None,
+            }
+        }
+        let at = |out: &egui::FullOutput, text: &str| out.shapes.iter().rev().find_map(|s| find(&s.shape, text));
+        let click = |e: &mut LookEditor, pos: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            frame(e, vec![egui::Event::PointerMoved(pos)]);
+            frame(e, vec![button(true)]);
+            frame(e, vec![button(false)]).1
+        };
+        frame(&mut e, vec![]);
+        let hair = at(&frame(&mut e, vec![]).0, "Braids   [Dint999] HairPack02.esp").expect("the hair worn, with its plugin");
+        click(&mut e, hair);
+        frame(&mut e, vec![]);
+        frame(&mut e, vec![egui::Event::Text("dint sho".into())]);
+        let out = frame(&mut e, vec![]).0;
+        assert!(at(&out, "1 found").is_some());
+        let short = at(&out, "Short   [Dint999] HairPack02.esp").expect("the one found");
+        assert!(click(&mut e, short).parts);
+        assert!(e.face.parts.contains(&key(2)) && !e.face.parts.contains(&key(1)));
+        assert!(at(&frame(&mut e, vec![]).0, "1 found").is_some(), "still open");
     }
 
     #[test]
