@@ -25,6 +25,7 @@ mod meshedit;
 mod loader;
 mod lookedit;
 mod mod_search;
+mod npcstats;
 mod paintedit;
 mod preview;
 mod sculpt;

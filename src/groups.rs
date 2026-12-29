@@ -818,7 +818,7 @@ pub fn window(ctx: &egui::Context, draft: &mut Draft, others: &[Group], offers: 
                 draft.add_piece(addable[i]);
             }
         } else {
-            ui.weak("To add another armour, bring it into the item list first (From a Plugin…).");
+            ui.weak("To add another armour, bring it into the item list first (the Armour tab on the left).");
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {

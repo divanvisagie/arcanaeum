@@ -8,7 +8,9 @@ use anyhow::{Context, Result};
 use skyplug_core::armour::{BodySex, FormKey};
 use skyplug_core::face::Face;
 use skyplug_core::hair::HairCatalog;
+use skyplug_core::assets::AssetResolver;
 use skyplug_core::npc::{NpcCatalog, NpcLook};
+use skyplug_core::npcstats::NpcStats;
 use skyplug_core::outfit::Outfit;
 use skyplug_core::paint::{self, Overlay, TintLayer};
 use skyplug_core::GamePaths;
@@ -40,6 +42,10 @@ pub trait Source {
     fn weight(&self) -> Option<f32> {
         None
     }
+    /// Their level, skills, spells and perks, if it says (ADR-0062).
+    fn stats(&self) -> Option<NpcStats> {
+        None
+    }
     /// What there is to know about what it read.
     fn notes(&self) -> Vec<String> {
         Vec::new()
@@ -47,10 +53,11 @@ pub trait Source {
 }
 
 impl Who {
-    pub fn source(&self, paths: &GamePaths) -> Result<Box<dyn Source>> {
+    /// Read the character; names kept in the game's string tables are read through `resolver`.
+    pub fn source(&self, paths: &GamePaths, resolver: Option<&AssetResolver>) -> Result<Box<dyn Source>> {
         Ok(match self {
             Who::Save(path) => Box::new(SaveSource(path.clone())),
-            Who::Npc(key) => Box::new(NpcSource::read(key, paths)?),
+            Who::Npc(key) => Box::new(NpcSource::read(key, paths, resolver)?),
         })
     }
 }
@@ -87,12 +94,14 @@ impl Source for SaveSource {
 struct NpcSource {
     look: NpcLook,
     overlays: Vec<Overlay>,
+    stats: Option<NpcStats>,
 }
 
 impl NpcSource {
-    fn read(key: &FormKey, paths: &GamePaths) -> Result<Self> {
+    fn read(key: &FormKey, paths: &GamePaths, resolver: Option<&AssetResolver>) -> Result<Self> {
         let heads = HairCatalog::for_game(paths)?;
-        let mut look = NpcCatalog::for_game(paths)?.look(key, &heads)?;
+        let npcs = NpcCatalog::for_game(paths)?;
+        let mut look = npcs.look(key, &heads)?;
         let mut overlays = Vec::new();
         let file = look_file(&crate::edits::dir(&paths.data_dir), key);
         if file.is_file() {
@@ -104,7 +113,9 @@ impl NpcSource {
             overlays = saved.overlays;
             look.notes = vec!["Shown with your saved adjustments".to_string()];
         }
-        Ok(NpcSource { look, overlays })
+        // Stats that can't be read leave the character to be drawn.
+        let stats = npcs.stats(key, resolver).inspect_err(|e| look.notes.push(format!("The level and skills aren't shown: {e:#}"))).ok();
+        Ok(NpcSource { look, overlays, stats })
     }
 }
 
@@ -123,6 +134,10 @@ impl Source for NpcSource {
 
     fn weight(&self) -> Option<f32> {
         Some(self.look.weight)
+    }
+
+    fn stats(&self) -> Option<NpcStats> {
+        self.stats.clone()
     }
 
     fn notes(&self) -> Vec<String> {

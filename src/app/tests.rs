@@ -591,7 +591,7 @@ fn a_model_the_game_does_not_have_is_reported() {
     assert!(screen.contains("here.nif"), "{screen}");
 }
 
-/// Armours are picked from a plugin's records: open the picker, choose a plugin, click an
+/// Armours are picked from a plugin's records in the panel on the left: choose a plugin, click an
 /// armour to add its model, click again to take it away.
 #[test]
 fn armours_are_picked_from_a_plugin() {
@@ -615,8 +615,15 @@ fn armours_are_picked_from_a_plugin() {
         panic!("{text:?} never appeared:\n{screen}");
     };
 
-    frame(&mut app, &ctx);
-    click_text(&mut app, &ctx, "From a Plugin…");
+    // The panel is there from the start; its other tab lists the characters, and Browse puts it away and back.
+    until(&mut app, "Fixture.esp  (2)");
+    click_text(&mut app, &ctx, "NPCs");
+    let screen = until(&mut app, "0 of 0");
+    assert!(!screen.contains("Fixture.esp  (2)"), "{screen}");
+    click_text(&mut app, &ctx, "Armour");
+    click_text(&mut app, &ctx, "Browse");
+    assert!(!frame(&mut app, &ctx).contains("Fixture.esp  (2)"));
+    click_text(&mut app, &ctx, "Browse");
     until(&mut app, "Fixture.esp  (2)");
     click_text(&mut app, &ctx, "Fixture.esp  (2)");
     let screen = until(&mut app, "Fixture Cuirass   Body");

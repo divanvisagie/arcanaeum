@@ -74,6 +74,9 @@ mechanics of adding one.
 | [0058](0058-draw-face-and-body-paint-into-the-skin-texture.md) | Draw face and body paint into the skin's texture | Accepted |
 | [0059](0059-edit-body-paint-in-a-character-tab-and-save-it-as-a-new-save.md) | Edit body paint in a Character tab, and save it as a new save | Accepted |
 | [0060](0060-a-character-comes-from-a-source-a-save-or-a-plugin.md) | A character comes from a source, a save or a plugin | Accepted |
+| [0061](0061-pick-armours-and-characters-in-a-panel-on-the-left.md) | Pick armours and characters in a panel on the left | Accepted |
+| [0062](0062-work-a-characters-stats-out-as-the-game-does.md) | Work a character's stats out as the game does | Accepted |
+| [0063](0063-pick-weapons-in-a-tab-of-their-own.md) | Pick weapons in a tab of their own | Accepted |
 
 ## Decision Relationship
 

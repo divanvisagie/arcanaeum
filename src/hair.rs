@@ -864,7 +864,10 @@ pub(crate) mod tests {
 
         // Hiding writes the patch and switches it on.
         jobs.send(Job::Apply { paths: Box::new(paths.clone()), hidden: vec![zod.key.clone()] }).unwrap();
-        let Reply::Applied(Ok(done)) = next(&replies) else { panic!("expected it applied") };
+        let done = match next(&replies) {
+            Reply::Applied(done) => done.expect("the patch is applied"),
+            _ => panic!("expected it applied"),
+        };
         assert!(done.starts_with("1 hidden"), "{done}");
         let patch = paths.data_dir.join(PATCH_NAME);
         assert_eq!(hidden_by_patch(&patch).unwrap(), std::slice::from_ref(&zod.key));

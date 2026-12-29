@@ -512,7 +512,7 @@ impl App {
                             if let Some(plugin) = std::env::var_os("ARCANAEUM_PICKER") {
                                 self.selection = Selection::Preview;
                                 let filter = std::env::var("ARCANAEUM_PICKER_FILTER").unwrap_or_default();
-                                self.preview.show_picker(&plugin.to_string_lossy(), &filter, paths);
+                                self.preview.show_picker(crate::preview::Pick::Armour, &plugin.to_string_lossy(), &filter, paths);
                             }
                             // `ARCANAEUM_HAIR`: a plugin whose hair the hair picker shows.
                             if let Some(plugin) = std::env::var_os("ARCANAEUM_HAIR") {

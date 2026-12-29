@@ -29,6 +29,7 @@ use skyplug_core::GamePaths;
 
 use crate::character::{Looks, Who};
 use crate::lookedit::{Adjusted, LookEditor, Opened};
+use crate::npcstats::StatsView;
 use crate::paintedit::{Offer, PaintEditor};
 use crate::table::Colours;
 
@@ -63,15 +64,49 @@ enum SideTab {
     Items,
     /// The character: head, hair and paint.
     Character,
+    /// What a plugin's character can do (ADR-0062).
+    Stats,
 }
 
 impl SideTab {
-    const ALL: [SideTab; 2] = [SideTab::Items, SideTab::Character];
+    const ALL: [SideTab; 3] = [SideTab::Items, SideTab::Character, SideTab::Stats];
 
     fn label(self) -> &'static str {
         match self {
             SideTab::Items => "Items",
             SideTab::Character => "Character",
+            SideTab::Stats => "Stats",
+        }
+    }
+}
+
+/// What the panel on the left has to choose from, by its tabs (ADR-0061).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum BrowseTab {
+    /// The armours of a plugin.
+    #[default]
+    Armour,
+    /// The weapons of a plugin (ADR-0063).
+    Weapons,
+    /// The characters of the game and the mods.
+    Npcs,
+}
+
+/// What a picker lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    Armour,
+    Weapons,
+}
+
+impl BrowseTab {
+    const ALL: [BrowseTab; 3] = [BrowseTab::Armour, BrowseTab::Weapons, BrowseTab::Npcs];
+
+    fn label(self) -> &'static str {
+        match self {
+            BrowseTab::Armour => "Armour",
+            BrowseTab::Weapons => "Weapons",
+            BrowseTab::Npcs => "NPCs",
         }
     }
 }
@@ -459,10 +494,10 @@ pub enum Job {
     /// Draw the models loaded with this `id`; dropped if another load has
     /// happened since.
     Render { id: u64, view: ViewParams },
-    /// Read the load order's armours (the catalog the picker lists from).
-    Plugins { paths: Box<GamePaths>, fresh: bool },
-    /// The armours of one plugin; `sex` is whose models are checked for what the game won't draw.
-    Armours { plugin: String, sex: BodySex },
+    /// Read the load order's armours or weapons (the catalog the picker lists from).
+    Plugins { what: Pick, paths: Box<GamePaths>, fresh: bool },
+    /// The armours or weapons of one plugin; `sex` is whose models are checked for what the game won't draw.
+    Armours { what: Pick, plugin: String, sex: BodySex },
     /// A character and what they wear, as the models the load order has for their sex, or for `sex` if the source doesn't say.
     Outfit { who: Who, paths: Box<GamePaths>, sex: BodySex },
     /// The characters the load order has.
@@ -492,13 +527,15 @@ pub struct Dressed {
     pub sex: BodySex,
     /// For a character whose look can be adjusted (ADR-0060).
     pub look: Option<Opened>,
+    pub stats: Option<skyplug_core::npcstats::NpcStats>,
 }
 
-/// One armour as the picker shows it.
+/// One armour, or weapon, as the picker shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArmourRow {
     pub label: String,
     pub editor_id: String,
+    /// The slots; for a weapon what it is and its damage.
     pub slots: String,
     /// The models it's worn as by women and by men, with their texture swaps.
     pub female: Vec<Item>,
@@ -578,9 +615,9 @@ pub enum Reply {
     Image { id: u64, view: ViewParams, image: Rgba },
     /// A file the game would use for something the model needs has changed.
     Changed { id: u64 },
-    /// Plugins with armour records and how many; with what couldn't be read.
-    Plugins { result: Result<PluginList, String> },
-    Armours { plugin: String, result: Result<Vec<ArmourRow>, String> },
+    /// Plugins with records of the kind and how many; with what couldn't be read.
+    Plugins { what: Pick, result: Result<PluginList, String> },
+    Armours { what: Pick, plugin: String, result: Result<Vec<ArmourRow>, String> },
     Outfit { who: Who, result: Result<Dressed, String> },
     Npcs { result: Result<Vec<NpcEntry>, String> },
     Look { who: Who, result: Result<(Head, Vec<String>), String> },
@@ -997,10 +1034,18 @@ impl Worker {
         Ok(loaded)
     }
 
-    fn plugins(&mut self, paths: &GamePaths, fresh: bool) -> Result<PluginList, String> {
+    fn plugins(&mut self, what: Pick, paths: &GamePaths, fresh: bool) -> Result<PluginList, String> {
+        // The weapons are in the catalog the armours were read into.
+        if let (Pick::Weapons, false, Some(catalog)) = (what, fresh, &self.catalog) {
+            return Ok((catalog.plugins_with_weapons(), catalog.problems().to_vec()));
+        }
         self.resolver(paths, fresh)?;
         let catalog = crate::gameapply::armour_catalog(paths).map_err(|e| format!("{e:#}"))?;
-        let result = (catalog.plugins_with_armours(), catalog.problems().to_vec());
+        let list = match what {
+            Pick::Armour => catalog.plugins_with_armours(),
+            Pick::Weapons => catalog.plugins_with_weapons(),
+        };
+        let result = (list, catalog.problems().to_vec());
         self.recipes = Some(Recipes::read(&catalog, self.resolver.as_ref().map(|(_, r, _)| r)));
         self.catalog = Some(catalog);
         Ok(result)
@@ -1066,13 +1111,32 @@ impl Worker {
             .collect())
     }
 
+    fn weapons(&self, plugin: &str) -> Result<Vec<ArmourRow>, String> {
+        let catalog = self.catalog.as_ref().ok_or("the armours haven't been read yet")?;
+        let weapons = catalog.weapons_in(plugin, self.resolver.as_ref().map(|(_, r, _)| r)).map_err(|e| format!("{e:#}"))?;
+        let row = |w: armour::Weapon| {
+            let kind = w.stats.kind.map_or("Weapon", |k| k.label());
+            // Without a model there is nothing to add; the game has such weapons for traps and creatures.
+            let models = if w.model.is_some() { vec![weapon_item(&w, false)] } else { Vec::new() };
+            ArmourRow {
+                label: w.label().to_string(),
+                slots: format!("{kind}, {} damage", w.stats.damage),
+                changes: (!w.plugin.eq_ignore_ascii_case(&w.defined_in)).then(|| w.defined_in.clone()),
+                problems: Vec::new(),
+                editor_id: w.editor_id,
+                female: models.clone(),
+                male: models,
+            }
+        };
+        Ok(weapons.into_iter().map(row).collect())
+    }
+
     /// A character: the models of what they wear, and their head. Reads the armours too if nothing has yet. `sex` is for a source that
     /// doesn't say.
     fn outfit(&mut self, who: &Who, paths: &GamePaths, sex: BodySex) -> Result<Dressed, String> {
-        let source = who.source(paths).map_err(|e| format!("{e:#}"))?;
+        let source = who.source(paths, Some(self.resolver(paths, false)?.0)).map_err(|e| format!("{e:#}"))?;
         let sex = source.sex().unwrap_or(sex);
         let worn = source.outfit().map_err(|e| format!("{e:#}"))?;
-        self.resolver(paths, false)?;
         if self.catalog.is_none() {
             let catalog = crate::gameapply::armour_catalog(paths).map_err(|e| format!("{e:#}"))?;
             self.recipes = Some(Recipes::read(&catalog, self.resolver.as_ref().map(|(_, r, _)| r)));
@@ -1111,13 +1175,7 @@ impl Worker {
         let mut hidden: Vec<String> = Vec::new();
         for w in weapons {
             let left = worn.worn.iter().find(|x| x.key == w.key).is_some_and(|x| x.left);
-            let item = Item {
-                path: w.model.clone().unwrap_or_else(|| w.editor_id.clone()),
-                alts: Vec::new(),
-                slots: 0,
-                name: w.name.clone().filter(|n| !n.is_empty()),
-                origin: Some(Origin::of_weapon(&w, left)),
-            };
+            let item = weapon_item(&w, left);
             // Every kind of weapon has one sheath node, so the off-hand one would sit in the main
             // one's place: it starts hidden, and can be shown. A plugin's character is opened for their looks, so theirs starts hidden too.
             if left || matches!(who, Who::Npc(_)) {
@@ -1147,7 +1205,7 @@ impl Worker {
                 None
             }
         };
-        Ok(Dressed { pieces, hidden, notes, head, sex, look })
+        Ok(Dressed { pieces, hidden, notes, head, sex, look, stats: source.stats() })
     }
 
     /// The head and colours of a character (ADR-0056): the head parts, and the extra parts those bring along, as models with their
@@ -1157,16 +1215,18 @@ impl Worker {
         notes.extend(unread);
         let armours = self.catalog.as_ref().ok_or("the plugins haven't been read yet")?;
         let catalog = HairCatalog::for_game(paths).map_err(|e| format!("{e:#}"))?;
-        let mut keys = face.parts.clone();
+        let mut keys: Vec<(FormKey, Option<PartKind>)> = face.parts.iter().map(|k| (k.clone(), None)).collect();
         let mut parts: Vec<HeadPart> = Vec::new();
         let mut at = 0;
-        // An extra part can have extras of its own, so the list grows as it is read; a part is taken once.
-        while let Some(part) = keys.get(at).cloned() {
+        // An extra part can have extras of its own, so the list grows as it is read; a part is taken once. What a hair
+        // brings along (its hairline, a second layer) is hair too, though its record says "misc": a hood hides it by its slot.
+        while let Some((part, of)) = keys.get(at).cloned() {
             at += 1;
             let Some(part) = catalog.find(&part) else { continue };
+            let kind = of.unwrap_or(part.kind);
             for extra in &part.extras {
-                if !keys.contains(extra) {
-                    keys.push(extra.clone());
+                if !keys.iter().any(|(k, _)| k == extra) {
+                    keys.push((extra.clone(), Some(kind).filter(|k| *k == PartKind::Hair)));
                 }
             }
             if part.model.is_empty() {
@@ -1175,7 +1235,7 @@ impl Worker {
             let own = part.texture_set.as_ref();
             let set = if part.kind == PartKind::Face { face.skin_texture.as_ref().or(own) } else { own };
             let textures = set.and_then(|key| armours.texture_set(key)).map(<[String]>::to_vec).unwrap_or_default();
-            parts.push(HeadPart { path: part.model.clone(), kind: part.kind, textures, files: part.shapes.clone() });
+            parts.push(HeadPart { path: part.model.clone(), kind, textures, files: part.shapes.clone() });
         }
         parts.sort_by_key(|p| p.kind != PartKind::Face);
         let race = skyplug_core::face::race_shape(&face.race).to_string();
@@ -1216,6 +1276,17 @@ fn matches_npc(n: &NpcEntry, needle: &str) -> bool {
     n.name.as_deref().is_some_and(has) || has(&n.editor_id) || has(&n.plugin)
 }
 
+/// A weapon as something to draw and to keep in the list.
+fn weapon_item(w: &armour::Weapon, left: bool) -> Item {
+    Item {
+        path: w.model.clone().unwrap_or_else(|| w.editor_id.clone()),
+        alts: Vec::new(),
+        slots: 0,
+        name: w.name.clone().filter(|n| !n.is_empty()),
+        origin: Some(Origin::of_weapon(w, left)),
+    }
+}
+
 /// The armours and weapons among the pieces, as the records they are; models added as files have none.
 fn worn_of(pieces: &[Piece]) -> Vec<WornItem> {
     let origins = pieces.iter().filter_map(|p| p.female.iter().chain(&p.male).find_map(|i| i.origin.as_ref()));
@@ -1253,8 +1324,8 @@ fn run(jobs: Receiver<Job>, replies: Sender<Reply>, ctx: egui::Context, poll: Du
             let crashed = "this model crashed the reader or the renderer".to_string();
             let on_panic = match &job {
                 Job::Load { id, .. } | Job::Render { id, .. } => Reply::Loaded { id: *id, result: Err(crashed) },
-                Job::Plugins { .. } => Reply::Plugins { result: Err("reading the plugins crashed".into()) },
-                Job::Armours { plugin, .. } => Reply::Armours { plugin: plugin.clone(), result: Err("reading the armours crashed".into()) },
+                Job::Plugins { what, .. } => Reply::Plugins { what: *what, result: Err("reading the plugins crashed".into()) },
+                Job::Armours { what, plugin, .. } => Reply::Armours { what: *what, plugin: plugin.clone(), result: Err("reading the armours crashed".into()) },
                 Job::Outfit { who, .. } => Reply::Outfit { who: who.clone(), result: Err("reading the character crashed".into()) },
                 Job::Npcs { .. } => Reply::Npcs { result: Err("reading the characters crashed".into()) },
                 Job::Look { who, .. } => Reply::Look { who: who.clone(), result: Err("reading the head parts crashed".into()) },
@@ -1283,10 +1354,13 @@ fn run(jobs: Receiver<Job>, replies: Sender<Reply>, ctx: egui::Context, poll: Du
                     let result = paint::save_painted_copy(&save, female, &layers).map_err(|e| format!("{e:#}"));
                     Some(Reply::PaintSaved { save, layers, result })
                 }
-                Job::Plugins { paths, fresh } => Some(Reply::Plugins { result: worker.plugins(&paths, fresh) }),
-                Job::Armours { plugin, sex } => {
-                    let result = worker.armours(&plugin, sex);
-                    Some(Reply::Armours { plugin, result })
+                Job::Plugins { what, paths, fresh } => Some(Reply::Plugins { what, result: worker.plugins(what, &paths, fresh) }),
+                Job::Armours { what, plugin, sex } => {
+                    let result = match what {
+                        Pick::Armour => worker.armours(&plugin, sex),
+                        Pick::Weapons => worker.weapons(&plugin),
+                    };
+                    Some(Reply::Armours { what, plugin, result })
                 }
                 Job::Outfit { who, paths, sex } => {
                     let result = worker.outfit(&who, &paths, sex);
@@ -1343,10 +1417,11 @@ pub struct Preview {
     paints_asked: bool,
     /// The look of a plugin's character, being edited (ADR-0060), whether the worker is making a head of it, and whether it changed since.
     look: Option<LookEditor>,
+    /// What that character can do.
+    stats: Option<StatsView>,
     look_busy: bool,
     look_stale: bool,
     /// The list of the load order's characters, when it is open, and everyone in it once read.
-    npc_open: bool,
     npc_filter: String,
     npcs: Option<Result<Vec<NpcEntry>, String>>,
     npcs_asked: bool,
@@ -1436,8 +1511,11 @@ pub struct Preview {
     picture: Option<egui::TextureHandle>,
     drawn: Option<ViewParams>,
     in_flight: Option<ViewParams>,
-    /// The armour picker, while its window is open.
-    picker: Option<Picker>,
+    /// The panel on the left, which tab it shows, and its pickers of armours and of weapons.
+    browse: bool,
+    browse_tab: BrowseTab,
+    picker: Picker,
+    weapon_picker: Picker,
     /// The window that lists what putting the saved edits in the game as a mod would write (ADR-0044), once worked out.
     install: Option<crate::gameapply::Plan>,
     /// Being worked out on another thread (it reads every plugin of the load order).
@@ -1481,9 +1559,11 @@ const GIZMO_GRAB: f32 = 9.0;
 /// The radius (points) of the Scale tool's middle circle.
 const GIZMO_CENTRE: f32 = 13.0;
 
-/// The armour picker's state: plugins on the left, the chosen one's armours on the right.
+/// The armour picker's state: the plugins, and the chosen one's armours under them.
 #[derive(Default)]
 struct Picker {
+    /// The load order's armours have been asked for.
+    asked: bool,
     /// Plugins with armour records and how many, and what couldn't be read; `None` while reading.
     plugins: Option<Result<PluginList, String>>,
     plugin_filter: String,
@@ -1535,9 +1615,9 @@ impl Preview {
             painter: PaintEditor::default(),
             paints_asked: false,
             look: None,
+            stats: None,
             look_busy: false,
             look_stale: false,
-            npc_open: false,
             npc_filter: String::new(),
             npcs: None,
             npcs_asked: false,
@@ -1592,7 +1672,10 @@ impl Preview {
             picture: None,
             drawn: None,
             in_flight: None,
-            picker: None,
+            browse: true,
+            browse_tab: BrowseTab::default(),
+            picker: Picker::default(),
+            weapon_picker: Picker::default(),
             install: None,
             installing: None,
             hair,
@@ -1682,42 +1765,38 @@ impl Preview {
         Ok(())
     }
 
-    /// The list of the load order's characters to open one from.
-    fn npcs_ui(&mut self, ctx: &egui::Context, paths: &GamePaths) {
-        if !self.npc_open {
-            return;
-        }
+    /// The NPCs tab: the load order's characters; click one to open them.
+    fn npcs_ui(&mut self, ui: &mut egui::Ui, paths: &GamePaths) {
         self.ask_npcs(paths);
-        let mut open = true;
         let mut choose = None;
-        egui::Window::new("Open a Character").id(egui::Id::new("npc-picker")).default_size([560.0, 480.0]).default_pos(ctx.content_rect().center() - egui::vec2(280.0, 240.0)).collapsible(false).open(&mut open).show(ctx, |ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.npc_filter).hint_text("Filter by name, editor ID or plugin").desired_width(f32::INFINITY));
-            ui.add_space(4.0);
-            match &self.npcs {
-                None => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.weak("Reading the load order…");
-                    });
-                }
-                Some(Err(e)) => drop(ui.colored_label(ui.visuals().error_fg_color, e)),
-                Some(Ok(all)) => {
-                    let needle = self.npc_filter.to_lowercase();
-                    // Last loaded first, as in the armour picker: the mods are what's being looked for.
-                    let rows: Vec<_> = all.iter().rev().filter(|n| matches_npc(n, &needle)).collect();
-                    let height = ui.spacing().interact_size.y;
-                    egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, height, rows.len(), |ui, range| {
-                        for n in &rows[range] {
-                            let label = format!("{}   {}   {}", n.name.as_deref().unwrap_or("(no name)"), n.editor_id, n.plugin);
-                            if ui.add(egui::Button::selectable(false, label).truncate()).clicked() {
-                                choose = Some(n.key.clone());
-                            }
-                        }
-                    });
-                }
+        ui.add(egui::TextEdit::singleline(&mut self.npc_filter).hint_text("Filter by name, editor ID or plugin").desired_width(f32::INFINITY));
+        ui.add_space(4.0);
+        match &self.npcs {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak("Reading the load order…");
+                });
             }
-        });
-        self.npc_open = open;
+            Some(Err(e)) => drop(ui.colored_label(ui.visuals().error_fg_color, e)),
+            Some(Ok(all)) => {
+                let needle = self.npc_filter.to_lowercase();
+                // Last loaded first, as in the armour picker: the mods are what's being looked for.
+                let rows: Vec<_> = all.iter().rev().filter(|n| matches_npc(n, &needle)).collect();
+                ui.weak(format!("{} of {}", rows.len(), all.len()));
+                let open = self.look.as_ref().map(|l| &l.key);
+                let height = ui.spacing().interact_size.y;
+                egui::ScrollArea::vertical().id_salt("npc-list").auto_shrink(false).show_rows(ui, height, rows.len(), |ui, range| {
+                    for n in &rows[range] {
+                        let name = n.name.as_deref().unwrap_or("(no name)");
+                        let row = ui.add(egui::Button::selectable(open == Some(&n.key), format!("{name}   {}", n.editor_id)).truncate());
+                        if row.on_hover_text(format!("{name}\n{}\n{}", n.editor_id, n.plugin)).clicked() {
+                            choose = Some(n.key.clone());
+                        }
+                    }
+                });
+            }
+        }
         if let Some(key) = choose {
             self.show_npc(key, paths);
         }
@@ -1828,7 +1907,8 @@ impl Preview {
                 })),
             },
             "look": self.look.as_ref().map(|l| l.describe(worn_of(&self.items), self.painter.layers())),
-            "picker": { "open": self.picker.is_some(), "ready": self.picker_ready() },
+            "browse": if self.browse { Some(self.browse_tab.label().to_lowercase()) } else { None },
+            "picker": { "open": self.browse && self.browse_tab != BrowseTab::Npcs, "ready": self.picker_ready() },
             "cut": { "selected": crate::meshedit::count(&self.cut_sel), "front_only": self.cut_front, "removed": self.sculpt_scene().map(|scene| self.sculpt.removed_by_group(&scene).values().sum::<usize>()).unwrap_or(0) },
             "items": items,
             "notices": self.notices,
@@ -1866,7 +1946,7 @@ impl Preview {
         self.painter = PaintEditor::default();
         self.paints_asked = false;
         self.look = None;
-        self.npc_open = false;
+        self.stats = None;
         self.npcs = None;
         self.npcs_asked = false;
         self.stale = false;
@@ -1880,7 +1960,8 @@ impl Preview {
         self.in_flight = None;
         self.camera = Camera::default();
         self.pan = [0.0, 0.0];
-        self.picker = None;
+        self.picker = Picker::default();
+        self.weapon_picker = Picker::default();
         self.dressing = None;
         self.notices.clear();
     }
@@ -1908,6 +1989,7 @@ impl Preview {
         self.clothes = true;
         self.painter.close();
         self.look = None;
+        self.stats = None;
         self.body = body;
         self.load(paths, false);
     }
@@ -1938,8 +2020,10 @@ impl Preview {
     /// Show a plugin's character as the load order has them, with what was adjusted here (ADR-0060).
     pub fn show_npc(&mut self, key: FormKey, paths: &GamePaths) {
         self.open_character(Who::Npc(key), self.sex, paths);
-        self.tab = SideTab::Character;
-        self.npc_open = false;
+        // Going through characters by their stats stays on them.
+        if self.tab != SideTab::Stats {
+            self.tab = SideTab::Character;
+        }
     }
 
     /// Empty the list and have the worker read a character into it.
@@ -1952,6 +2036,7 @@ impl Preview {
         self.clothes = true;
         self.painter.close();
         self.look = None;
+        self.stats = None;
         self.beast = false;
         self.sex = sex;
         self.notices.clear();
@@ -1978,31 +2063,52 @@ impl Preview {
         if !self.items.is_empty() {
             self.load(paths, true);
         }
-        if self.picker.is_some() {
-            self.open_picker(paths, true);
+        for what in [Pick::Armour, Pick::Weapons] {
+            if self.picker_of(what).asked {
+                self.open_picker(what, paths, true);
+            }
         }
     }
 
-    /// Screenshot mode: the picker open on `plugin`.
-    pub fn show_picker(&mut self, plugin: &str, filter: &str, paths: &GamePaths) {
-        self.picker = Some(Picker { chosen: Some(plugin.to_string()), armour_filter: filter.to_string(), ..Picker::default() });
-        self.open_picker(paths, false);
+    fn picker_of(&mut self, what: Pick) -> &mut Picker {
+        match what {
+            Pick::Armour => &mut self.picker,
+            Pick::Weapons => &mut self.weapon_picker,
+        }
+    }
+
+    /// What the tab shown picks: weapons on theirs, armours on any other.
+    fn picking(&self) -> Pick {
+        if self.browse_tab == BrowseTab::Weapons { Pick::Weapons } else { Pick::Armour }
+    }
+
+    /// The left panel's Armour or Weapons tab, on `plugin`.
+    pub fn show_picker(&mut self, what: Pick, plugin: &str, filter: &str, paths: &GamePaths) {
+        let tab = match what {
+            Pick::Armour => BrowseTab::Armour,
+            Pick::Weapons => BrowseTab::Weapons,
+        };
+        (self.browse, self.browse_tab) = (true, tab);
+        *self.picker_of(what) = Picker { chosen: Some(plugin.to_string()), armour_filter: filter.to_string(), ..Picker::default() };
+        self.open_picker(what, paths, false);
     }
 
     /// The picker is open and has read the armours of the plugin chosen in it.
     pub fn picker_ready(&self) -> bool {
-        self.picker.as_ref().is_some_and(|p| matches!(p.armours, Some(Ok(_))))
+        let picker = if self.picking() == Pick::Weapons { &self.weapon_picker } else { &self.picker };
+        matches!(picker.armours, Some(Ok(_)))
     }
 
-    /// Open the armour picker and read the load order's armours.
-    fn open_picker(&mut self, paths: &GamePaths, fresh: bool) {
-        let picker = self.picker.get_or_insert_with(Picker::default);
+    /// Have the worker read the load order's armours or weapons for their picker.
+    fn open_picker(&mut self, what: Pick, paths: &GamePaths, fresh: bool) {
+        let picker = self.picker_of(what);
+        picker.asked = true;
         picker.plugins = None;
         picker.armours = None;
         let chosen = picker.chosen.clone();
-        let _ = self.jobs.send(Job::Plugins { paths: Box::new(paths.clone()), fresh });
+        let _ = self.jobs.send(Job::Plugins { what, paths: Box::new(paths.clone()), fresh });
         if let Some(plugin) = chosen {
-            let _ = self.jobs.send(Job::Armours { plugin, sex: self.sex });
+            let _ = self.jobs.send(Job::Armours { what, plugin, sex: self.sex });
         }
     }
 
@@ -2016,6 +2122,17 @@ impl Preview {
         }
         if self.items.len() != before {
             self.load(paths, false);
+        }
+    }
+
+    /// Make a weapon about to be added the one seen in its place: the game sheathes one weapon of a kind there, and two are drawn
+    /// through each other. The others stay in the list, hidden.
+    fn show_weapon(&mut self, added: &[Piece]) {
+        let node = |i: &Item| i.origin.as_ref().and_then(|o| o.weapon.as_ref()).and_then(|w| w.kind).and_then(|k| k.sheath_node());
+        for new in added.iter().filter_map(|p| p.female.first()) {
+            let same: Vec<String> = self.items.iter().filter_map(|p| p.female.first()).filter(|i| node(i).is_some() && node(i) == node(new)).map(|i| i.path.clone()).collect();
+            self.hidden.extend(same);
+            self.hidden.remove(&new.path);
         }
     }
 
@@ -2039,6 +2156,7 @@ impl Preview {
         self.clothes = true;
         self.painter.close();
         self.look = None;
+        self.stats = None;
         self.load(paths, false);
     }
 
@@ -2128,8 +2246,9 @@ impl Preview {
                     self.in_flight = None;
                 }
                 Reply::Changed { id } if id == self.id && !self.loading => self.load(paths, false),
-                Reply::Plugins { result } => {
-                    if let Some(picker) = &mut self.picker {
+                Reply::Plugins { what, result } => {
+                    let picker = self.picker_of(what);
+                    if picker.asked {
                         picker.plugins = Some(result);
                     }
                 }
@@ -2138,6 +2257,7 @@ impl Preview {
                     match result {
                         Ok(dressed) => {
                             self.sex = dressed.sex;
+                            self.stats = dressed.stats.map(StatsView::new);
                             if let (Who::Npc(key), Some(opened)) = (&who, dressed.look) {
                                 self.beast = crate::character::is_beast_race(&opened.now.face.race);
                                 if self.beast {
@@ -2200,8 +2320,9 @@ impl Preview {
                         self.notices.push(format!("Couldn't read the effects and items to search: {e}"));
                     }
                 },
-                Reply::Armours { plugin, result } => {
-                    if let Some(picker) = self.picker.as_mut().filter(|p| p.chosen.as_deref() == Some(plugin.as_str())) {
+                Reply::Armours { what, plugin, result } => {
+                    let picker = self.picker_of(what);
+                    if picker.chosen.as_deref() == Some(plugin.as_str()) {
                         picker.armours = Some(result);
                     }
                 }
@@ -2245,8 +2366,6 @@ impl Preview {
             self.add(&game_path(&paths.data_dir, file), paths);
         }
 
-        self.picker_ui(ui.ctx(), paths, colours);
-        self.npcs_ui(ui.ctx(), paths);
         self.install_ui(ui.ctx(), paths);
         // Whichever way the group window was opened (a new group, or Change on a saved one), it can search the whole game.
         if self.group_draft.is_some() {
@@ -2285,8 +2404,8 @@ impl Preview {
                     self.add(&game_path(&paths.data_dir, &file), paths);
                 }
             }
-            if ui.button("From a Plugin…").on_hover_text("Pick armours from a plugin's records").clicked() {
-                self.open_picker(paths, false);
+            if ui.selectable_label(self.browse, "Browse").on_hover_text("Show the panel on the left, to pick armours from a plugin and open the characters of the game and the mods").clicked() {
+                self.browse = !self.browse;
             }
         });
         // The view switches on their own row, which wraps when the window is narrow.
@@ -2464,12 +2583,15 @@ impl Preview {
         if changed_body || changed_sex {
             self.load(paths, false);
         }
-        if changed_sex && self.picker.is_some() {
+        if changed_sex && self.picker.asked {
             // The picker's slot checks are for one body.
-            self.open_picker(paths, false);
+            self.open_picker(Pick::Armour, paths, false);
         }
         ui.separator();
 
+        if self.browse {
+            egui::Panel::left("preview-browse").default_size(300.0).min_size(180.0).resizable(true).show(ui, |ui| self.browse_ui(ui, paths, colours));
+        }
         if self.dressing.is_some() {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -2496,6 +2618,10 @@ impl Preview {
                     if self.stale && !self.loading {
                         ui.ctx().request_repaint();
                     }
+                    return;
+                }
+                if self.tab == SideTab::Stats {
+                    self.stats_ui(ui);
                     return;
                 }
                 // Three areas with a bar between each to drag: the list, the details, the textures.
@@ -2526,12 +2652,25 @@ impl Preview {
         if self.items.is_empty() {
             if self.notices.is_empty() {
                 ui.add_space(8.0);
+                ui.weak("Pick an armour or a character on the left.");
                 ui.weak("Type a model's path inside the game's files, or drop .nif files here.");
                 ui.weak("Add the pieces of an outfit one after another to see them together.");
             }
             return;
         }
         self.picture_ui(ui);
+    }
+
+    /// The Stats tab (ADR-0062).
+    fn stats_ui(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        match (&mut self.stats, &self.look) {
+            (Some(stats), Some(look)) => {
+                ui.heading(&look.name);
+                stats.ui(ui);
+            }
+            _ => drop(ui.add(egui::Label::new(egui::RichText::new("Choose a character on the NPCs tab on the left to see their level, skills, spells and perks.").weak()).wrap())),
+        }
     }
 
     /// The Character tab (ADR-0059): what is drawn of the save's character, the hair picker, and the body paint.
@@ -2561,9 +2700,6 @@ impl Preview {
             if ui.button("Hair…").on_hover_text("Choose which hairs the character creation screen offers").clicked() {
                 self.hair.open(paths);
             }
-            if ui.button("Open NPC…").on_hover_text("Show a character of the game or a mod, and adjust how they look").clicked() {
-                self.npc_open = true;
-            }
         });
         ui.separator();
         if !drawn {
@@ -2572,7 +2708,7 @@ impl Preview {
             } else if self.beast && !self.items.is_empty() {
                 "Argonians and Khajiit aren't drawn with their own skin, so their paint can't be changed here."
             } else {
-                "To change a character's body paint, open one of their saves on the Characters tab and choose Preview Character. Open NPC… shows someone else."
+                "To change a character's body paint, open one of their saves on the Characters tab and choose Preview Character. The NPCs tab on the left shows someone else."
             };
             ui.add(egui::Label::new(egui::RichText::new(why).weak()).wrap());
             return;
@@ -2602,125 +2738,139 @@ impl Preview {
         }
     }
 
-    /// The armour picker: plugins on the left; click an armour on the right to add its models,
+    /// The panel on the left (ADR-0061): the armours of a plugin, or the characters.
+    fn browse_ui(&mut self, ui: &mut egui::Ui, paths: &GamePaths, colours: &Colours) {
+        let titles = BrowseTab::ALL.map(BrowseTab::label);
+        let bar = patina::pane_tabs::PaneTabs::new(&titles, self.browse_tab as usize).id_salt("preview-browse").closable(false).show(ui);
+        if let Some(patina::pane_tabs::PaneTabAction::Show(i)) = bar.action {
+            self.browse_tab = BrowseTab::ALL[i];
+        }
+        ui.add_space(6.0);
+        match self.browse_tab {
+            BrowseTab::Armour => self.picker_ui(Pick::Armour, ui, paths, colours),
+            BrowseTab::Weapons => self.picker_ui(Pick::Weapons, ui, paths, colours),
+            BrowseTab::Npcs => self.npcs_ui(ui, paths),
+        }
+    }
+
+    /// The Armour and Weapons tabs: the plugins, and under them what the chosen one has; click one to add its models,
     /// click it again to take them away.
-    fn picker_ui(&mut self, ctx: &egui::Context, paths: &GamePaths, colours: &Colours) {
-        let Some(mut picker) = self.picker.take() else { return };
-        let mut open = true;
+    fn picker_ui(&mut self, what: Pick, ui: &mut egui::Ui, paths: &GamePaths, colours: &Colours) {
+        if !self.picker_of(what).asked {
+            self.open_picker(what, paths, false);
+        }
+        let mut picker = std::mem::take(self.picker_of(what));
         let mut choose = None;
         let mut add: Vec<Piece> = Vec::new();
         let mut remove: Vec<Piece> = Vec::new();
-        egui::Window::new("Add Armour from a Plugin")
-            .id(egui::Id::new("armour-picker"))
-            .default_size([760.0, 520.0])
-            .default_pos(ctx.content_rect().center() - egui::vec2(380.0, 260.0))
-            .collapsible(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                egui::Panel::left("picker-plugins").default_size(250.0).resizable(true).show(ui, |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut picker.plugin_filter).hint_text("Filter plugins"));
-                    ui.add_space(4.0);
-                    match &picker.plugins {
-                        None => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.weak("Reading the load order…");
-                            });
+        let whole = ui.available_height();
+        egui::Panel::top(egui::Id::new(("picker-plugins", what as u8))).frame(egui::Frame::NONE).resizable(true).default_size(whole * 0.4).min_size(90.0).max_size((whole - 120.0).max(90.0)).show(ui, |ui| {
+            // A panel keeps the height of what is in it, and while the plugins are read that is one line.
+            ui.set_min_height(ui.available_height());
+            ui.add(egui::TextEdit::singleline(&mut picker.plugin_filter).hint_text("Filter plugins").desired_width(f32::INFINITY));
+            ui.add_space(4.0);
+            match &picker.plugins {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak("Reading the load order…");
+                    });
+                }
+                Some(Err(e)) => {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+                Some(Ok((plugins, problems))) => {
+                    let needle = picker.plugin_filter.to_lowercase();
+                    egui::ScrollArea::vertical().id_salt(("picker-plugin-list", what as u8)).auto_shrink(false).show(ui, |ui| {
+                        // Last loaded first: the mods are what's being looked for, not the base game.
+                        for (name, n) in plugins.iter().rev().filter(|(name, _)| name.to_lowercase().contains(&needle)) {
+                            let on = picker.chosen.as_deref() == Some(name.as_str());
+                            let row = ui.add(egui::Button::selectable(on, format!("{name}  ({n})")).truncate());
+                            if row.clicked() && !on {
+                                choose = Some(name.clone());
+                            }
                         }
-                        Some(Err(e)) => {
-                            ui.colored_label(ui.visuals().error_fg_color, e);
+                        for p in problems {
+                            ui.weak(p);
                         }
-                        Some(Ok((plugins, problems))) => {
-                            let needle = picker.plugin_filter.to_lowercase();
-                            egui::ScrollArea::vertical().id_salt("picker-plugin-list").auto_shrink(false).show(ui, |ui| {
-                                // Last loaded first: the mods are what's being looked for, not the base game.
-                                for (name, n) in plugins.iter().rev().filter(|(name, _)| name.to_lowercase().contains(&needle)) {
-                                    let on = picker.chosen.as_deref() == Some(name.as_str());
-                                    let row = ui.add(egui::Button::selectable(on, format!("{name}  ({n})")).truncate());
-                                    if row.clicked() && !on {
-                                        choose = Some(name.clone());
-                                    }
-                                }
-                                for p in problems {
-                                    ui.weak(p);
-                                }
-                            });
+                    });
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.add(egui::TextEdit::singleline(&mut picker.armour_filter).hint_text(if what == Pick::Weapons { "Filter weapons by name or type" } else { "Filter armours by name" }).desired_width(f32::INFINITY));
+        ui.add_space(4.0);
+        match (&picker.chosen, &picker.armours) {
+            (None, _) => {
+                ui.weak("Choose a plugin.");
+            }
+            (Some(_), None) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak("Reading…");
+                });
+            }
+            (Some(_), Some(Err(e))) => {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+            (Some(plugin), Some(Ok(rows))) => {
+                let needle = picker.armour_filter.to_lowercase();
+                let shown: Vec<&ArmourRow> = rows
+                    .iter()
+                    .filter(|r| r.label.to_lowercase().contains(&needle) || r.editor_id.to_lowercase().contains(&needle) || what == Pick::Weapons && r.slots.to_lowercase().contains(&needle))
+                    .collect();
+                ui.horizontal(|ui| {
+                    ui.weak(format!("{} of {} in {plugin}", shown.len(), rows.len()));
+                    let all: Vec<Piece> = shown.iter().filter(|r| !r.models(self.sex).is_empty()).map(|r| r.piece()).collect();
+                    if what == Pick::Armour && ui.button("Add All Shown").on_hover_text("Add every armour listed, for a whole outfit").clicked() {
+                        add = all;
+                    }
+                });
+                egui::ScrollArea::vertical().id_salt(("picker-armour-list", what as u8)).auto_shrink(false).show(ui, |ui| {
+                    for r in shown {
+                        let models = r.models(self.sex);
+                        let in_use = !models.is_empty() && self.items.contains(&r.piece());
+                        let mut text = r.label.clone();
+                        if !r.slots.is_empty() {
+                            text.push_str(&format!("   {}", r.slots));
+                        }
+                        if let Some(base) = &r.changes {
+                            text.push_str(&format!("   changes {base}"));
+                        }
+                        if models.is_empty() {
+                            text.push_str("   no models");
+                        }
+                        let broken = !r.problems.is_empty();
+                        if broken {
+                            text.push_str("   SLOT MISMATCH");
+                        }
+                        let label = if broken { egui::RichText::new(text).color(colours.missing) } else { egui::RichText::new(text) };
+                        let paths_text: Vec<&str> = models.iter().map(|m| m.path.as_str()).collect();
+                        let mut hover = format!("{}\n{}", r.editor_id, paths_text.join("\n"));
+                        if models.iter().any(|m| !m.alts.is_empty()) {
+                            hover.push_str("\n(wears alternate textures)");
+                        }
+                        if broken {
+                            hover.push_str(&format!("\n\n{}", r.problems.join("\n")));
+                        }
+                        let row = ui
+                            .add_enabled(!models.is_empty(), egui::Button::selectable(in_use, label).truncate())
+                            .on_hover_text(hover);
+                        if row.clicked() {
+                            if in_use { remove = vec![r.piece()] } else { add = vec![r.piece()] }
                         }
                     }
                 });
-                ui.add(egui::TextEdit::singleline(&mut picker.armour_filter).hint_text("Filter armours by name"));
-                ui.add_space(4.0);
-                match (&picker.chosen, &picker.armours) {
-                    (None, _) => {
-                        ui.weak("Choose a plugin.");
-                    }
-                    (Some(_), None) => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.weak("Reading…");
-                        });
-                    }
-                    (Some(_), Some(Err(e))) => {
-                        ui.colored_label(ui.visuals().error_fg_color, e);
-                    }
-                    (Some(plugin), Some(Ok(rows))) => {
-                        let needle = picker.armour_filter.to_lowercase();
-                        let shown: Vec<&ArmourRow> = rows
-                            .iter()
-                            .filter(|r| r.label.to_lowercase().contains(&needle) || r.editor_id.to_lowercase().contains(&needle))
-                            .collect();
-                        ui.horizontal(|ui| {
-                            ui.weak(format!("{} of {} in {plugin}", shown.len(), rows.len()));
-                            let all: Vec<Piece> = shown.iter().filter(|r| !r.models(self.sex).is_empty()).map(|r| r.piece()).collect();
-                            if ui.button("Add All Shown").on_hover_text("Add every armour listed, for a whole outfit").clicked() {
-                                add = all;
-                            }
-                        });
-                        egui::ScrollArea::vertical().id_salt("picker-armour-list").auto_shrink(false).show(ui, |ui| {
-                            for r in shown {
-                                let models = r.models(self.sex);
-                                let in_use = !models.is_empty() && self.items.contains(&r.piece());
-                                let mut text = r.label.clone();
-                                if !r.slots.is_empty() {
-                                    text.push_str(&format!("   {}", r.slots));
-                                }
-                                if let Some(base) = &r.changes {
-                                    text.push_str(&format!("   changes {base}"));
-                                }
-                                if models.is_empty() {
-                                    text.push_str("   no models");
-                                }
-                                let broken = !r.problems.is_empty();
-                                if broken {
-                                    text.push_str("   SLOT MISMATCH");
-                                }
-                                let label = if broken { egui::RichText::new(text).color(colours.missing) } else { egui::RichText::new(text) };
-                                let paths_text: Vec<&str> = models.iter().map(|m| m.path.as_str()).collect();
-                                let mut hover = format!("{}\n{}", r.editor_id, paths_text.join("\n"));
-                                if models.iter().any(|m| !m.alts.is_empty()) {
-                                    hover.push_str("\n(wears alternate textures)");
-                                }
-                                if broken {
-                                    hover.push_str(&format!("\n\n{}", r.problems.join("\n")));
-                                }
-                                let row = ui
-                                    .add_enabled(!models.is_empty(), egui::Button::selectable(in_use, label).truncate())
-                                    .on_hover_text(hover);
-                                if row.clicked() {
-                                    if in_use { remove = vec![r.piece()] } else { add = vec![r.piece()] }
-                                }
-                            }
-                        });
-                    }
-                }
-            });
+            }
+        }
         if let Some(name) = choose {
             picker.chosen = Some(name.clone());
             picker.armours = None;
-            let _ = self.jobs.send(Job::Armours { plugin: name, sex: self.sex });
+            let _ = self.jobs.send(Job::Armours { what, plugin: name, sex: self.sex });
         }
-        if open {
-            self.picker = Some(picker);
+        *self.picker_of(what) = picker;
+        if what == Pick::Weapons {
+            self.show_weapon(&add);
         }
         self.add_all(&add, paths);
         self.remove_all(&remove, paths);
@@ -3997,25 +4147,30 @@ impl Preview {
                 Ok(json!({ "ok": true, "groups": self.groups.len() }))
             }
             "picker" => {
-                // Open the "Add Armour from a Plugin" window on a plugin, as the button does; `filter=` fills its filter box.
+                // Show the left panel's Armour tab (Weapons with `what=weapons`) on a plugin; `filter=` fills its filter box, `close=true` hides the panel.
                 if flag("close") == Some(true) {
-                    self.picker = None;
+                    self.browse = false;
                     return Ok(json!({ "ok": true, "open": false }));
                 }
                 let plugin = text("plugin").ok_or("picker needs plugin=NAME.esp (or close=true)")?;
-                self.show_picker(plugin, text("filter").unwrap_or(""), paths);
+                let what = if text("what").is_some_and(|w| w.eq_ignore_ascii_case("weapons")) { Pick::Weapons } else { Pick::Armour };
+                self.show_picker(what, plugin, text("filter").unwrap_or(""), paths);
                 Ok(json!({ "ok": true, "plugin": plugin }))
             }
             "pick" => {
-                // Click an armour in the open picker, by its editor ID (or its name): it is added to the list, as a click on its row does.
-                let want = text("armour").ok_or("pick needs armour=EDITOR_ID_OR_NAME")?.to_lowercase();
-                let Some(Ok(rows)) = self.picker.as_ref().and_then(|p| p.armours.as_ref()) else { return Err("the picker is not open on a plugin, or has not read its armours yet (see state.preview.picker)".into()) };
-                let row = rows.iter().find(|r| r.editor_id.to_lowercase() == want).or_else(|| rows.iter().find(|r| r.label.to_lowercase() == want)).ok_or_else(|| format!("no armour {want:?} in that plugin"))?;
+                // Click an armour, or a weapon, in the open picker, by its editor ID (or its name): it is added to the list, as a click on its row does.
+                let want = text("armour").or_else(|| text("weapon")).ok_or("pick needs armour=EDITOR_ID_OR_NAME, or weapon=")?.to_lowercase();
+                let what = self.picking();
+                let Some(Ok(rows)) = self.picker_of(what).armours.clone() else { return Err("the picker is not open on a plugin, or has not read its armours yet (see state.preview.picker)".into()) };
+                let row = rows.iter().find(|r| r.editor_id.to_lowercase() == want).or_else(|| rows.iter().find(|r| r.label.to_lowercase() == want)).ok_or_else(|| format!("no {want:?} in that plugin"))?;
                 if row.models(self.sex).is_empty() {
-                    return Err("that armour has no models".into());
+                    return Err("that has no models".into());
                 }
-                let piece = row.piece();
-                self.add_all(&[piece], paths);
+                let piece = [row.piece()];
+                if what == Pick::Weapons {
+                    self.show_weapon(&piece);
+                }
+                self.add_all(&piece, paths);
                 Ok(json!({ "ok": true, "items": self.items.len() }))
             }
             "select" => {
@@ -4304,7 +4459,11 @@ impl Preview {
                 Ok(json!({ "ok": true, "selected": crate::meshedit::count(&self.cut_sel), "cut": cut }))
             }
             "tab" => {
-                let name = text("name").ok_or("tab needs name=items|character")?;
+                let name = text("name").ok_or("tab needs name=items|character|stats|armour|weapons|npcs")?;
+                if let Some(tab) = BrowseTab::ALL.into_iter().find(|t| t.label().eq_ignore_ascii_case(name)) {
+                    (self.browse, self.browse_tab) = (true, tab);
+                    return Ok(json!({ "ok": true, "tab": tab.label().to_lowercase() }));
+                }
                 self.tab = SideTab::ALL.into_iter().find(|t| t.label().eq_ignore_ascii_case(name)).ok_or_else(|| format!("no tab {name:?}"))?;
                 Ok(json!({ "ok": true, "tab": self.tab.label().to_lowercase() }))
             }
@@ -4333,6 +4492,14 @@ impl Preview {
                 Ok(json!({ "ok": true, "name": pick.name, "editor_id": pick.editor_id, "plugin": pick.plugin }))
             }
             // The look of the open character: see LookEditor::remote; save=true, revert=true and reset=true as the buttons do.
+            // What the character shown can do, at level=N.
+            "stats" => {
+                let stats = self.stats.as_mut().ok_or("no plugin's character is open: open_npc first")?;
+                if let Some(level) = args.get("level").and_then(|v| v.as_f64()) {
+                    stats.set_level(level as u16);
+                }
+                Ok(json!({ "ok": true, "stats": stats.describe() }))
+            }
             "look" => {
                 let mut asked = self.look.as_mut().ok_or("no plugin's character is open: open_npc first")?.remote(args)?;
                 (asked.save, asked.revert, asked.reset) = (flag("save") == Some(true), flag("revert") == Some(true), flag("reset") == Some(true));
@@ -5451,9 +5618,9 @@ pub(crate) mod tests {
     fn a_variant_draws_with_its_own_textures() {
         let paths = fixture_install("preview_variant");
         let (jobs, replies) = start(10_000);
-        jobs.send(Job::Plugins { paths: Box::new(paths.clone()), fresh: false }).unwrap();
+        jobs.send(Job::Plugins { what: Pick::Armour, paths: Box::new(paths.clone()), fresh: false }).unwrap();
         let _ = next(&replies);
-        jobs.send(Job::Armours { plugin: "Fixture.esp".into(), sex: BodySex::Female }).unwrap();
+        jobs.send(Job::Armours { what: Pick::Armour, plugin: "Fixture.esp".into(), sex: BodySex::Female }).unwrap();
         let Reply::Armours { result: Ok(rows), .. } = next(&replies) else { panic!() };
         let centre = |item: Item, id: u64| {
             let request = Request { items: vec![item], body: false, pose: false, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false };
@@ -5749,17 +5916,17 @@ pub(crate) mod tests {
         let paths = fixture_install("preview_armours");
         let (jobs, replies) = start(10_000);
         // Asked before the catalog is read: an error, not a hang or a crash.
-        jobs.send(Job::Armours { plugin: "Fixture.esp".into(), sex: BodySex::Female }).unwrap();
+        jobs.send(Job::Armours { what: Pick::Armour, plugin: "Fixture.esp".into(), sex: BodySex::Female }).unwrap();
         let Reply::Armours { result: Err(e), .. } = next(&replies) else { panic!() };
         assert!(e.contains("haven't been read"), "{e}");
 
-        jobs.send(Job::Plugins { paths: Box::new(paths.clone()), fresh: false }).unwrap();
-        let Reply::Plugins { result: Ok((plugins, problems)) } = next(&replies) else { panic!() };
+        jobs.send(Job::Plugins { what: Pick::Armour, paths: Box::new(paths.clone()), fresh: false }).unwrap();
+        let Reply::Plugins { result: Ok((plugins, problems)), .. } = next(&replies) else { panic!() };
         assert_eq!(plugins, [("Fixture.esp".to_string(), 2)]);
         assert!(problems.is_empty(), "{problems:?}");
 
-        jobs.send(Job::Armours { plugin: "Fixture.esp".into(), sex: BodySex::Female }).unwrap();
-        let Reply::Armours { plugin, result: Ok(rows) } = next(&replies) else { panic!() };
+        jobs.send(Job::Armours { what: Pick::Armour, plugin: "Fixture.esp".into(), sex: BodySex::Female }).unwrap();
+        let Reply::Armours { plugin, result: Ok(rows), .. } = next(&replies) else { panic!() };
         assert_eq!(plugin, "Fixture.esp");
         assert_eq!(rows.len(), 2);
         let origin = Origin { editor_id: "FixtureCuirass".into(), plugin: "Fixture.esp".into(), defined_in: "Fixture.esp".into(), form_id: 0x801, stats: armour::ArmourStats { kind: Some(armour::ArmourKind::Heavy), ..Default::default() }, survival: false, weapon: None, left_hand: false, recipe: None, tempering: None };
@@ -5782,7 +5949,7 @@ pub(crate) mod tests {
         assert_eq!(rows[1].female[0].alts[0].shape, "Quad");
         assert_eq!(rows[1].female[0].alts[0].textures[0], "textures/fixture/blue.dds");
         assert_ne!(rows[0].female[0], rows[1].female[0]);
-        jobs.send(Job::Armours { plugin: "Nope.esp".into(), sex: BodySex::Female }).unwrap();
+        jobs.send(Job::Armours { what: Pick::Armour, plugin: "Nope.esp".into(), sex: BodySex::Female }).unwrap();
         let Reply::Armours { result: Err(e), .. } = next(&replies) else { panic!() };
         assert!(e.contains("isn't in the load order"), "{e}");
     }
@@ -5793,7 +5960,7 @@ pub(crate) mod tests {
         let req = || Request { items: vec![], body: false, pose: true, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false };
         let load = |id| Job::Load { id, paths: Box::new(paths.clone()), request: req(), fresh: false };
         let render = |id, az| Job::Render { id, view: view(az) };
-        let armours = || Job::Armours { plugin: "A.esp".into(), sex: BodySex::Female };
+        let armours = || Job::Armours { what: Pick::Armour, plugin: "A.esp".into(), sex: BodySex::Female };
         let out = coalesce(vec![render(1, 1.0), load(2), render(2, 2.0), armours(), render(2, 3.0), load(3)]);
         let shape: Vec<_> = out
             .iter()
@@ -6742,6 +6909,8 @@ pub(crate) mod tests {
         };
         let button = |at, pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
 
+        // The two side panels have their sizes after the first frame.
+        frame(&mut preview, Vec::new());
         // On the name of the second row (the rows are in order of slot, and these have none).
         let at = text_at(&frame(&mut preview, Vec::new()), "Fixture Boots").expect("the row is drawn");
         let moved = frame(&mut preview, vec![egui::Event::PointerMoved(at)]);
@@ -6843,6 +7012,50 @@ pub(crate) mod tests {
             left_hand: false,
         };
         Item { name: Some("Iron Dagger".into()), origin: Some(origin), ..Item::from("meshes/weapons/iron/irondagger.nif") }
+    }
+
+    #[test]
+    fn a_weapon_added_is_seen_and_the_others_kept_in_its_place_are_hidden() {
+        let ctx = egui::Context::default();
+        let mut preview = Preview::start(&ctx);
+        let of = |file: &str, kind| {
+            let mut i = Item { path: file.into(), ..dagger() };
+            i.origin.as_mut().unwrap().weapon.as_mut().unwrap().kind = Some(kind);
+            Piece::file(i)
+        };
+        use armour::WeaponKind::{Bow, Crossbow, OneHandDagger};
+        preview.items = vec![of("bow.nif", Bow), of("dagger.nif", OneHandDagger), Piece::file("cuirass.nif".into())];
+        let crossbow = [of("crossbow.nif", Crossbow)];
+        preview.hidden.insert("crossbow.nif".into());
+        preview.show_weapon(&crossbow);
+        assert_eq!(preview.hidden.iter().collect::<Vec<_>>(), ["bow.nif"], "a crossbow goes where a bow does; the dagger is elsewhere");
+    }
+
+    #[test]
+    fn the_weapons_of_a_plugin_are_listed_and_picked_ones_go_in_the_list() {
+        let paths = fixture_install("preview_weapons");
+        // A plugin with a bow, and a trap's weapon that has no model.
+        let sub = |kind: &[u8; 4], data: &[u8]| [&kind[..], &(data.len() as u16).to_le_bytes(), data].concat();
+        let record = |kind: &[u8; 4], form: u32, data: &[u8]| [&kind[..], &(data.len() as u32).to_le_bytes(), &[0; 4], &form.to_le_bytes(), &[0, 0, 0, 0, 44, 0, 0, 0], data].concat();
+        let kind = |k: u8| sub(b"DNAM", &[&[k][..], &[0; 99]].concat());
+        let bow = [sub(b"EDID", b"FixtureBow\0"), sub(b"FULL", b"Fixture Bow\0"), sub(b"MODL", b"fixture\\quad.nif\0"), sub(b"DATA", &[10, 0, 0, 0, 0, 0, 0, 0, 14, 0]), kind(7)].concat();
+        let trap = [sub(b"EDID", b"FixtureTrap\0"), kind(0)].concat();
+        let weapons = [record(b"WEAP", 0x801, &bow), record(b"WEAP", 0x802, &trap)].concat();
+        let group = [&b"GRUP"[..], &(24 + weapons.len() as u32).to_le_bytes(), b"WEAP", &[0; 4], &[0, 0, 0, 0, 44, 0, 0, 0], &weapons].concat();
+        let head = record(b"TES4", 0, &sub(b"HEDR", &[0, 0, 0xDA, 0x3F, 3, 0, 0, 0, 0, 8, 0, 0]));
+        std::fs::write(paths.data_dir.join("Arms.esp"), [head, group].concat()).unwrap();
+        std::fs::write(&paths.plugins_txt, "*Fixture.esp\n*Arms.esp\n").unwrap();
+
+        let (jobs, replies) = start(10_000);
+        jobs.send(Job::Plugins { what: Pick::Weapons, paths: Box::new(paths.clone()), fresh: false }).unwrap();
+        let Reply::Plugins { what: Pick::Weapons, result: Ok((plugins, _)) } = next(&replies) else { panic!() };
+        assert_eq!(plugins, [("Arms.esp".to_string(), 2)]);
+        jobs.send(Job::Armours { what: Pick::Weapons, plugin: "Arms.esp".into(), sex: BodySex::Female }).unwrap();
+        let Reply::Armours { what: Pick::Weapons, result: Ok(rows), .. } = next(&replies) else { panic!() };
+        assert_eq!((rows[0].label.as_str(), rows[0].slots.as_str()), ("Fixture Bow", "Bow, 14 damage"));
+        assert!(rows[1].models(BodySex::Female).is_empty(), "nothing to add");
+        let worn = worn_of(&[rows[0].piece()]);
+        assert_eq!(worn[0].key, FormKey { plugin: "arms.esp".into(), id: 0x801 }, "it is saved with a character's look by its record");
     }
 
     #[test]
