@@ -233,6 +233,31 @@ impl PaintEditor {
         asked
     }
 
+    /// The layers and designs alone, to stand among a plugin's character's other controls, which have their own Save and Revert.
+    /// True if the paint changed.
+    pub fn layers_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        match &self.offer {
+            None => drop(ui.weak("Reading the paint packs…")),
+            Some(o) if o.counts.is_none() => drop(ui.weak("Body paint needs RaceMenu, which this game doesn't have (no SKSE/Plugins/skee64.ini).")),
+            Some(_) => {
+                let picking = self.picking;
+                let mut changed = false;
+                for area in Area::ALL {
+                    changed |= self.area_ui(ui, area);
+                    if picking.is_some_and(|(a, _)| a == area) {
+                        ui.scope(|ui| {
+                            ui.set_max_height(300.0);
+                            changed |= self.designs_ui(ui);
+                        });
+                        ui.separator();
+                    }
+                }
+                return changed;
+            }
+        }
+        false
+    }
+
     /// One area's layers, the top one last, as they are painted.
     fn area_ui(&mut self, ui: &mut egui::Ui, area: Area) -> bool {
         let mut changed = false;

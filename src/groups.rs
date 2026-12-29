@@ -5,6 +5,7 @@
 //! item refers to it). This module has what a group *is* (the data, the file, the checks) and the window that makes and edits one; the
 //! list and the buttons that open the window are the preview's, and writing the plugin is `skyplug-core`'s `group_plugin`.
 
+use crate::dropdown::Dropdown;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -806,14 +807,8 @@ pub fn window(ctx: &egui::Context, draft: &mut Draft, others: &[Group], offers: 
         }
         let addable: Vec<&Candidate> = candidates.iter().filter(|c| !draft.group.pieces.iter().any(|p| p.id == c.piece.id && p.plugin.eq_ignore_ascii_case(&c.piece.plugin))).collect();
         if !addable.is_empty() {
-            let mut add = None;
-            egui::ComboBox::from_id_salt("group-add-piece").selected_text("Add a piece…").width(300.0).show_ui(ui, |ui| {
-                for (i, c) in addable.iter().enumerate() {
-                    if ui.selectable_label(false, format!("{}   (slot {})", c.piece.name, slot_text(c.piece.slots))).clicked() {
-                        add = Some(i);
-                    }
-                }
-            });
+            let rows = || addable.iter().map(|c| format!("{}   (slot {})", c.piece.name, slot_text(c.piece.slots)).into()).collect();
+            let add = Dropdown::new("group-add-piece", "Add a piece…").width(300.0).show(ui, None, rows);
             if let Some(i) = add {
                 draft.add_piece(addable[i]);
             }
@@ -956,13 +951,10 @@ pub fn window(ctx: &egui::Context, draft: &mut Draft, others: &[Group], offers: 
             ui.add(egui::TextEdit::singleline(&mut draft.package).hint_text(format!("{named_for_group} (a new one)")).desired_width(220.0));
             let existing = packages(others);
             if !existing.is_empty() {
-                egui::ComboBox::from_id_salt("group-package").selected_text("Existing…").show_ui(ui, |ui| {
-                    for p in &existing {
-                        if ui.selectable_label(draft.package.trim().eq_ignore_ascii_case(p), p).clicked() {
-                            draft.package = p.clone();
-                        }
-                    }
-                });
+                let on = existing.iter().position(|p| draft.package.trim().eq_ignore_ascii_case(p));
+                if let Some(i) = Dropdown::new("group-package", "Existing…").show(ui, on, || existing.iter().map(|p| p.as_str().into()).collect()) {
+                    draft.package = existing[i].clone();
+                }
             }
         });
         let typed = draft.package.trim();

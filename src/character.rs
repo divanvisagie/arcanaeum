@@ -12,8 +12,10 @@ use skyplug_core::assets::AssetResolver;
 use skyplug_core::npc::{NpcCatalog, NpcLook};
 use skyplug_core::npcstats::NpcStats;
 use skyplug_core::outfit::Outfit;
-use skyplug_core::paint::{self, Overlay, TintLayer};
+use skyplug_core::paint::{self, Overlay};
 use skyplug_core::GamePaths;
+
+use crate::lookedit::{Adjusted, More};
 
 /// Which character: the player's own of a save, or one a plugin has.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +28,8 @@ pub enum Who {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Looks {
     pub face: Face,
-    pub tints: Vec<TintLayer>,
+    /// The face's paint, and what else RaceMenu can change.
+    pub more: More,
     pub overlays: Vec<Overlay>,
     /// What couldn't be read and why.
     pub notes: Vec<String>,
@@ -86,13 +89,14 @@ impl Source for SaveSource {
             notes.push(format!("RaceMenu's body paint isn't drawn: {e:#}"));
             Vec::new()
         });
-        Ok(Some(Looks { face, tints, overlays, notes }))
+        Ok(Some(Looks { face, more: More { tints, ..More::default() }, overlays, notes }))
     }
 }
 
 /// A character of the load order, with the adjustments saved for them ([`crate::lookedit`]) on top.
 struct NpcSource {
     look: NpcLook,
+    more: More,
     overlays: Vec<Overlay>,
     stats: Option<NpcStats>,
 }
@@ -102,12 +106,15 @@ impl NpcSource {
         let heads = HairCatalog::for_game(paths)?;
         let npcs = NpcCatalog::for_game(paths)?;
         let mut look = npcs.look(key, &heads)?;
+        let mut more = More { height: look.height, tints: std::mem::take(&mut look.tints), ..More::default() };
         let mut overlays = Vec::new();
         let file = look_file(&crate::edits::dir(&paths.data_dir), key);
         if file.is_file() {
             let text = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
-            let saved = crate::lookedit::from_json(&serde_json::from_str(&text)?).with_context(|| format!("{} isn't a saved look", file.display()))?;
-            look.face = Face { race: look.face.race, skin_texture: look.face.skin_texture, ..saved.face };
+            let plugin = Adjusted { face: look.face.clone(), more: more.clone(), ..Adjusted::default() };
+            let saved = crate::lookedit::from_json(&serde_json::from_str(&text)?, &plugin).with_context(|| format!("{} isn't a saved look", file.display()))?;
+            look.face = saved.face;
+            more = saved.more;
             look.weight = saved.weight;
             look.outfit.worn = saved.worn;
             overlays = saved.overlays;
@@ -115,7 +122,7 @@ impl NpcSource {
         }
         // Stats that can't be read leave the character to be drawn.
         let stats = npcs.stats(key, resolver).inspect_err(|e| look.notes.push(format!("The level and skills aren't shown: {e:#}"))).ok();
-        Ok(NpcSource { look, overlays, stats })
+        Ok(NpcSource { look, more, overlays, stats })
     }
 }
 
@@ -129,7 +136,7 @@ impl Source for NpcSource {
     }
 
     fn looks(&self, _: BodySex) -> Result<Option<Looks>> {
-        Ok(Some(Looks { face: self.look.face.clone(), tints: self.look.tints.clone(), overlays: self.overlays.clone(), notes: Vec::new() }))
+        Ok(Some(Looks { face: self.look.face.clone(), more: self.more.clone(), overlays: self.overlays.clone(), notes: Vec::new() }))
     }
 
     fn weight(&self) -> Option<f32> {

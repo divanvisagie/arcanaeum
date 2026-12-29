@@ -77,6 +77,7 @@ mechanics of adding one.
 | [0061](0061-pick-armours-and-characters-in-a-panel-on-the-left.md) | Pick armours and characters in a panel on the left | Accepted |
 | [0062](0062-work-a-characters-stats-out-as-the-game-does.md) | Work a character's stats out as the game does | Accepted |
 | [0063](0063-pick-weapons-in-a-tab-of-their-own.md) | Pick weapons in a tab of their own | Accepted |
+| [0064](0064-change-everything-racemenu-can-except-sculpting.md) | Change everything RaceMenu can, except sculpting | Accepted |
 
 ## Decision Relationship
 

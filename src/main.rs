@@ -11,6 +11,7 @@ mod character;
 mod clearance;
 mod config;
 mod control;
+mod dropdown;
 mod edits;
 mod fitjob;
 mod gameapply;

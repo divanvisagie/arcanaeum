@@ -8,6 +8,7 @@
 //! uses, and says when the file the game would use for one of them changes,
 //! so a recoloured texture shows up as it is saved.
 
+use crate::dropdown::{Dropdown, Row};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -418,6 +419,8 @@ pub struct Head {
     /// The name of the race's shape, and the shapes of the sliders and presets with how strongly (ADR-0057).
     pub race: String,
     pub shapes: Vec<(String, f32)>,
+    /// The same for RaceMenu's sliders (ADR-0064), whose shapes are in files of their own.
+    pub extra_shapes: Vec<(String, f32)>,
     /// What is painted on the skin (ADR-0058): the game's face paint, and RaceMenu's overlays, the lowest layer first.
     pub makeup: Vec<TintMask>,
     pub overlays: Vec<Overlay>,
@@ -438,6 +441,8 @@ pub struct HeadPart {
     pub textures: Vec<String>,
     /// The files of shapes its model can take.
     pub files: ShapeFiles,
+    /// RaceMenu's files of more shapes for it.
+    pub extra_files: Vec<String>,
 }
 
 const BEAST_NOTE: &str = "Argonians and Khajiit are drawn with the human models and body, without their head";
@@ -470,6 +475,9 @@ pub struct Request {
     pub show_head: bool,
     /// Draw what is painted on the character's skin (ADR-0058).
     pub show_paint: bool,
+    /// Bones to draw larger or smaller, for the size of parts of a character's body (ADR-0064). Edits are made on the game's own skeleton, so
+    /// this is empty while there are any to make.
+    pub scales: Vec<(String, f32)>,
 }
 
 /// The lightest-weight sibling of a full-weight model path (`..._1.nif` becomes `..._0.nif`), if it is named that way.
@@ -575,6 +583,8 @@ pub struct Loaded {
     /// bit they are.
     pub defaults: Vec<(usize, u32)>,
     pub meshes: usize,
+    /// Parts of the body have another size ([`Request::scales`]): no edit is made or kept.
+    pub scaled: bool,
     /// What posing on the skeleton did, or `None` if it was off or the install has no skeleton.
     pub pose: Option<PoseReport>,
     pub textures: Vec<TextureStatus>,
@@ -697,6 +707,9 @@ struct Worker {
     /// Models read before, by what they are (see [`cached`]).
     cache: HashMap<String, Cached>,
     paint_cache: PaintCache,
+    tris: Tris,
+    /// RaceMenu's face sliders, read with the first character.
+    sliders: Option<skyplug_core::racemenu::Sliders>,
     /// The game's files, and its female and male skeletons (read once with them).
     resolver: Option<(PathBuf, AssetResolver, [Option<Skeleton>; 2])>,
     current: Option<Current>,
@@ -715,9 +728,25 @@ fn read_asset(resolver: &AssetResolver, path: &str, alts: &[AltTexture]) -> Resu
     Ok(Some(Model::load_shaded(resolver, &nif, MAX_TEXTURE_SIDE)))
 }
 
+/// The files of shapes read so far: a slider being dragged needs the same dozen of them for every picture. Emptied by a reload.
+#[derive(Default)]
+struct Tris(HashMap<String, Option<std::sync::Arc<skyplug_core::tri::Tri>>>);
+
+impl Tris {
+    fn read(&mut self, resolver: &AssetResolver, file: &str) -> Result<Option<std::sync::Arc<skyplug_core::tri::Tri>>, String> {
+        if let Some(tri) = self.0.get(file) {
+            return Ok(tri.clone());
+        }
+        let bytes = resolver.read_asset(file).map_err(|e| format!("{e:#}"))?;
+        let tri = bytes.map(|b| skyplug_core::tri::parse(&b)).transpose().map_err(|e| format!("{e:#}"))?.map(std::sync::Arc::new);
+        self.0.insert(file.to_string(), tri.clone());
+        Ok(tri)
+    }
+}
+
 /// A head part's model with its texture set applied to every shape, pulled into the character's face. `thin` is for the lightest
 /// body, whose neck is narrower.
-fn read_head_part(resolver: &AssetResolver, head: &Head, part: &HeadPart, thin: bool) -> Result<Option<Model>, String> {
+fn read_head_part(resolver: &AssetResolver, tris: &mut Tris, head: &Head, part: &HeadPart, thin: bool) -> Result<Option<Model>, String> {
     let Some(bytes) = resolver.read_asset(&part.path).map_err(|e| format!("{e:#}"))? else { return Ok(None) };
     let mut nif = skyplug_core::nif::parse(&bytes).map_err(|e| format!("{e:#}"))?;
     for mesh in &mut nif.meshes {
@@ -731,18 +760,21 @@ fn read_head_part(resolver: &AssetResolver, head: &Head, part: &HeadPart, thin: 
     let mut problems = Vec::new();
     let race = [(head.race.clone(), 1.0)];
     let neck = [(skyplug_core::face::THIN_SHAPE.to_string(), 1.0)];
-    let strengths = [(&part.files.race, &race[..]), (&part.files.expressions, if thin { &neck[..] } else { &[] }), (&part.files.sliders, &head.shapes[..])];
-    for (file, strengths) in strengths.into_iter().filter(|(file, strengths)| !file.is_empty() && !strengths.is_empty()) {
+    // Some of RaceMenu's sliders pull into the game's own shapes.
+    let sliders = [&head.shapes[..], &head.extra_shapes].concat();
+    let own = [(&part.files.race, &race[..]), (&part.files.expressions, if thin { &neck[..] } else { &[] }), (&part.files.sliders, &sliders)];
+    let extra = part.extra_files.iter().map(|file| (file, &head.extra_shapes[..]));
+    for (file, strengths) in own.into_iter().chain(extra).filter(|(file, strengths)| !file.is_empty() && !strengths.is_empty()) {
         // A file the game hasn't got changes nothing there either.
-        let Some(bytes) = resolver.read_asset(file).map_err(|e| format!("{e:#}"))? else { continue };
-        match skyplug_core::tri::parse(&bytes) {
-            Ok(tri) => {
+        match tris.read(resolver, file) {
+            Ok(None) => {}
+            Ok(Some(tri)) => {
                 let moves = tri.sum(strengths.iter().map(|(name, strength)| (name.as_str(), *strength)));
                 if !nif.meshes.iter_mut().fold(false, |any, mesh| mesh.shift(&moves) || any) {
                     problems.push(format!("{file}: its shapes are for another model, so they aren't applied"));
                 }
             }
-            Err(e) => problems.push(format!("{file}: {e:#}, so its shapes aren't applied")),
+            Err(e) => problems.push(format!("{file}: {e}, so its shapes aren't applied")),
         }
     }
     let mut model = Model::load_shaded(resolver, &nif, MAX_TEXTURE_SIDE);
@@ -872,7 +904,7 @@ fn items_of(set: armour::ModelSet, name: Option<&str>, origin: &Origin) -> Vec<I
 
 impl Worker {
     fn new(poll: Duration) -> Self {
-        Worker { poll, cache: HashMap::new(), paint_cache: PaintCache::default(), resolver: None, current: None, catalog: None, recipes: None, overlays: Vec::new() }
+        Worker { poll, cache: HashMap::new(), paint_cache: PaintCache::default(), tris: Tris::default(), sliders: None, resolver: None, current: None, catalog: None, recipes: None, overlays: Vec::new() }
     }
 
     fn resolver(&mut self, paths: &GamePaths, fresh: bool) -> Result<(&AssetResolver, &[Option<Skeleton>; 2]), String> {
@@ -882,6 +914,8 @@ impl Worker {
             let skeletons = [render::load_skeleton_for(&resolver, BodySex::Female), render::load_skeleton_for(&resolver, BodySex::Male)];
             self.resolver = Some((paths.data_dir.clone(), resolver, skeletons));
             self.paint_cache = PaintCache::default();
+            self.tris = Tris::default();
+            self.sliders = None;
         } else if let Some((_, r, _)) = &self.resolver {
             r.clear_cache();
         }
@@ -907,9 +941,10 @@ impl Worker {
         if fresh {
             self.cache.clear();
         }
-        let Worker { resolver, cache, paint_cache, .. } = self;
+        let Worker { resolver, cache, paint_cache, tris, .. } = self;
         let (_, resolver, skeletons) = resolver.as_ref().expect("set by resolver()");
-        let skeleton = skeletons[request.sex as usize].as_ref();
+        let scaled = skeletons[request.sex as usize].as_ref().filter(|_| !request.scales.is_empty()).map(|s| s.scaled(request.scales.iter().map(|(b, v)| (b.as_str(), *v))));
+        let skeleton = scaled.as_ref().or(skeletons[request.sex as usize].as_ref());
         let mut model = Model::default();
         let mut problems = Vec::new();
         let mut watched: Vec<(Watch, Print)> = Vec::new();
@@ -979,9 +1014,11 @@ impl Worker {
         let head = request.head.as_deref().filter(|h| h.sex == request.sex);
         if let Some(head) = head.filter(|_| request.show_head) {
             for (k, part) in head.parts.iter().enumerate() {
-                let key = format!("head|{part:?}|{}|{:?}|{}", head.race, head.shapes, request.weight_zero);
+                // A hair that has no shapes of its own isn't read again for each step of a slider.
+                let shapes = (!part.files.sliders.is_empty() || !part.extra_files.is_empty()).then_some((&head.shapes, &head.extra_shapes));
+                let key = format!("head|{part:?}|{}|{shapes:?}|{}", head.race, request.weight_zero);
                 used.insert(key.clone());
-                match cached(cache, resolver, key, &Watch::Asset(part.path.clone()), || read_head_part(resolver, head, part, request.weight_zero)) {
+                match cached(cache, resolver, key, &Watch::Asset(part.path.clone()), || read_head_part(resolver, tris, head, part, request.weight_zero)) {
                     Ok(Some((mut m, files))) => {
                         if let Some(sk) = skeleton {
                             m.attach(sk, HEAD_NODE);
@@ -1024,6 +1061,7 @@ impl Worker {
             items: request.items.iter().map(|i| i.path.clone()).collect(),
             covers,
             defaults,
+            scaled: !request.scales.is_empty(),
             meshes: model.mesh_count(),
             pose,
             textures: model.textures.clone(),
@@ -1142,6 +1180,10 @@ impl Worker {
             self.recipes = Some(Recipes::read(&catalog, self.resolver.as_ref().map(|(_, r, _)| r)));
             self.catalog = Some(catalog);
         }
+        if self.sliders.is_none() {
+            let resolver = self.resolver(paths, false)?.0;
+            self.sliders = Some(skyplug_core::racemenu::Sliders::for_game(resolver, paths).map_err(|e| format!("{e:#}"))?);
+        }
         let catalog = self.catalog.as_ref().ok_or("the armours haven't been read yet")?;
         let resolver = self.resolver.as_ref().map(|(_, r, _)| r);
         let keys: Vec<_> = worn.worn.iter().map(|w| w.key.clone()).collect();
@@ -1193,8 +1235,10 @@ impl Worker {
         let look = match (&looks, who) {
             (Ok(Some(l)), Who::Npc(_)) => {
                 let heads = HairCatalog::for_game(paths).map_err(|e| format!("{e:#}"))?;
-                let now = Adjusted { face: l.face.clone(), weight: source.weight().unwrap_or(100.0), worn: worn_of(&pieces), overlays: l.overlays.clone() };
-                Some(Opened { now, tints: l.tints.clone(), choices: crate::lookedit::Choices::read(&heads, sex == BodySex::Female) })
+                let now = Adjusted { face: l.face.clone(), weight: source.weight().unwrap_or(100.0), more: l.more.clone(), worn: worn_of(&pieces), overlays: l.overlays.clone() };
+                let paint = catalog.face_choices(&l.face.race, sex == BodySex::Female);
+                let sliders = self.sliders.as_ref().map_or(&[][..], |s| s.of(&l.face.race, sex));
+                Some(Opened { now, choices: crate::lookedit::Choices::read(&heads, sex, sliders, paint) })
             }
             _ => None,
         };
@@ -1211,7 +1255,7 @@ impl Worker {
     /// The head and colours of a character (ADR-0056): the head parts, and the extra parts those bring along, as models with their
     /// texture sets.
     fn head(&self, looks: Looks, paths: &GamePaths, sex: BodySex, notes: &mut Vec<String>) -> Result<Head, String> {
-        let Looks { face, tints, overlays, notes: unread } = looks;
+        let Looks { face, more, overlays, notes: unread } = looks;
         notes.extend(unread);
         let armours = self.catalog.as_ref().ok_or("the plugins haven't been read yet")?;
         let catalog = HairCatalog::for_game(paths).map_err(|e| format!("{e:#}"))?;
@@ -1235,20 +1279,16 @@ impl Worker {
             let own = part.texture_set.as_ref();
             let set = if part.kind == PartKind::Face { face.skin_texture.as_ref().or(own) } else { own };
             let textures = set.and_then(|key| armours.texture_set(key)).map(<[String]>::to_vec).unwrap_or_default();
-            parts.push(HeadPart { path: part.model.clone(), kind, textures, files: part.shapes.clone() });
+            let extra_files = self.sliders.as_ref().map_or(Vec::new(), |s| s.files(&part.shapes.sliders).to_vec());
+            parts.push(HeadPart { path: part.model.clone(), kind, textures, files: part.shapes.clone(), extra_files });
         }
         parts.sort_by_key(|p| p.kind != PartKind::Face);
         let race = skyplug_core::face::race_shape(&face.race).to_string();
         let shapes = skyplug_core::face::shapes(&face.race, &face.sliders, &face.presets);
-        let masks = armours.tint_masks(&face.race, sex == BodySex::Female);
-        let mut makeup = Vec::new();
-        for t in tints {
-            match t.texture.or_else(|| masks.get(&t.index).cloned()) {
-                Some(path) => makeup.push(TintMask { path, colour: t.colour, strength: t.strength }),
-                None => notes.push(format!("Face paint {} isn't drawn: the race has no such mask in this load order", t.index)),
-            }
-        }
-        Ok(Head { sex, parts, skin: face.skin_tone, hair: face.hair_colour.and_then(|key| catalog.colour(&key)), race, shapes, makeup, overlays })
+        let extra_shapes = self.sliders.as_ref().map_or(Vec::new(), |s| skyplug_core::racemenu::shapes(s.of(&face.race, sex), &more.sliders));
+        let (makeup, unknown) = armours.face_choices(&face.race, sex == BodySex::Female).make_up(&more.tints);
+        notes.extend(unknown.into_iter().map(|i| format!("Face paint {i} isn't drawn: the race has no such mask in this load order")));
+        Ok(Head { sex, parts, skin: face.skin_tone, hair: more.hair.or_else(|| catalog.colour(&face.hair_colour?)), race, shapes, extra_shapes, makeup, overlays })
     }
 
     /// The id of the loaded model if a file it uses has changed since last looked.
@@ -1425,6 +1465,8 @@ pub struct Preview {
     npc_filter: String,
     npcs: Option<Result<Vec<NpcEntry>, String>>,
     npcs_asked: bool,
+    /// The models are loaded with the sizes of the character's body: no edit can be made on them.
+    scaled: bool,
     /// Something changed what is drawn while the models were loading: load again once they have.
     stale: bool,
     /// A painted copy was saved: the list of saves needs reading again.
@@ -1618,6 +1660,7 @@ impl Preview {
             stats: None,
             look_busy: false,
             look_stale: false,
+            scaled: false,
             npc_filter: String::new(),
             npcs: None,
             npcs_asked: false,
@@ -1718,9 +1761,22 @@ impl Preview {
         let (Some(look), Some(character)) = (&self.look, &mut self.character) else { return };
         let head = std::sync::Arc::make_mut(character);
         head.shapes = skyplug_core::face::shapes(&look.face.race, &look.face.sliders, &look.face.presets);
+        head.extra_shapes = look.extra_shapes();
         head.skin = look.face.skin_tone;
-        head.hair = look.face.hair_colour.as_ref().and_then(|k| look.colour(k));
+        head.hair = look.hair();
+        head.makeup = look.make_up();
         self.stale = true;
+    }
+
+    /// The bones of the open character that have another size.
+    fn scales(&self) -> Vec<(String, f32)> {
+        self.look.as_ref().map_or(Vec::new(), |l| l.more.bones())
+    }
+
+    /// Whether to draw them: only where a look is adjusted, as an edit made on a body of another size would be saved wrong (ADR-0064).
+    fn draws_scales(&self) -> bool {
+        let tool = self.brush || self.cut_tool || self.wrap || self.move_tool || self.scale_tool;
+        self.tab == SideTab::Character && !tool && !self.scales().is_empty()
     }
 
     /// Have the worker find the models of the look's head parts; while it does, later changes wait.
@@ -1730,7 +1786,7 @@ impl Preview {
             self.look_stale = true;
             return;
         }
-        let looks = Looks { face: look.face.clone(), tints: look.tints.clone(), overlays: self.painter.layers().to_vec(), notes: Vec::new() };
+        let looks = Looks { face: look.face.clone(), more: look.more.clone(), overlays: self.painter.layers().to_vec(), notes: Vec::new() };
         self.look_busy = self.jobs.send(Job::Look { who: Who::Npc(look.key.clone()), paths: Box::new(paths.clone()), sex: self.sex, looks }).is_ok();
     }
 
@@ -1742,6 +1798,7 @@ impl Preview {
         if asked.parts {
             self.ask_look(paths);
         }
+        self.stale |= asked.scales;
         let worn = worn_of(&self.items);
         let Some(look) = &mut self.look else { return Err("no plugin's character is open: open_npc first".into()) };
         if asked.weight {
@@ -2207,6 +2264,7 @@ impl Preview {
         self.id += 1;
         self.loading = true;
         self.stale = false;
+        self.scaled = self.draws_scales();
         self.in_flight = None;
         self.drawn = None;
         if self.items.is_empty() {
@@ -2218,7 +2276,7 @@ impl Preview {
         let job = Job::Load {
             id: self.id,
             paths: Box::new(paths.clone()),
-            request: Request { items: self.models(), body: self.body, pose: self.pose, sex: self.sex, weight_zero: self.weight_zero, head: self.character.clone(), show_head: self.head, show_paint: self.paint },
+            request: Request { items: self.models(), body: self.body, pose: self.pose, sex: self.sex, weight_zero: self.weight_zero, head: self.character.clone(), show_head: self.head, show_paint: self.paint, scales: if self.scaled { self.scales() } else { Vec::new() } },
             fresh,
         };
         if self.jobs.send(job).is_err() {
@@ -2329,6 +2387,8 @@ impl Preview {
                 _ => {}
             }
         }
+        // Leaving the Character tab or taking up a tool puts the body back to the size edits are made at.
+        self.stale |= self.draws_scales() != self.scaled && !self.items.is_empty();
         // One load at a time: dragging a colour asks for many, and only the newest matters.
         if self.stale && !self.loading {
             self.load(paths, false);
@@ -2490,20 +2550,16 @@ impl Preview {
                     Some(label) => ui.label(format!("on {label}")),
                     None => ui.colored_label(egui::Color32::from_rgb(255, 200, 90), "select an item in the list"),
                 };
-                egui::ComboBox::from_id_salt("fit-method")
-                    .selected_text(match self.wrap_set.method {
-                        FitMethod::Fit => "Move, scale, refit",
-                        FitMethod::Around => "Around the body",
-                        FitMethod::Nearest => "Nearest surface",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.wrap_set.method, FitMethod::Fit, "Move, scale, refit")
-                            .on_hover_text("First the whole item is moved and scaled (about the body's axis) so nothing is inside and it sits as near as its shape allows; then the standoff that is left is taken away while its relief (ridges, layers, rims) and shape are kept. The way for belts, collars and anything stiff.");
-                        ui.selectable_value(&mut self.wrap_set.method, FitMethod::Around, "Around the body")
-                            .on_hover_text("Each point goes along the line out from the body's middle at its height, to just beyond the skin. It works from wherever the item starts and leaves nothing inside, but flattens the item's thickness. For skirts, coats and torso pieces.");
-                        ui.selectable_value(&mut self.wrap_set.method, FitMethod::Nearest, "Nearest surface")
-                            .on_hover_text("Each point goes to the nearest surface of the body and the items that collide. For pieces on a limb, and pieces that are already near.");
-                    });
+                const METHODS: [(FitMethod, &str, &str); 3] = [
+                    (FitMethod::Fit, "Move, scale, refit", "First the whole item is moved and scaled (about the body's axis) so nothing is inside and it sits as near as its shape allows; then the standoff that is left is taken away while its relief (ridges, layers, rims) and shape are kept. The way for belts, collars and anything stiff."),
+                    (FitMethod::Around, "Around the body", "Each point goes along the line out from the body's middle at its height, to just beyond the skin. It works from wherever the item starts and leaves nothing inside, but flattens the item's thickness. For skirts, coats and torso pieces."),
+                    (FitMethod::Nearest, "Nearest surface", "Each point goes to the nearest surface of the body and the items that collide. For pieces on a limb, and pieces that are already near."),
+                ];
+                let on = METHODS.iter().position(|(m, ..)| *m == self.wrap_set.method);
+                let rows = || METHODS.iter().map(|(_, name, hint)| Row { label: name.to_string(), hint, swatch: None }).collect();
+                if let Some(i) = Dropdown::new("fit-method", on.map_or("", |i| METHODS[i].1)).show(ui, on, rows) {
+                    self.wrap_set.method = METHODS[i].0;
+                }
                 ui.push_id("fit-offset", |ui| {
                     ui.add(egui::DragValue::new(&mut self.wrap_set.offset).range(0.0..=5.0).speed(0.01).fixed_decimals(2).prefix("offset ").suffix(" units"))
                         .on_hover_text("How far above the surface of the body and the other items the item ends up. 0.15 is the install's rule for loose cloth.");
@@ -2714,18 +2770,21 @@ impl Preview {
             return;
         }
         if self.look.is_some() {
+            self.ask_paints(paths);
             let changed = self.look_changed();
             let mut asked = Default::default();
+            let mut painted = false;
             if let Some(look) = &mut self.look {
                 ui.heading(&look.name);
-                let most = (ui.available_height() - 160.0).max(120.0);
-                egui::Panel::top("look").frame(egui::Frame::NONE).resizable(true).default_size(most * 0.7).min_size(100.0).max_size(most).show(ui, |ui| {
-                    egui::ScrollArea::vertical().id_salt("look").auto_shrink(false).show(ui, |ui| asked = look.ui(ui, changed));
-                });
+                asked = look.ui(ui, changed, |ui| painted = self.painter.layers_ui(ui));
+            }
+            if painted {
+                self.repaint();
             }
             if let Err(e) = self.look_asked(asked, paths) {
                 self.notices.push(e);
             }
+            return;
         }
         ui.heading("Body Paint");
         self.ask_paints(paths);
@@ -3067,11 +3126,10 @@ impl Preview {
             }),
         }
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("item-sort").selected_text(format!("Sort: {}", self.item_sort.label())).show_ui(ui, |ui| {
-                for sort in ItemSort::ALL {
-                    ui.selectable_value(&mut self.item_sort, sort, sort.label());
-                }
-            });
+            let on = ItemSort::ALL.iter().position(|s| *s == self.item_sort);
+            if let Some(i) = Dropdown::new("item-sort", format!("Sort: {}", self.item_sort.label())).show(ui, on, || ItemSort::ALL.iter().map(|s| s.label().into()).collect()) {
+                self.item_sort = ItemSort::ALL[i];
+            }
             ui.add(egui::TextEdit::singleline(&mut self.item_filter).hint_text("Filter by name").desired_width(f32::INFINITY));
         });
         let (error, warn) = (ui.visuals().error_fg_color, ui.visuals().warn_fg_color);
@@ -3835,7 +3893,7 @@ impl Preview {
         if !current || revision == self.saved_revision || self.sculpt.has_preview() {
             return;
         }
-        let Some(Ok(loaded)) = &self.loaded else { return };
+        let Some(Ok(loaded)) = self.loaded.as_ref().filter(|l| !matches!(l, Ok(l) if l.scaled)) else { return };
         let items = loaded.items.clone();
         let mut seen = HashSet::new();
         let mut failed = Vec::new();
@@ -4049,6 +4107,9 @@ impl Preview {
         let num = |k: &str| args[k].as_f64();
         let flag = |k: &str| args[k].as_bool();
         let text = |k: &str| args[k].as_str();
+        if matches!(cmd, "fit" | "apply" | "move" | "scale" | "cut" | "undo" | "redo") && (self.scaled || matches!(&self.loaded, Some(Ok(l)) if l.scaled)) {
+            return Err("parts of the body are drawn at another size, which edits can't be made on: `ctl tab name=items` and `ctl wait` first".into());
+        }
         match cmd {
             "groups" => {
                 let list: Vec<serde_json::Value> = self.groups.iter().map(|g| json!({
@@ -4501,7 +4562,11 @@ impl Preview {
                 Ok(json!({ "ok": true, "stats": stats.describe() }))
             }
             "look" => {
-                let mut asked = self.look.as_mut().ok_or("no plugin's character is open: open_npc first")?.remote(args)?;
+                let look = self.look.as_mut().ok_or("no plugin's character is open: open_npc first")?;
+                if let Some(search) = text("find") {
+                    return Ok(json!({ "ok": true, "found": look.find(search) }));
+                }
+                let mut asked = look.remote(args)?;
                 (asked.save, asked.revert, asked.reset) = (flag("save") == Some(true), flag("revert") == Some(true), flag("reset") == Some(true));
                 self.look_asked(asked, paths)?;
                 Ok(json!({ "ok": true, "look": self.look.as_ref().map(|l| l.describe(worn_of(&self.items), self.painter.layers())) }))
@@ -5350,10 +5415,12 @@ pub fn render_shot(o: &ShotOptions) -> Result<Vec<String>, String> {
     let mut items: Vec<Item> = Vec::new();
     let mut head = None;
     let (mut sex, mut weight_zero) = (o.sex, false);
+    let mut scales = Vec::new();
     if let Some(who) = &o.who {
         let dressed = worker.outfit(who, &o.paths, o.sex)?;
         sex = dressed.sex;
         weight_zero = dressed.look.as_ref().is_some_and(|l| l.now.weight < 50.0);
+        scales = dressed.look.as_ref().map_or(Vec::new(), |l| l.now.more.bones());
         head = dressed.head.map(std::sync::Arc::new);
         notes.extend(dressed.notes.iter().cloned());
         for piece in &dressed.pieces {
@@ -5377,7 +5444,7 @@ pub fn render_shot(o: &ShotOptions) -> Result<Vec<String>, String> {
     if items.is_empty() {
         return Err("nothing to draw: give a save or a model".into());
     }
-    let request = Request { items, body: o.body, pose: true, sex, weight_zero, head, show_head: o.head, show_paint: o.paint };
+    let request = Request { items, body: o.body, pose: true, sex, weight_zero, head, show_head: o.head, show_paint: o.paint, scales };
     let loaded = worker.load(1, &o.paths, &request, true)?;
     notes.extend(loaded.warnings.iter().cloned());
     let covered = loaded.covered_defaults(|_| false);
@@ -5463,7 +5530,7 @@ pub(crate) mod tests {
     }
 
     fn load(jobs: &Sender<Job>, paths: &GamePaths, id: u64, items: &[&str]) {
-        let request = Request { items: items.iter().map(|s| Item::from(*s)).collect(), body: false, pose: true, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false };
+        let request = Request { items: items.iter().map(|s| Item::from(*s)).collect(), body: false, pose: true, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false, scales: Vec::new() };
         jobs.send(Job::Load { id, paths: Box::new(paths.clone()), request, fresh: false }).unwrap();
     }
 
@@ -5508,7 +5575,7 @@ pub(crate) mod tests {
         let mut worker = Worker::new(Duration::from_secs(60));
         let dressed = worker.outfit(&Who::Save(var("ARCANAEUM_TIME_SAVE").into()), &paths, BodySex::Female).expect("the outfit reads");
         let all: Vec<Item> = dressed.pieces.iter().flat_map(|p| p.female.clone()).collect();
-        let request = |items: &[Item]| Request { items: items.to_vec(), body: true, pose: true, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false };
+        let request = |items: &[Item]| Request { items: items.to_vec(), body: true, pose: true, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false, scales: Vec::new() };
         let time = |worker: &mut Worker, what: &str, items: &[Item], fresh: bool| {
             let started = Instant::now();
             worker.load(1, &paths, &request(items), fresh).expect("loads");
@@ -5555,7 +5622,7 @@ pub(crate) mod tests {
             weight_zero: false,
             head: None,
             show_head: false,
-            show_paint: false,
+            show_paint: false, scales: Vec::new(),
         };
         let mut worker = Worker::new(Duration::from_secs(60));
         let loaded = worker.load(1, &paths, &request, true).expect("the models load");
@@ -5623,7 +5690,7 @@ pub(crate) mod tests {
         jobs.send(Job::Armours { what: Pick::Armour, plugin: "Fixture.esp".into(), sex: BodySex::Female }).unwrap();
         let Reply::Armours { result: Ok(rows), .. } = next(&replies) else { panic!() };
         let centre = |item: Item, id: u64| {
-            let request = Request { items: vec![item], body: false, pose: false, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false };
+            let request = Request { items: vec![item], body: false, pose: false, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false, scales: Vec::new() };
             jobs.send(Job::Load { id, paths: Box::new(paths.clone()), request, fresh: false }).unwrap();
             let Reply::Loaded { result: Ok(loaded), .. } = next(&replies) else { panic!() };
             jobs.send(Job::Render { id, view: view(0.0) }).unwrap();
@@ -5643,7 +5710,7 @@ pub(crate) mod tests {
     fn posing_can_be_turned_off() {
         let paths = fixture_install("preview_pose_off");
         let (jobs, replies) = start(10_000);
-        let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false };
+        let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false, scales: Vec::new() };
         jobs.send(Job::Load { id: 1, paths: Box::new(paths), request, fresh: false }).unwrap();
         let Reply::Loaded { result: Ok(loaded), .. } = next(&replies) else { panic!() };
         assert_eq!(loaded.pose, None);
@@ -5750,7 +5817,7 @@ pub(crate) mod tests {
             items: vec!["meshes/hood.nif".into(), "meshes/mask.nif".into()],
             covers: vec![HAIR_SLOT, HEAD_SLOT],
             defaults: vec![(2, 1 << 2), (5, HEAD_SLOT), (6, HAIR_SLOT), (7, HEAD_SLOT)],
-            meshes: 6,
+            meshes: 6, scaled: false,
             pose: None,
             textures: vec![],
             warnings: vec![],
@@ -5768,7 +5835,7 @@ pub(crate) mod tests {
         let paths = fixture_install("preview_paint_editor");
         let ctx = egui::Context::default();
         let mut preview = Preview::start(&ctx);
-        let head = Head { sex: BodySex::Female, parts: vec![], skin: [155, 139, 132], hair: None, race: "NordRace".into(), shapes: vec![], makeup: vec![], overlays: vec![] };
+        let head = Head { sex: BodySex::Female, parts: vec![], skin: [155, 139, 132], hair: None, race: "NordRace".into(), shapes: vec![], extra_shapes: vec![], makeup: vec![], overlays: vec![] };
         preview.items = vec![Piece::file(Item::from("meshes/fixture/quad.nif"))];
         preview.character = Some(std::sync::Arc::new(head));
         preview.painter.open(Some(Path::new("/saves/Save1_A.ess")), vec![]);
@@ -5816,13 +5883,13 @@ pub(crate) mod tests {
         // The body (2) is under the top, and the feet (4) under the boots.
         let defaults = vec![(2, BODY_SLOTS[0]), (4, BODY_SLOTS[2])];
         let items = vec!["meshes/top.nif".to_string(), "meshes/boots.nif".into()];
-        preview.loaded = Some(Ok(Loaded { items, covers: vec![BODY_SLOTS[0], BODY_SLOTS[2]], defaults, meshes: 4, pose: None, textures: vec![], warnings: vec![], scene: None }));
+        preview.loaded = Some(Ok(Loaded { items, covers: vec![BODY_SLOTS[0], BODY_SLOTS[2]], defaults, meshes: 4, scaled: false, pose: None, textures: vec![], warnings: vec![], scene: None }));
         assert_eq!(preview.hidden_groups(), [1, 2]);
         let off = serde_json::json!({ "clothes": false });
         assert!(preview.remote("view", &off, &paths).is_err(), "a list of models has no one to undress");
         assert_eq!(preview.hidden_groups(), [1, 2]);
 
-        let head = Head { sex: BodySex::Female, parts: vec![], skin: [1; 3], hair: None, race: String::new(), shapes: vec![], makeup: vec![], overlays: vec![] };
+        let head = Head { sex: BodySex::Female, parts: vec![], skin: [1; 3], hair: None, race: String::new(), shapes: vec![], extra_shapes: vec![], makeup: vec![], overlays: vec![] };
         preview.character = Some(std::sync::Arc::new(head));
         preview.remote("view", &off, &paths).unwrap();
         assert_eq!(preview.hidden_groups(), [0, 1], "nothing worn, and all of the body");
@@ -5844,9 +5911,9 @@ pub(crate) mod tests {
         tri.extend(1f32.to_le_bytes());
         tri.extend([0i16, 0, 3].repeat(vertices).iter().flat_map(|n| n.to_le_bytes()));
         std::fs::write(paths.data_dir.join("meshes/fixture/face.tri"), tri).unwrap();
-        let part = |kind| HeadPart { path: "meshes/fixture/quad.nif".into(), kind, textures: vec!["textures/fixture/blue.dds".into()], files: ShapeFiles { sliders: "meshes/fixture/face.tri".into(), ..Default::default() } };
-        let head = Head { sex: BodySex::Female, parts: vec![part(PartKind::Face), part(PartKind::Hair)], skin: [155, 139, 132], hair: Some([16, 18, 18]), race: "NordRace".into(), shapes: vec![("NoseUp".into(), 0.5)], makeup: vec![], overlays: vec![] };
-        let request = |sex, show_head| Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex, weight_zero: false, head: Some(std::sync::Arc::new(head.clone())), show_head, show_paint: true };
+        let part = |kind| HeadPart { path: "meshes/fixture/quad.nif".into(), kind, textures: vec!["textures/fixture/blue.dds".into()], files: ShapeFiles { sliders: "meshes/fixture/face.tri".into(), ..Default::default() }, extra_files: vec![] };
+        let head = Head { sex: BodySex::Female, parts: vec![part(PartKind::Face), part(PartKind::Hair)], skin: [155, 139, 132], hair: Some([16, 18, 18]), race: "NordRace".into(), shapes: vec![("NoseUp".into(), 0.5)], extra_shapes: vec![], makeup: vec![], overlays: vec![] };
+        let request = |sex, show_head| Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex, weight_zero: false, head: Some(std::sync::Arc::new(head.clone())), show_head, show_paint: true, scales: Vec::new() };
         let mut worker = Worker::new(Duration::from_secs(60));
         let loaded = worker.load(1, &paths, &request(BodySex::Female, true), false).unwrap();
         assert_eq!(loaded.defaults, [(4, HEAD_SLOT), (5, HAIR_SLOT)]);
@@ -5855,6 +5922,15 @@ pub(crate) mod tests {
         let scene = loaded.scene.unwrap();
         let (item, face) = (scene.positions(0), scene.positions(1));
         assert!(item.iter().zip(&face).all(|(a, b)| (b[2] - a[2] - 1.5).abs() < 1e-4 && a[..2] == b[..2]), "{item:?} {face:?}");
+        // RaceMenu's shapes come from the part's own file and from files of its own.
+        let mut more = request(BodySex::Female, true);
+        let extra = Head { extra_shapes: vec![("NoseUp".into(), 1.0)], shapes: vec![], parts: head.parts.iter().map(|p| HeadPart { extra_files: vec!["meshes/fixture/face.tri".into(), "gone.tri".into()], ..p.clone() }).collect(), ..head.clone() };
+        more.head = Some(std::sync::Arc::new(extra));
+        let shaped = worker.load(4, &paths, &more, false).unwrap();
+        assert!(item.iter().zip(shaped.scene.as_ref().unwrap().positions(1)).all(|(a, b)| (b[2] - a[2] - 6.0).abs() < 1e-4) && !shaped.scaled);
+        more.scales = vec![("NPC Head [Head]".into(), 2.0)];
+        let larger = worker.load(5, &paths, &more, false).unwrap();
+        assert!(larger.scaled, "no edit is to be made on it");
         assert!(worker.load(2, &paths, &request(BodySex::Female, false), false).unwrap().defaults.is_empty());
         assert!(worker.load(3, &paths, &request(BodySex::Male, true), false).unwrap().defaults.is_empty());
     }
@@ -5881,14 +5957,14 @@ pub(crate) mod tests {
             (changed, model.textures.len())
         };
         let overlay = |area| Overlay { area, layer: 0, texture: "textures/fixture/blue.dds".into(), colour: None, alpha: 1.0 };
-        let mut head = Head { sex: BodySex::Female, parts: vec![], skin: [155, 139, 132], hair: None, race: "NordRace".into(), shapes: vec![], makeup: vec![], overlays: vec![] };
+        let mut head = Head { sex: BodySex::Female, parts: vec![], skin: [155, 139, 132], hair: None, race: "NordRace".into(), shapes: vec![], extra_shapes: vec![], makeup: vec![], overlays: vec![] };
         assert!(!head.is_painted());
         head.overlays = vec![overlay(Area::Body)];
         assert_eq!(painted(&head), (vec![1, 4], 1), "the worn item's first skin and the default body");
         head.overlays = vec![overlay(Area::Hands), overlay(Area::Face)];
         assert_eq!(painted(&head), (vec![5, 7], 2));
         head.overlays.clear();
-        head.makeup = vec![TintMask { path: "fixture/blue.dds".into(), colour: [255, 0, 0], strength: 1.0 }];
+        head.makeup = vec![TintMask { path: "fixture/blue.dds".into(), colour: [255, 0, 0], strength: 1.0, skin: false }];
         assert!(head.is_painted());
         assert_eq!(painted(&head), (vec![7], 1));
     }
@@ -5900,7 +5976,7 @@ pub(crate) mod tests {
             items: vec!["meshes/cuirass.nif".into(), "meshes/boots.nif".into()],
             covers: vec![1 << 2, 1 << 7],
             defaults: vec![(2, 1 << 2), (3, 1 << 3), (4, 1 << 7)],
-            meshes: 5,
+            meshes: 5, scaled: false,
             pose: None,
             textures: Vec::new(),
             warnings: Vec::new(),
@@ -5957,7 +6033,7 @@ pub(crate) mod tests {
     #[test]
     fn coalescing_keeps_the_newest_render_and_everything_else_in_order() {
         let paths = fixture_install("preview_coalesce_unit");
-        let req = || Request { items: vec![], body: false, pose: true, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false };
+        let req = || Request { items: vec![], body: false, pose: true, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false, scales: Vec::new() };
         let load = |id| Job::Load { id, paths: Box::new(paths.clone()), request: req(), fresh: false };
         let render = |id, az| Job::Render { id, view: view(az) };
         let armours = || Job::Armours { what: Pick::Armour, plugin: "A.esp".into(), sex: BodySex::Female };
@@ -6014,7 +6090,7 @@ pub(crate) mod tests {
             items: vec!["meshes/belt.nif".into(), "meshes/pants.nif".into()],
             covers: vec![0, 0],
             defaults: vec![],
-            meshes: 3,
+            meshes: 3, scaled: false,
             pose: None,
             textures: vec![],
             warnings: vec![],
@@ -6079,7 +6155,7 @@ pub(crate) mod tests {
             items: vec!["meshes/belt.nif".into(), "meshes/pants.nif".into()],
             covers: vec![0, 0],
             defaults: vec![],
-            meshes: 3,
+            meshes: 3, scaled: false,
             pose: None,
             textures: vec![],
             warnings: vec![],
@@ -6148,7 +6224,7 @@ pub(crate) mod tests {
             items: vec!["meshes/belt.nif".into(), "meshes/pants.nif".into()],
             covers: vec![0, 0],
             defaults: vec![],
-            meshes: 3,
+            meshes: 3, scaled: false,
             pose: None,
             textures: vec![],
             warnings: vec![],
@@ -6224,7 +6300,7 @@ pub(crate) mod tests {
             items: vec!["meshes/belt.nif".into(), "meshes/pants.nif".into()],
             covers: vec![0, 0],
             defaults: vec![],
-            meshes: 3,
+            meshes: 3, scaled: false,
             pose: None,
             textures: vec![],
             warnings: vec![],
@@ -6315,7 +6391,7 @@ pub(crate) mod tests {
             items: vec!["meshes/belt.nif".into(), "meshes/pants.nif".into()],
             covers: vec![0, 0],
             defaults: vec![],
-            meshes: 3,
+            meshes: 3, scaled: false,
             pose: None,
             textures: vec![],
             warnings: vec![],
@@ -6478,7 +6554,7 @@ pub(crate) mod tests {
         let ctx = egui::Context::default();
         let mut preview = Preview::start(&ctx);
         preview.items = vec![Piece::file(Item::from("meshes/belt.nif"))];
-        preview.loaded = Some(Ok(Loaded { items: vec!["meshes/belt.nif".into()], covers: vec![0], defaults: vec![], meshes: 2, pose: None, textures: vec![], warnings: vec![], scene: Some(scene.clone()) }));
+        preview.loaded = Some(Ok(Loaded { items: vec!["meshes/belt.nif".into()], covers: vec![0], defaults: vec![], meshes: 2, scaled: false, pose: None, textures: vec![], warnings: vec![], scene: Some(scene.clone()) }));
         preview.selected = Some("meshes/belt.nif".into());
         preview.wrap = true;
         preview.wrap_set = WrapSettings { offset: 0.5, rigid: 1.0, refit: 0.0, ..WrapSettings::default() };
@@ -6504,7 +6580,7 @@ pub(crate) mod tests {
         let ctx = egui::Context::default();
         let mut preview = Preview::start(&ctx);
         preview.items = vec![Piece::file(Item::from("meshes/belt.nif")), Piece::file(Item::from("meshes/pants.nif"))];
-        preview.loaded = Some(Ok(Loaded { items: vec!["meshes/belt.nif".into(), "meshes/pants.nif".into()], covers: vec![0, 0], defaults: vec![], meshes: 3, pose: None, textures: vec![], warnings: vec![], scene: Some(scene.clone()) }));
+        preview.loaded = Some(Ok(Loaded { items: vec!["meshes/belt.nif".into(), "meshes/pants.nif".into()], covers: vec![0, 0], defaults: vec![], meshes: 3, scaled: false, pose: None, textures: vec![], warnings: vec![], scene: Some(scene.clone()) }));
         preview.selected = Some("meshes/belt.nif".into());
         preview.wrap = true;
         preview.wrap_set = WrapSettings { offset: 0.5, rigid: 1.0, refit: 1.0, body: false, stiffness: 0.0, ..WrapSettings::default() };
@@ -6547,7 +6623,7 @@ pub(crate) mod tests {
             items: vec!["meshes/belt.nif".into(), "meshes/pants.nif".into()],
             covers: vec![0, 0],
             defaults: vec![],
-            meshes: 3,
+            meshes: 3, scaled: false,
             pose: None,
             textures: vec![],
             warnings: vec![],
@@ -6642,7 +6718,7 @@ pub(crate) mod tests {
             std::sync::Arc::new(crate::gpu::Scene::from_model_clearance(&model, &[0], &[]))
         };
         let loaded = |scene: &std::sync::Arc<crate::gpu::Scene>| {
-            Some(Ok(Loaded { items: vec!["meshes/belt.nif".into()], covers: vec![0], defaults: vec![], meshes: 2, pose: None, textures: vec![], warnings: vec![], scene: Some(scene.clone()) }))
+            Some(Ok(Loaded { items: vec!["meshes/belt.nif".into()], covers: vec![0], defaults: vec![], meshes: 2, scaled: false, pose: None, textures: vec![], warnings: vec![], scene: Some(scene.clone()) }))
         };
         let dir = std::env::temp_dir().join(format!("arcanaeum-cuts-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6712,7 +6788,7 @@ pub(crate) mod tests {
             std::sync::Arc::new(crate::gpu::Scene::from_model_clearance(&model, &[0], &[]))
         };
         let loaded = |scene: &std::sync::Arc<crate::gpu::Scene>| {
-            Some(Ok(Loaded { items: vec!["meshes/belt.nif".into()], covers: vec![0], defaults: vec![], meshes: 2, pose: None, textures: vec![], warnings: vec![], scene: Some(scene.clone()) }))
+            Some(Ok(Loaded { items: vec!["meshes/belt.nif".into()], covers: vec![0], defaults: vec![], meshes: 2, scaled: false, pose: None, textures: vec![], warnings: vec![], scene: Some(scene.clone()) }))
         };
         let dir = std::env::temp_dir().join(format!("arcanaeum-persist-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6828,7 +6904,7 @@ pub(crate) mod tests {
     fn a_model_is_read_once_until_a_file_it_uses_changes() {
         let paths = fixture_install("preview_cache");
         let mut worker = Worker::new(Duration::from_secs(60));
-        let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false };
+        let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: false, sex: BodySex::Female, weight_zero: false, head: None, show_head: false, show_paint: false, scales: Vec::new() };
         let centre = |worker: &Worker| {
             let options = Options { width: 64, height: 64, supersample: 1, background: [0, 0, 0, 0], ..Options::default() };
             let image = render::render(&worker.current.as_ref().unwrap().model, &Camera::default(), &options);
@@ -6872,7 +6948,7 @@ pub(crate) mod tests {
             items: ["meshes/a.nif", "meshes/b.nif", "meshes/c.nif"].map(String::from).to_vec(),
             covers: vec![0; 3],
             defaults: Vec::new(),
-            meshes: 3,
+            meshes: 3, scaled: false,
             pose: None,
             textures: Vec::new(),
             warnings: Vec::new(),
@@ -7144,7 +7220,7 @@ pub(crate) mod tests {
         let paths = fixture_install("preview_sex_skeleton");
         let (jobs, replies) = start(10_000);
         for (id, sex, posed) in [(1, BodySex::Female, true), (2, BodySex::Male, false)] {
-            let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: true, sex, weight_zero: false, head: None, show_head: false, show_paint: false };
+            let request = Request { items: vec![Item::from("meshes/fixture/quad.nif")], body: false, pose: true, sex, weight_zero: false, head: None, show_head: false, show_paint: false, scales: Vec::new() };
             jobs.send(Job::Load { id, paths: Box::new(paths.clone()), request, fresh: false }).unwrap();
             let Reply::Loaded { result: Ok(loaded), .. } = next(&replies) else { panic!() };
             assert_eq!(loaded.pose.is_some(), posed, "{sex:?}");

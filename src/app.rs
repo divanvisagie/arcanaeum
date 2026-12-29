@@ -4,6 +4,7 @@
 //! the Characters tab only; the chosen view in the middle; a status bar. Plugins
 //! switched on or off wait for Apply (ADR-0006).
 
+use crate::dropdown::Dropdown;
 use std::path::PathBuf;
 
 use patina::frame::{self, TitleBar};
@@ -706,33 +707,24 @@ impl App {
     /// copy), and adds, renames and removes them (ADR-0049).
     fn install_menu(&self, ui: &mut egui::Ui, actions: &mut Vec<Do>) {
         let shown = self.config.shown;
-        egui::ComboBox::from_id_salt("install")
-            .selected_text(self.config.install().name.as_str())
-            .show_ui(ui, |ui| {
-                for (i, install) in self.config.installs.iter().enumerate() {
-                    if ui.selectable_label(i == shown, install.name.as_str()).clicked() {
-                        actions.push(Do::Install(TabAction::Show(i)));
-                    }
-                }
-                ui.separator();
-                if ui.button("Rename…").clicked() {
-                    actions.push(Do::Rename(shown));
-                    ui.close();
-                }
-                if ui.button("New Install…").clicked() {
-                    actions.push(Do::Install(TabAction::New));
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(self.config.installs.len() > 1, egui::Button::new("Remove Install"))
-                    .clicked()
-                {
-                    actions.push(Do::Install(TabAction::Close(shown)));
-                    ui.close();
-                }
-            })
-            .response
-            .on_hover_text("The copy of the game shown");
+        let names = || self.config.installs.iter().map(|i| i.name.as_str().into()).collect();
+        let (chosen, button) = Dropdown::new("install", self.config.install().name.as_str()).show_with(ui, Some(shown), names, |ui| {
+            ui.separator();
+            if ui.button("Rename…").clicked() {
+                actions.push(Do::Rename(shown));
+                ui.close();
+            }
+            if ui.button("New Install…").clicked() {
+                actions.push(Do::Install(TabAction::New));
+                ui.close();
+            }
+            if ui.add_enabled(self.config.installs.len() > 1, egui::Button::new("Remove Install")).clicked() {
+                actions.push(Do::Install(TabAction::Close(shown)));
+                ui.close();
+            }
+        });
+        actions.extend(chosen.map(|i| Do::Install(TabAction::Show(i))));
+        button.on_hover_text("The copy of the game shown");
     }
 
     /// The report for what's shown: the load order, or the open save.
