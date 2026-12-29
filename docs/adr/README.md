@@ -78,6 +78,7 @@ mechanics of adding one.
 | [0062](0062-work-a-characters-stats-out-as-the-game-does.md) | Work a character's stats out as the game does | Accepted |
 | [0063](0063-pick-weapons-in-a-tab-of-their-own.md) | Pick weapons in a tab of their own | Accepted |
 | [0064](0064-change-everything-racemenu-can-except-sculpting.md) | Change everything RaceMenu can, except sculpting | Accepted |
+| [0065](0065-show-a-characters-dialogue-as-a-tree-and-play-its-lines.md) | Show a character's dialogue as a tree, and play its lines | Accepted |
 
 ## Decision Relationship
 
@@ -153,4 +154,5 @@ flowchart TD
 - The command's pictures need more than a contact sheet of angles, or the overlay needs a second use → [ADR-0020](0020-draw-an-outfit-from-the-command-line-over-a-staging-folder.md).
 - A hair texture set (`TNAM`) or tint needs drawing, or a second kind of patch is wanted → [ADR-0012](0012-hide-hairs-with-a-patch-plugin.md).
 - Steam's copy or Windows needs a Play menu, or the launch command's arguments need to change → [ADR-0013](0013-start-the-game-through-the-installs-launch-command.md).
+- A line is missing from a character's dialogue or is said to be another's, a condition isn't decoded, or sound is needed elsewhere → [ADR-0065](0065-show-a-characters-dialogue-as-a-tree-and-play-its-lines.md).
 - Plugins need reordering, not just switching, or one backup proves too few → [ADR-0006](0006-switch-plugins-then-apply.md).

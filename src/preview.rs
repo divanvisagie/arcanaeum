@@ -67,16 +67,19 @@ enum SideTab {
     Character,
     /// What a plugin's character can do (ADR-0062).
     Stats,
+    /// What a plugin's character has to say, as a tree in the picture's place (ADR-0065).
+    Dialogue,
 }
 
 impl SideTab {
-    const ALL: [SideTab; 3] = [SideTab::Items, SideTab::Character, SideTab::Stats];
+    const ALL: [SideTab; 4] = [SideTab::Items, SideTab::Character, SideTab::Stats, SideTab::Dialogue];
 
     fn label(self) -> &'static str {
         match self {
             SideTab::Items => "Items",
             SideTab::Character => "Character",
             SideTab::Stats => "Stats",
+            SideTab::Dialogue => "Dialogue",
         }
     }
 }
@@ -1459,6 +1462,9 @@ pub struct Preview {
     look: Option<LookEditor>,
     /// What that character can do.
     stats: Option<StatsView>,
+    /// What that character has to say.
+    dialogue: crate::dialogue::DialogueView,
+    ctx: egui::Context,
     look_busy: bool,
     look_stale: bool,
     /// The list of the load order's characters, when it is open, and everyone in it once read.
@@ -1638,6 +1644,7 @@ impl Preview {
     fn start_polling(ctx: &egui::Context, poll: Duration) -> Self {
         let (jobs, inbox) = channel();
         let (outbox, replies) = channel();
+        let own = ctx.clone();
         let ctx = ctx.clone();
         let hair = crate::hair::HairPicker::start(&ctx);
         let (fit_jobs, fit_replies) = fitjob::start(&ctx);
@@ -1658,6 +1665,8 @@ impl Preview {
             paints_asked: false,
             look: None,
             stats: None,
+            dialogue: crate::dialogue::DialogueView::start(&own),
+            ctx: own,
             look_busy: false,
             look_stale: false,
             scaled: false,
@@ -1964,6 +1973,7 @@ impl Preview {
                 })),
             },
             "look": self.look.as_ref().map(|l| l.describe(worn_of(&self.items), self.painter.layers())),
+            "dialogue": if self.tab == SideTab::Dialogue && self.look.is_some() { Some(self.dialogue.describe()) } else { None },
             "browse": if self.browse { Some(self.browse_tab.label().to_lowercase()) } else { None },
             "picker": { "open": self.browse && self.browse_tab != BrowseTab::Npcs, "ready": self.picker_ready() },
             "cut": { "selected": crate::meshedit::count(&self.cut_sel), "front_only": self.cut_front, "removed": self.sculpt_scene().map(|scene| self.sculpt.removed_by_group(&scene).values().sum::<usize>()).unwrap_or(0) },
@@ -2004,6 +2014,7 @@ impl Preview {
         self.paints_asked = false;
         self.look = None;
         self.stats = None;
+        self.dialogue.forget();
         self.npcs = None;
         self.npcs_asked = false;
         self.stale = false;
@@ -2077,8 +2088,8 @@ impl Preview {
     /// Show a plugin's character as the load order has them, with what was adjusted here (ADR-0060).
     pub fn show_npc(&mut self, key: FormKey, paths: &GamePaths) {
         self.open_character(Who::Npc(key), self.sex, paths);
-        // Going through characters by their stats stays on them.
-        if self.tab != SideTab::Stats {
+        // Going through characters by their stats or their dialogue stays on it.
+        if !matches!(self.tab, SideTab::Stats | SideTab::Dialogue) {
             self.tab = SideTab::Character;
         }
     }
@@ -2117,6 +2128,7 @@ impl Preview {
     pub fn reload(&mut self, paths: &GamePaths) {
         self.paints_asked = false;
         self.npcs_asked = false;
+        self.dialogue.forget();
         if !self.items.is_empty() {
             self.load(paths, true);
         }
@@ -2656,6 +2668,7 @@ impl Preview {
             });
             return;
         }
+        self.open_dialogue(paths);
         egui::Panel::right("preview-report")
             .default_size(460.0)
             .resizable(true)
@@ -2678,6 +2691,10 @@ impl Preview {
                 }
                 if self.tab == SideTab::Stats {
                     self.stats_ui(ui);
+                    return;
+                }
+                if self.tab == SideTab::Dialogue {
+                    self.dialogue_ui(ui);
                     return;
                 }
                 // Three areas with a bar between each to drag: the list, the details, the textures.
@@ -2705,6 +2722,10 @@ impl Preview {
                     self.report_ui(ui, colours);
                 });
             });
+        if self.tab == SideTab::Dialogue && self.look.is_some() {
+            self.dialogue.canvas(ui);
+            return;
+        }
         if self.items.is_empty() {
             if self.notices.is_empty() {
                 ui.add_space(8.0);
@@ -2726,6 +2747,25 @@ impl Preview {
                 stats.ui(ui);
             }
             _ => drop(ui.add(egui::Label::new(egui::RichText::new("Choose a character on the NPCs tab on the left to see their level, skills, spells and perks.").weak()).wrap())),
+        }
+    }
+
+    /// Have the open character's dialogue read, once its tab is shown.
+    fn open_dialogue(&mut self, paths: &GamePaths) {
+        if let Some(look) = self.look.as_ref().filter(|_| self.tab == SideTab::Dialogue) {
+            self.dialogue.open(&look.key, paths);
+        }
+    }
+
+    /// The Dialogue tab (ADR-0065); the tree itself is where the picture is.
+    fn dialogue_ui(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        match &self.look {
+            Some(look) => {
+                ui.heading(&look.name);
+                self.dialogue.side(ui);
+            }
+            None => drop(ui.add(egui::Label::new(egui::RichText::new("Choose a character on the NPCs tab on the left to see what they have to say.").weak()).wrap())),
         }
     }
 
@@ -4073,7 +4113,7 @@ impl Preview {
 
     /// Nothing is loading, being read from a save, or being fitted: what is on screen is the answer to what was asked.
     pub fn idle(&self) -> bool {
-        !self.loading && !self.stale && !self.painter.is_saving() && self.dressing.is_none() && self.in_flight.is_none() && !self.fit_busy()
+        !self.loading && !self.stale && !self.painter.is_saving() && self.dressing.is_none() && self.in_flight.is_none() && !self.fit_busy() && !(self.tab == SideTab::Dialogue && self.dialogue.busy())
     }
 
     /// An item's name as the list shows it: its armour's name, else its file name.
@@ -4520,7 +4560,7 @@ impl Preview {
                 Ok(json!({ "ok": true, "selected": crate::meshedit::count(&self.cut_sel), "cut": cut }))
             }
             "tab" => {
-                let name = text("name").ok_or("tab needs name=items|character|stats|armour|weapons|npcs")?;
+                let name = text("name").ok_or("tab needs name=items|character|stats|dialogue|armour|weapons|npcs")?;
                 if let Some(tab) = BrowseTab::ALL.into_iter().find(|t| t.label().eq_ignore_ascii_case(name)) {
                     (self.browse, self.browse_tab) = (true, tab);
                     return Ok(json!({ "ok": true, "tab": tab.label().to_lowercase() }));
@@ -4560,6 +4600,16 @@ impl Preview {
                     stats.set_level(level as u16);
                 }
                 Ok(json!({ "ok": true, "stats": stats.describe() }))
+            }
+            // What the character shown has to say (ADR-0065): see DialogueView::remote.
+            "dialogue" => {
+                if self.look.is_none() {
+                    return Err("no plugin's character is open: open_npc first".into());
+                }
+                self.tab = SideTab::Dialogue;
+                self.open_dialogue(paths);
+                let ctx = self.ctx.clone();
+                Ok(json!({ "ok": true, "dialogue": self.dialogue.remote(args, &ctx)? }))
             }
             "look" => {
                 let look = self.look.as_mut().ok_or("no plugin's character is open: open_npc first")?;
@@ -4635,7 +4685,7 @@ impl Preview {
                 }
                 Ok(json!({ "ok": true, "reloading": reload }))
             }
-            other => Err(format!("unknown command {other:?} (ping state snapshot wait characters open_outfit select tool fit apply cancel move scale install uninstall collide over visibility camera focus reset undo redo brush view tab paint npcs open_npc look)")),
+            other => Err(format!("unknown command {other:?} (ping state snapshot wait characters open_outfit select tool fit apply cancel move scale install uninstall collide over visibility camera focus reset undo redo brush view tab paint npcs open_npc look stats dialogue)")),
         }
     }
 

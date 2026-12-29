@@ -11,6 +11,7 @@ mod character;
 mod clearance;
 mod config;
 mod control;
+mod dialogue;
 mod dropdown;
 mod edits;
 mod fitjob;
@@ -33,6 +34,7 @@ mod sculpt;
 mod shot;
 mod shrink;
 mod table;
+mod voice;
 
 /// The app id, which Wayland matches to the installed launcher for the icon.
 const APP_ID: &str = "com.github.divanvisagie.Arcanaeum";

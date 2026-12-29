@@ -39,6 +39,8 @@ image = { version = "0.23", default-features = false, features = [
 dirs = "5.0.0"
 rust-ini = "0.19"
 rayon = "1"
+# Plays the characters' lines (ADR-0065); as in UnAmp.
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "wav"] }
 
 [profile.dev]
 # Arcanaeum's own code is optimised a little even in a dev build: the fit, the clearance and the brush loop over tens of thousands of
