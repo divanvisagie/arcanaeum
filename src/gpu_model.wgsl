@@ -16,7 +16,7 @@ struct Globals {
     scale: vec4<f32>,
     key: vec4<f32>,
     fill: vec4<f32>,
-    // x: the clearance overlay's margin in game units; 0 is off.
+    // x: the clearance overlay's margin in game units; 0 is off. y: how much of a plant to show, from the ground up; 0 is all.
     overlay: vec4<f32>,
 };
 
@@ -69,8 +69,7 @@ struct VOut {
     @location(4) hair: f32,
 };
 
-@vertex
-fn vs(v: VIn) -> VOut {
+fn seen(v: VIn) -> VOut {
     let q = v.pos - g.center.xyz;
     var o: VOut;
     // Orthographic, like the CPU preview: nearer is smaller z. An underlay (the body) is pushed back.
@@ -82,6 +81,31 @@ fn vs(v: VIn) -> VOut {
     o.clear = v.clear;
     o.hair = v.hair;
     return o;
+}
+
+@vertex
+fn vs(v: VIn) -> VOut {
+    return seen(v);
+}
+
+// A thing standing in a landscape (ADR-0067): the same vertices, moved, turned and scaled by the rows of the instance's transform.
+struct Placed {
+    @location(5) x: vec4<f32>,
+    @location(6) y: vec4<f32>,
+    @location(7) z: vec4<f32>,
+    // x: 1 for a plant.
+    @location(8) what: vec4<f32>,
+};
+
+@vertex
+fn vs_placed(v: VIn, p: Placed) -> VOut {
+    var moved = v;
+    let at = vec4<f32>(v.pos, 1.0);
+    moved.pos = vec3<f32>(dot(p.x, at), dot(p.y, at), dot(p.z, at));
+    moved.nrm = vec3<f32>(dot(p.x.xyz, v.nrm), dot(p.y.xyz, v.nrm), dot(p.z.xyz, v.nrm));
+    // How high up a plant this is, for showing only the foot of it.
+    moved.clear = (moved.pos.z - p.z.w) * p.what.x;
+    return seen(moved);
 }
 
 // The mesh view (an item's edges drawn over it): the same vertices, pulled a little towards the camera so a line does not fight the
@@ -119,6 +143,9 @@ fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if g.overlay.y > 0.0 && i.clear > g.overlay.y {
+        discard;
+    }
     let flags = u32(part.misc.w);
     var base = textureSample(diffuse_tex, samp, i.uv);
     if (flags & BROKEN) != 0u {

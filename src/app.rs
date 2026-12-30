@@ -43,6 +43,8 @@ enum Selection {
     Characters,
     /// The model preview (ADR-0009).
     Preview,
+    /// A stretch of Skyrim to put things down in (ADR-0067).
+    Places,
     Save(PathBuf),
 }
 
@@ -198,6 +200,7 @@ pub struct App {
     loader: Loader,
     /// The model preview's worker and what it shows (ADR-0009).
     preview: Preview,
+    places: crate::places::Places,
     /// The game's files once looked for: its paths, or why it wasn't found.
     game: Option<Result<GamePaths, String>>,
     /// Data, Plugins.txt and Skyrim.ccc once read.
@@ -257,6 +260,7 @@ impl App {
             skin_colours: SkinColours::default(),
             loader: Loader::start(ctx),
             preview: Preview::start(ctx),
+            places: crate::places::Places::start(ctx),
             game: None,
             setup: None,
             folder: None,
@@ -299,9 +303,10 @@ impl App {
             Selection::LoadOrder => "load order".to_string(),
             Selection::Characters => "characters".to_string(),
             Selection::Preview => "model preview".to_string(),
+            Selection::Places => "places".to_string(),
             Selection::Save(path) => format!("save {}", path.display()),
         };
-        serde_json::json!({ "ok": true, "view": view, "idle": self.preview.idle() && !self.loader.busy(), "preview": self.preview.describe() })
+        serde_json::json!({ "ok": true, "view": view, "idle": self.preview.idle() && !self.places.busy() && !self.loader.busy(), "preview": self.preview.describe(), "places": self.places.describe() })
     }
 
     /// What a client of the control socket asks the window to do, as the user would (ADR-0033): list the characters, open one's outfit,
@@ -334,6 +339,11 @@ impl App {
                 self.act(ctx, Do::Select(Selection::Save(path)));
                 self.act(ctx, outfit);
                 serde_json::json!({ "ok": true, "character": name, "save": file })
+            }
+            "place" => {
+                let Some(paths) = self.paths().cloned() else { return failure("the game wasn't found; the landscape is read from its files") };
+                self.selection = Selection::Places;
+                self.places.remote(args, &paths).unwrap_or_else(failure)
             }
             _ => {
                 let Some(paths) = self.paths().cloned() else { return failure("the game wasn't found; the preview reads its files") };
@@ -734,7 +744,7 @@ impl App {
                 .order_rows()
                 .map(|rows| analysis::report("Load order", &rows)),
             Selection::Preview => self.preview.report(),
-            Selection::Characters => None,
+            Selection::Characters | Selection::Places => None,
             Selection::Save(_) => {
                 let save = self.open_save()?;
                 let h = &save.save.header;
@@ -778,6 +788,7 @@ impl App {
         self.analysis = None;
         self.save_image = None;
         self.preview.reset();
+        self.places.reset();
         self.find_game();
     }
 
@@ -977,6 +988,7 @@ impl App {
                 }
                 if let Some(paths) = self.paths().cloned() {
                     self.preview.reload(&paths);
+                    self.places.reset();
                 }
             }
             Do::Select(selection) => {
@@ -1086,7 +1098,7 @@ impl App {
         }
         let current = match &self.selection {
             Selection::Save(path) => Some(path),
-            Selection::LoadOrder | Selection::Characters | Selection::Preview => None,
+            Selection::LoadOrder | Selection::Characters | Selection::Preview | Selection::Places => None,
         };
         egui::ScrollArea::vertical()
             .auto_shrink(false)
@@ -1146,20 +1158,14 @@ impl App {
                     self.loader.send(Command::ReadSetup(paths));
                 }
             }
-            Some(Err(e)) => {
-                ui.add_space(6.0);
-                ui.heading("Skyrim Special Edition wasn't found");
-                ui.label(e);
-                ui.weak("The preview reads models and textures from the game's files; set its folder in Settings.");
-            }
-            None => {
-                ui.centered_and_justified(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.weak("Looking for Skyrim Special Edition…");
-                    });
-                });
-            }
+            other => no_game(ui, other),
+        }
+    }
+
+    fn places_view(&mut self, ui: &mut egui::Ui) {
+        match self.game.clone() {
+            Some(Ok(paths)) => self.places.ui(ui, &paths),
+            other => no_game(ui, other),
         }
     }
 
@@ -1391,7 +1397,7 @@ impl App {
             self.notice = None;
         }
         ui.horizontal(|ui| {
-            if self.loader.busy() || self.preview.busy() {
+            if self.loader.busy() || self.preview.busy() || self.places.busy() {
                 ui.spinner();
             }
             if let Some(error) = self.error.clone() {
@@ -1680,6 +1686,7 @@ impl App {
         let titles = [
             "Characters".to_string(),
             "Model Preview".to_string(),
+            "Places".to_string(),
             match self.pending.len() {
                 0 => "Load Order".to_string(),
                 n => format!("Load Order ({n})"),
@@ -1688,7 +1695,8 @@ impl App {
         let shown = match self.selection {
             Selection::Characters | Selection::Save(_) => 0,
             Selection::Preview => 1,
-            Selection::LoadOrder => 2,
+            Selection::Places => 2,
+            Selection::LoadOrder => 3,
         };
         let mut tab = None;
         if self.closing == Closing::No && self.settings.is_none() && self.renaming.is_none() {
@@ -1724,6 +1732,7 @@ impl App {
                     None => Selection::Characters,
                 },
                 1 => Selection::Preview,
+                2 => Selection::Places,
                 _ => Selection::LoadOrder,
             })),
             Some(TabAction::New) => actions.push(Do::Install(TabAction::New)),
@@ -1753,6 +1762,7 @@ impl App {
         egui::CentralPanel::default().show(ui, |ui| match self.selection {
             Selection::LoadOrder => self.load_order_view(ui, &mut actions),
             Selection::Preview => self.preview_view(ui),
+            Selection::Places => self.places_view(ui),
             Selection::Characters => {
                 ui.centered_and_justified(|ui| ui.weak("Pick a save from the list."));
             }
@@ -1771,6 +1781,26 @@ impl App {
 }
 
 /// "1 change", "3 changes".
+/// In place of a view that reads the game's files, when there is no game to read them from yet.
+fn no_game(ui: &mut egui::Ui, game: Option<Result<GamePaths, String>>) {
+    match game {
+        Some(Err(e)) => {
+            ui.add_space(6.0);
+            ui.heading("Skyrim Special Edition wasn't found");
+            ui.label(e);
+            ui.weak("This reads models and textures from the game's files; set its folder in Settings.");
+        }
+        _ => {
+            ui.centered_and_justified(|ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak("Looking for Skyrim Special Edition…");
+                });
+            });
+        }
+    }
+}
+
 /// An Argonian or a Khajiit, whose own bodies the preview doesn't have.
 pub(crate) fn is_beast(h: &saves::SaveHeader) -> bool {
     let race = &h.player_race_editor_id;

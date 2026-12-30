@@ -29,6 +29,7 @@ mod lookedit;
 mod mod_search;
 mod npcstats;
 mod paintedit;
+mod places;
 mod preview;
 mod sculpt;
 mod shot;

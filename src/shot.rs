@@ -32,6 +32,8 @@ const USAGE: &str = "usage: arcanaeum shot --out FILE.png [options]
   --character NAME      draw what that character wears in their newest save
   --npc NAME            draw a character of the game or a mod, by editor ID or exact name (ADR-0060)
   --save FILE           draw what the character wears in that save (a path, or part of a save's file name)
+  --place NAME          draw a place on the map, or a spot saved in the Places tab with what is put down there (ADR-0067); --no-plants
+                        leaves the trees out, --trunks shows only the foot of them, --zoom 1 is some 170 metres across
   --model PATH          also draw this model, as a game path (meshes/...); repeatable
   --replace OLD=NEW     draw the model OLD of the outfit from NEW instead; repeatable
   --overlay DIR         look in DIR (laid out like Data) before the install's files; repeatable
@@ -59,6 +61,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut install_name: Option<String> = None;
     let (mut outfit, mut character, mut save_query): (bool, Option<String>, Option<String>) = (false, None, None);
     let mut npc: Option<String> = None;
+    let (mut place, mut plants, mut trunks): (Option<String>, bool, bool) = (None, true, false);
     let mut models: Vec<String> = Vec::new();
     let mut replace: Vec<(String, String)> = Vec::new();
     let mut overlays: Vec<PathBuf> = Vec::new();
@@ -79,6 +82,9 @@ pub fn run(args: &[String]) -> i32 {
                 "--outfit" => outfit = true,
                 "--character" => character = Some(value("--character")?),
                 "--npc" => npc = Some(value("--npc")?),
+                "--place" => place = Some(value("--place")?),
+                "--no-plants" => plants = false,
+                "--trunks" => trunks = true,
                 "--save" => save_query = Some(value("--save")?),
                 "--model" => models.push(value("--model")?),
                 "--replace" => {
@@ -134,6 +140,18 @@ pub fn run(args: &[String]) -> i32 {
         Err(e) => return fail(&e),
     };
     let paths = game::paths(&game);
+
+    if let Some(place) = &place {
+        let ask = crate::places::PlaceShot { place, views: &views, size, zoom, elevation, plants, trunks, out: &out };
+        return match crate::places::shot(&paths, &ask) {
+            Ok(notes) => {
+                notes.iter().for_each(|n| eprintln!("note: {n}"));
+                println!("wrote {} ({} views of {size} px)", out.display(), views.len());
+                0
+            }
+            Err(e) => fail(&e),
+        };
+    }
 
     // Which save, if any: a file, the newest of a character, or the newest of all.
     let mut save: Option<PathBuf> = None;

@@ -5458,6 +5458,13 @@ fn model_key(path: &str) -> String {
 /// Draws `options` on the GPU, offscreen, and writes the pictures side by side to `options.out`. Reads only.
 /// Returns what there is to tell: what an outfit leaves out, files that couldn't be read, a `replace` that
 /// matched nothing. Needs a GPU adapter (a software Vulkan will do).
+/// The GPU, without a window.
+pub fn headless_gpu() -> Result<(wgpu::Device, wgpu::Queue), String> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).map_err(|e| format!("no GPU adapter: {e}"))?;
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).map_err(|e| format!("no GPU device: {e}"))
+}
+
 pub fn render_shot(o: &ShotOptions) -> Result<Vec<String>, String> {
     let mut worker = Worker::new(Duration::from_secs(60));
     worker.overlays = o.overlays.clone();
@@ -5509,9 +5516,7 @@ pub fn render_shot(o: &ShotOptions) -> Result<Vec<String>, String> {
             Err(e) => notes.push(format!("{}: {e}", file.display())),
         }
     }
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).map_err(|e| format!("no GPU adapter: {e}"))?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).map_err(|e| format!("no GPU device: {e}"))?;
+    let (device, queue) = headless_gpu()?;
     let mut offscreen = crate::gpu::Offscreen::new(&device, &queue);
     offscreen.hidden = covered;
     offscreen.clearance = o.clearance;

@@ -80,6 +80,7 @@ mechanics of adding one.
 | [0064](0064-change-everything-racemenu-can-except-sculpting.md) | Change everything RaceMenu can, except sculpting | Accepted |
 | [0065](0065-show-a-characters-dialogue-as-a-tree-and-play-its-lines.md) | Show a character's dialogue as a tree, and play its lines | Accepted |
 | [0066](0066-list-everything-recorded-in-a-characters-voice.md) | List everything recorded in a character's voice | Accepted |
+| [0067](0067-place-things-in-the-world-in-a-places-tab.md) | Place things in the world in a Places tab | Accepted |
 
 ## Decision Relationship
 
@@ -157,3 +158,4 @@ flowchart TD
 - Steam's copy or Windows needs a Play menu, or the launch command's arguments need to change → [ADR-0013](0013-start-the-game-through-the-installs-launch-command.md).
 - A line is missing from a character's dialogue or is said to be another's, a condition isn't decoded, or sound is needed elsewhere → [ADR-0065](0065-show-a-characters-dialogue-as-a-tree-and-play-its-lines.md).
 - Plugins need reordering, not just switching, or one backup proves too few → [ADR-0006](0006-switch-plugins-then-apply.md).
+- Interiors, the navmesh or a plugin written straight from the Places tab are wanted, or its files' format changes → [ADR-0067](0067-place-things-in-the-world-in-a-places-tab.md).

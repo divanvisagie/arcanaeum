@@ -19,6 +19,9 @@ use egui_wgpu::{CallbackTrait, ScreenDescriptor};
 use skyplug_core::render::{Camera, Model, Texture, Tint};
 use wgpu::util::DeviceExt;
 
+/// Many copies of many models standing in a landscape (ADR-0067).
+pub mod field;
+
 const MSAA: u32 = 4;
 const COLOUR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -57,7 +60,7 @@ struct Globals {
     scale: [f32; 4],
     key: [f32; 4],
     fill: [f32; 4],
-    /// x: the clearance overlay's margin in game units; 0 turns the overlay off.
+    /// x: the clearance overlay's margin in game units; 0 turns the overlay off. y: how much of a plant is shown ([`field::View::trunks`]).
     overlay: [f32; 4],
 }
 
@@ -610,6 +613,9 @@ pub struct GpuResources {
     blit_uniform: wgpu::Buffer,
     /// By `blend * 2 + double_sided`.
     pipelines: [wgpu::RenderPipeline; 4],
+    /// The same for things that stand in a landscape, many copies in one draw.
+    placed_pipelines: [wgpu::RenderPipeline; 4],
+    fields: Vec<field::Uploaded>,
     /// Lines: an item's edges over its surface (the mesh view).
     wire_pipeline: wgpu::RenderPipeline,
     blit: wgpu::RenderPipeline,
@@ -801,11 +807,14 @@ impl GpuResources {
         });
         let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32, 4 => Float32];
         let vertex_layout = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs };
-        let make = |blend: bool, double_sided: bool| {
+        let instance_attrs = field::instance_attrs();
+        let instance_layout = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<field::Instance>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &instance_attrs };
+        let make = |blend: bool, double_sided: bool, placed: bool| {
+            let both = [vertex_layout.clone(), instance_layout.clone()];
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("model"),
                 layout: Some(&model_layout),
-                vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[vertex_layout.clone()] },
+                vertex: wgpu::VertexState { module: &shader, entry_point: Some(if placed { "vs_placed" } else { "vs" }), compilation_options: Default::default(), buffers: if placed { &both } else { &both[..1] } },
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     front_face: wgpu::FrontFace::Ccw,
@@ -834,7 +843,8 @@ impl GpuResources {
                 cache: None,
             })
         };
-        let pipelines = [make(false, false), make(false, true), make(true, false), make(true, true)];
+        let all = |placed| [make(false, false, placed), make(false, true, placed), make(true, false, placed), make(true, true, placed)];
+        let (pipelines, placed_pipelines) = (all(false), all(true));
         let wire_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("mesh view"),
             layout: Some(&model_layout),
@@ -875,7 +885,35 @@ impl GpuResources {
             cache: None,
         });
         let white = upload_texture(device, queue, &Texture::solid([255, 255, 255, 255]), true);
-        GpuResources { globals_buf, globals_bind, part_layout, blit_layout, sampler, blit_sampler, blit_uniform, pipelines, wire_pipeline, blit, white, uploaded: None, target: None, textures: HashMap::new(), keep_textures: false }
+        GpuResources { globals_buf, globals_bind, part_layout, blit_layout, sampler, blit_sampler, blit_uniform, pipelines, placed_pipelines, fields: Vec::new(), wire_pipeline, blit, white, uploaded: None, target: None, textures: HashMap::new(), keep_textures: false }
+    }
+
+    /// What the shader reads for a mesh: its material and its textures, sent to the GPU if they aren't there yet.
+    fn bind_part(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, p: &ScenePart) -> wgpu::BindGroup {
+        let (cache, white) = (&mut self.textures, &self.white);
+        let mut view_of = |t: &Option<Arc<Texture>>, srgb: bool| -> wgpu::TextureView {
+            match t {
+                Some(tex) => cache
+                    .entry((Arc::as_ptr(tex) as usize, srgb))
+                    .or_insert_with(|| (tex.clone(), upload_texture(device, queue, tex, srgb)))
+                    .1
+                    .clone(),
+                None => white.clone(),
+            }
+        };
+        let diffuse = view_of(&p.diffuse, true);
+        let normal = view_of(&p.normal, false);
+        let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("part"), contents: bytemuck::bytes_of(&p.uniform), usage: wgpu::BufferUsages::UNIFORM });
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("part"),
+            layout: &self.part_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&diffuse) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&normal) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        })
     }
 
     fn ensure_scene(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) {
@@ -905,33 +943,9 @@ impl GpuResources {
         if self.keep_textures && self.textures.len() > 800 {
             self.textures.clear();
         }
-        let white = self.white.clone();
         let mut parts = Vec::new();
         for p in &scene.parts {
-            let cache = &mut self.textures;
-            let mut view_of = |t: &Option<Arc<Texture>>, srgb: bool| -> wgpu::TextureView {
-                match t {
-                    Some(tex) => cache
-                        .entry((Arc::as_ptr(tex) as usize, srgb))
-                        .or_insert_with(|| (tex.clone(), upload_texture(device, queue, tex, srgb)))
-                        .1
-                        .clone(),
-                    None => white.clone(),
-                }
-            };
-            let diffuse = view_of(&p.diffuse, true);
-            let normal = view_of(&p.normal, false);
-            let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("part"), contents: bytemuck::bytes_of(&p.uniform), usage: wgpu::BufferUsages::UNIFORM });
-            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("part"),
-                layout: &self.part_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&diffuse) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&normal) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                ],
-            });
+            let bind = self.bind_part(device, queue, p);
             let indices = scene.shown(p);
             let wire = edges_of(&indices);
             parts.push(GpuPart {
@@ -952,7 +966,7 @@ impl GpuResources {
         // What the scene before had and this one doesn't goes. What both have was not sent again: painting changes a few textures of many.
         if !self.keep_textures {
             let used: std::collections::HashSet<usize> = scene.parts.iter().flat_map(|p| [&p.diffuse, &p.normal]).flatten().map(|t| Arc::as_ptr(t) as usize).collect();
-            self.textures.retain(|(texture, _), _| used.contains(texture));
+            self.textures.retain(|(texture, _), _| used.contains(texture)); // a landscape's are sent again when it is next drawn
         }
         self.uploaded = Some(Uploaded { id: scene.id, version: scene.version.load(Ordering::Acquire), topology: scene.topology.load(Ordering::Acquire), parts });
     }
@@ -967,6 +981,11 @@ impl GpuResources {
 
     /// The camera's frame for `scene` at `size`, as the CPU preview lays it out.
     fn globals(scene: &Scene, camera: &Camera, pan: [f32; 2], size: [u32; 2], clearance: f32) -> Globals {
+        Self::globals_at(scene.center, scene.radius, camera, pan, size, clearance)
+    }
+
+    /// The same for a view of what is within `radius` of `middle`.
+    fn globals_at(middle: [f32; 3], radius: f32, camera: &Camera, pan: [f32; 2], size: [u32; 2], clearance: f32) -> Globals {
         let (az, el) = (camera.azimuth.to_radians(), camera.elevation.to_radians());
         let toward = [az.sin() * el.cos(), az.cos() * el.cos(), el.sin()];
         let f = [-toward[0], -toward[1], -toward[2]];
@@ -978,7 +997,7 @@ impl GpuResources {
         let right = norm(cross(f, [0.0, 0.0, 1.0]));
         let up = cross(right, f);
         let (w, h) = (size[0] as f32, size[1] as f32);
-        let scale_px = w.min(h) / (2.0 * scene.radius) * 0.96 * camera.zoom.max(0.01);
+        let scale_px = w.min(h) / (2.0 * radius) * 0.96 * camera.zoom.max(0.01);
         let mix = |a: [f32; 3], sa: f32, b: [f32; 3], sb: f32, c: [f32; 3], sc: f32| norm([a[0] * sa + b[0] * sb + c[0] * sc, a[1] * sa + b[1] * sb + c[1] * sc, a[2] * sa + b[2] * sb + c[2] * sc]);
         let key = mix(right, -0.35, up, 0.55, toward, 0.8);
         let fill = mix(right, 0.6, up, -0.15, toward, 0.35);
@@ -986,14 +1005,14 @@ impl GpuResources {
         Globals {
             // The view's centre, moved along the screen's right and up by the pan (in game units; the middle-button drag).
             center: v4([
-                scene.center[0] + right[0] * pan[0] + up[0] * pan[1],
-                scene.center[1] + right[1] * pan[0] + up[1] * pan[1],
-                scene.center[2] + right[2] * pan[0] + up[2] * pan[1],
+                middle[0] + right[0] * pan[0] + up[0] * pan[1],
+                middle[1] + right[1] * pan[0] + up[1] * pan[1],
+                middle[2] + right[2] * pan[0] + up[2] * pan[1],
             ]),
             right: v4(right),
             up: v4(up),
             toward: v4(toward),
-            scale: [scale_px / (w / 2.0), scale_px / (h / 2.0), 1.0 / (8.0 * scene.radius), 0.0],
+            scale: [scale_px / (w / 2.0), scale_px / (h / 2.0), 1.0 / (8.0 * radius), 0.0],
             key: v4(key),
             fill: v4(fill),
             overlay: [clearance, 0.0, 0.0, 0.0],
@@ -1107,6 +1126,18 @@ impl CallbackTrait for Paint {
     }
 }
 
+/// A picture whose colour is already multiplied by its alpha, over a background.
+fn over((w, h, mut px): (u32, u32, Vec<u8>), background: [u8; 3]) -> (u32, u32, Vec<u8>) {
+    for p in px.chunks_exact_mut(4) {
+        let a = p[3] as f32 / 255.0;
+        for k in 0..3 {
+            p[k] = (p[k] as f32 + background[k] as f32 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+        }
+        p[3] = 255;
+    }
+    (w, h, px)
+}
+
 /// Offscreen rendering with the same pipelines and render pass as the window: keeps the pipelines, the
 /// uploaded scene and the target between pictures, so repeated pictures cost what frames cost.
 /// For tests and for looking at the result without a window.
@@ -1133,15 +1164,7 @@ impl Offscreen {
 
     /// `scene` from `camera` at `size`, read back: RGBA, straight alpha over `background`.
     pub fn image(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene, camera: &Camera, size: [u32; 2], background: [u8; 3]) -> (u32, u32, Vec<u8>) {
-        let (w, h, mut px) = self.draw(device, queue, scene, camera, size);
-        for p in px.chunks_exact_mut(4) {
-            let a = p[3] as f32 / 255.0;
-            for k in 0..3 {
-                p[k] = (p[k] as f32 + background[k] as f32 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
-            }
-            p[3] = 255;
-        }
-        (w, h, px)
+        over(self.draw(device, queue, scene, camera, size), background)
     }
 
     /// `scene` from `camera` at `size`, read back with its transparency: RGBA, straight alpha (what egui's
@@ -1166,9 +1189,15 @@ impl Offscreen {
         let res = &mut self.res;
         res.ensure_scene(device, queue, scene);
         res.ensure_target(device, size);
-        let target_size = res.target.as_ref().expect("made above").size;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("offscreen preview") });
         res.render(&mut encoder, queue, scene, camera, pan, &hidden, None, None, clearance);
+        self.read_back(device, queue, encoder)
+    }
+
+    /// Run what was drawn into the target and read it back.
+    fn read_back(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mut encoder: wgpu::CommandEncoder) -> (u32, u32, Vec<u8>) {
+        let res = &self.res;
+        let target_size = res.target.as_ref().expect("made before drawing").size;
         let (w, h) = (target_size[0], target_size[1]);
         let padded = (w * 4).div_ceil(256) * 256;
         let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("readback"), size: (padded * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
