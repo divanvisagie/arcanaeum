@@ -299,7 +299,9 @@ fn bare(area: &Area) -> (Vec<Arc<Scene>>, Vec<Thing>) {
 fn class_of(base: &Base) -> Option<Class> {
     let m = &base.model;
     // The game's effects are planes of mist and light that would hide what is behind them.
-    if base.marker || m.is_empty() || m.contains("marker") || m.starts_with("meshes\\effects\\") || m.starts_with("meshes\\sky\\") {
+    // "Marker" in a name means nothing to see, except at these: their models are the thing itself (TanningRackMarker.nif).
+    let station = &base.kind == b"FURN" && ["tanningrack", "smelter", "forgemarker", "skyforge", "oven"].iter().any(|n| m.contains(n));
+    if base.marker || m.is_empty() || (m.contains("marker") && !station) || m.starts_with("meshes\\effects\\") || m.starts_with("meshes\\sky\\") {
         return None;
     }
     if m.starts_with("meshes\\water\\") {
@@ -2248,6 +2250,13 @@ mod tests {
         without_built(&mut area, &built(&dir));
         assert_eq!(area.things.iter().map(|t| t.key.clone()).collect::<Vec<_>>(), [key("a.esp", 5), key("mine.esp", 0x777)]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tanning_rack_is_seen_though_its_model_is_called_a_marker() {
+        let base = |model: &str| Base { kind: *b"FURN", model: model.into(), ..Base::default() };
+        assert_eq!(class_of(&base("meshes\\furniture\\tanningrackmarker.nif")), Some(Class::Solid));
+        assert_eq!(class_of(&base("meshes\\furniture\\wallleanmarker.nif")), None);
     }
 
     #[test]
