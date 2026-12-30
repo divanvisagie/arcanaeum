@@ -27,7 +27,9 @@ The game's recordings are xWMA inside `.fuz` files. symphonia, which rodio decod
 - **The canvas is Gainwire's look, painted here** (`src/dialogue.rs`): its grid, headers, ports and wires, without editing. It adds zoom.
 - **A topic is drawn once**, after the line that gets there in the fewest steps. Any other way to it ends in a small node that takes you there,
   so loops and shared menus end. Lines without a prompt have sections of their own, by kind, away from the tree.
-- **It is read on a thread of its own**, the whole load order's at once, and kept for the next character until the preview is reloaded.
+- **It is read on a thread of its own**, the whole load order's at once, and kept for the next character until the preview is reloaded
+  or **Refresh**, over the tree, is pressed. That reads only the dialogue again, and keeps the place, the ticks and the chosen line, to look at
+  a mod while it is being made (2026-12-30).
 - **rodio plays, as in UnAmp**, and the `ffmpeg` program unpacks xWMA, as in the voice picker and skyvoice. A decoder of our own for one old
   format, or linking FFmpeg's libraries, is more than a play button is worth. The whole file is decoded first: the times inside xWMA drift.
 - **A line with no recording keeps its button**, disabled, and says so. If only the number of a file fits, and not its name, it plays but the

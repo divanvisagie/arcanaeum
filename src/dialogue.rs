@@ -450,6 +450,8 @@ pub struct DialogueView {
     /// The list of all that is recorded in the voice.
     voice: VoiceList,
     fresh: bool,
+    /// The plugins are read again for the character shown, whose tree stays up until that is done.
+    refreshing: bool,
     /// Which lines are shown, by [`FITS`].
     shown: [bool; 4],
     search: String,
@@ -489,6 +491,7 @@ impl DialogueView {
             player,
             voice: VoiceList::default(),
             fresh: false,
+            refreshing: false,
             shown: [true, false, false, false],
             search: String::new(),
             found: Vec::new(),
@@ -507,22 +510,35 @@ impl DialogueView {
         self.key = None;
         self.read = None;
         self.layout = None;
-        self.fresh = true;
+        (self.fresh, self.refreshing) = (true, false);
+    }
+
+    /// Read the plugins and recordings again now, after a mod was changed, and stay where the tree is.
+    fn refresh(&mut self, ctx: &egui::Context) {
+        if self.key.is_some() && !self.busy() {
+            (self.fresh, self.refreshing) = (true, true);
+            ctx.request_repaint();
+        }
     }
 
     pub fn busy(&self) -> bool {
-        self.key.is_some() && self.read.is_none()
+        self.key.is_some() && (self.read.is_none() || self.refreshing)
     }
 
     /// Have this character's dialogue read, if it isn't already, and take in what was.
     pub fn open(&mut self, key: &FormKey, paths: &GamePaths) {
-        if self.key.as_ref() != Some(key) {
+        let other = self.key.as_ref() != Some(key);
+        if other {
             self.player.stop();
             self.key = Some(key.clone());
+            self.refreshing = false;
             (self.read, self.layout, self.selected) = (None, None, None);
+        }
+        if other || (self.refreshing && self.fresh) {
             let ask = Ask { key: key.clone(), paths: Box::new(paths.clone()), fresh: std::mem::take(&mut self.fresh) };
             if self.asks.send(ask).is_err() {
                 self.read = Some(Err("the dialogue reader stopped".into()));
+                self.refreshing = false;
             }
         }
         while let Ok((key, result)) = self.answers.try_recv() {
@@ -533,6 +549,16 @@ impl DialogueView {
     }
 
     fn take(&mut self, result: Result<Spoken, String>) {
+        let before = self.dialogue().filter(|_| std::mem::take(&mut self.refreshing));
+        self.refreshing = false;
+        if let (Some(before), Ok(now)) = (before, &result) {
+            // The same character again: what is chosen may have another position now, or be gone.
+            self.voice.take(&now.voice);
+            self.selected = self.selected.and_then(|what| Self::same(&before.d, &now.d, what));
+            self.read = Some(result.map(Arc::new));
+            self.layout = None;
+            return;
+        }
         if let Ok(Spoken { d, voice, .. }) = &result {
             self.voice.take(voice);
             // Somebody nothing is written for has only the lines of their kind to show.
@@ -541,6 +567,26 @@ impl DialogueView {
         }
         self.read = Some(result.map(Arc::new));
         (self.layout, self.selected, self.aim) = (None, None, Some(Aim::Start));
+    }
+
+    /// What a node of `before` is in `now`.
+    fn same(before: &NpcDialogue, now: &NpcDialogue, what: What) -> Option<What> {
+        let topic = |t: usize| now.topics.iter().position(|n| n.key == before.topics[t].key);
+        match what {
+            What::Asks(t) => topic(t).map(What::Asks),
+            What::Jump(t) => topic(t).map(What::Jump),
+            What::Says(l) => now.lines.iter().position(|n| n.key == before.lines[l].key).map(What::Says),
+        }
+    }
+
+    fn refresh_button(&mut self, ui: &mut egui::Ui) {
+        let hint = "Read the plugins and recordings again, after a mod was changed";
+        if ui.add_enabled(!self.busy(), egui::Button::new("Refresh")).on_hover_text(hint).clicked() {
+            self.refresh(ui.ctx());
+        }
+        if self.refreshing {
+            ui.spinner();
+        }
     }
 
     fn dialogue(&self) -> Option<Arc<Spoken>> {
@@ -632,6 +678,7 @@ impl DialogueView {
             }
             Some(Err(e)) => {
                 ui.colored_label(ui.visuals().error_fg_color, format!("The dialogue couldn't be read: {e}"));
+                ui.horizontal(|ui| self.refresh_button(ui));
                 return;
             }
             Some(Ok(_)) => {}
@@ -645,7 +692,7 @@ impl DialogueView {
         self.layout = Some(layout);
 
         // Over the canvas, so after it.
-        let corner = Rect::from_min_size(canvas.left_top() + vec2(8.0, 8.0), vec2(390.0, 28.0).min(canvas.size()));
+        let corner = Rect::from_min_size(canvas.left_top() + vec2(8.0, 8.0), vec2(480.0, 28.0).min(canvas.size()));
         ui.painter().rect_filled(corner.expand(4.0), 6.0, ui.visuals().extreme_bg_color);
         ui.scope_builder(egui::UiBuilder::new().max_rect(corner), |ui| {
             ui.horizontal(|ui| {
@@ -666,6 +713,7 @@ impl DialogueView {
                     self.aim = Some(Aim::Section(n));
                 }
                 ui.weak(format!("{:.0}%", self.zoom * 100.0));
+                self.refresh_button(ui);
             });
         });
     }
@@ -1086,11 +1134,15 @@ impl DialogueView {
         None
     }
 
-    /// What is asked over the control socket: `show=named,kind,anyone,role`, `search=TEXT`, `next=true`, `select=TEXT`, `play=true`, `stop=true`, `fit=true`, `start=true`; for the list of all that is
+    /// What is asked over the control socket: `show=named,kind,anyone,role`, `search=TEXT`, `next=true`, `select=TEXT`, `play=true`, `stop=true`, `fit=true`, `start=true`, `refresh=true` (by itself: the answer comes before it is read); for the list of all that is
     /// recorded in the voice, `voice=TEXT` and `play_voice=true`.
     pub fn remote(&mut self, args: &serde_json::Value, ctx: &egui::Context) -> Result<serde_json::Value, String> {
         let text = |k: &str| args.get(k).and_then(|v| v.as_str());
         let on = |k: &str| args.get(k).is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"));
+        if on("refresh") {
+            self.refresh(ctx);
+            return Ok(serde_json::json!({ "reading": self.busy() }));
+        }
         let spoken = match &self.read {
             None => return Err("the dialogue is still being read: try again".into()),
             Some(Err(e)) => return Err(e.clone()),
@@ -1159,7 +1211,7 @@ impl DialogueView {
             None => None,
         };
         json!({
-            "name": d.name, "voice": d.voice, "lines": counts, "show": FITS.iter().zip(self.shown).filter(|(_, on)| *on).map(|(f, _)| fit_name(*f)).collect::<Vec<_>>(),
+            "name": d.name, "reading": self.busy(), "voice": d.voice, "lines": counts, "show": FITS.iter().zip(self.shown).filter(|(_, on)| *on).map(|(f, _)| fit_name(*f)).collect::<Vec<_>>(),
             "nodes": self.layout.as_ref().map(|l| l.nodes.len()), "sections": self.layout.as_ref().map(|l| l.sections.iter().map(|s| s.title.clone()).collect::<Vec<_>>()),
             "search": self.search, "found": self.found.len(), "zoom": self.zoom, "playing": self.player.playing().map(|(k, n)| format!("{:06X} of {}{}", k.id, k.plugin, n.map(|n| format!(", response {n}")).unwrap_or_default())), "play_error": self.player.error(), "selected": selected, "voice_list": self.voice.describe(&s.voice),
         })
@@ -1433,6 +1485,40 @@ mod tests {
         assert!(v.remote(&serde_json::json!({ "select": "Bye" }), &ctx).is_err(), "it isn't shown");
         let got = v.remote(&serde_json::json!({ "show": "named,kind", "select": "Bye" }), &ctx).unwrap();
         assert_eq!(got["selected"]["for"], "kind");
+    }
+
+    #[test]
+    fn a_refresh_stays_where_the_tree_is_and_follows_the_chosen_line() {
+        let ctx = egui::Context::default();
+        let mut v = DialogueView::start(&ctx);
+        v.key = Some(FormKey { plugin: "a.esp".into(), id: 0x20 });
+        v.take(Ok(spoken(her())));
+        let _ = frame(&mut v, &ctx, Vec::new());
+        let got = v.remote(&serde_json::json!({ "show": "named,kind", "search": "round" }), &ctx).unwrap();
+        assert_eq!((got["found"].as_u64(), got["reading"].as_bool()), (Some(2), Some(false)));
+        let _ = frame(&mut v, &ctx, Vec::new());
+        let mut d = her();
+        d.lines.iter_mut().enumerate().for_each(|(i, l)| l.key.id = 0x100 + i as u32);
+        v.take(Ok(spoken(d.clone())));
+        (v.shown, v.selected, v.pan, v.zoom, v.aim) = ([true, true, false, false], Some(What::Says(1)), vec2(-40.0, 25.0), 0.7, None);
+        assert_eq!(v.remote(&serde_json::json!({ "refresh": true }), &ctx).unwrap()["reading"], true);
+        assert!(v.busy() && v.dialogue().is_some(), "what was read is shown meanwhile");
+        d.lines[1].says = vec!["Another".into()];
+        v.take(Ok(spoken(d.clone())));
+        assert!(!v.busy());
+        assert_eq!((v.shown, v.selected, v.pan, v.zoom, v.aim), ([true, true, false, false], Some(What::Says(1)), vec2(-40.0, 25.0), 0.7, None));
+        assert_eq!(v.describe()["selected"]["says"][0], "Another");
+        // The line is gone, so nothing is chosen.
+        v.refresh(&ctx);
+        d.lines[1].key.id = 0x999;
+        v.take(Ok(spoken(d)));
+        assert_eq!((v.selected, v.zoom), (None, 0.7));
+        // What couldn't be read is told, and can be tried again.
+        v.refresh(&ctx);
+        v.take(Err("no".into()));
+        assert!(!v.busy() && v.dialogue().is_none());
+        v.refresh(&ctx);
+        assert!(v.busy());
     }
 
     #[test]
